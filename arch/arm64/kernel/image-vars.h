@@ -152,6 +152,11 @@ KVM_NVHE_ALIAS(__hyp_patchable_function_entries_end);
 
 /* pKVM static key */
 KVM_NVHE_ALIAS(kvm_protected_mode_initialized);
+
+#ifdef CONFIG_TRACING
+KVM_NVHE_ALIAS(__lshrti3);
+#endif
+
 #endif /* CONFIG_KVM */
 
 #ifdef CONFIG_EFI_ZBOOT
