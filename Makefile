@@ -1689,6 +1689,10 @@ dtbindingtree := Documentation/devicetree/bindings
 	$(Q)$(MAKE) $(build)=$(dtbindingtree) \
 		    $(dtbindingtree)/$(patsubst %.yaml,%.example.dtb,$@) dt_binding_check_one
 
+dtstree := google-devices/gs101/dts
+DTC_INCLUDE := $(srctree)/google-modules/soc/gs/include/dtc
+export DTC_INCLUDE
+
 ifneq ($(dtstree),)
 
 %.dtb: dtbs_prepare
