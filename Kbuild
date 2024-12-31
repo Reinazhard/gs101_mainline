@@ -117,6 +117,7 @@ obj-y			+= $(ARCH_DRIVERS)
 obj-$(CONFIG_DRM_HEADER_TEST)	+= include/
 
 obj-y			+= google-devices/
+obj-y			+= google-modules/
 
 # Rust code elsewhere in the tree depends upon rust/.
 ifdef CONFIG_RUST
