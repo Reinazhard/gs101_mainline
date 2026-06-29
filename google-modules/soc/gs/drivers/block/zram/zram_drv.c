@@ -1368,6 +1368,11 @@ int zram_prefetch_slots(struct zram *zram, struct zram_pp_ctl *ctl)
 	init_waitqueue_head(&pf_ctl.done_wait);
 
 	while ((pps = select_pp_slot(ctl))) {
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+
 		index = pps->index;
 		zram_slot_lock(zram, index);
 
@@ -1424,6 +1429,11 @@ int zram_writeback_slots(struct zram *zram,
 	while ((pps = select_pp_slot(ctl))) {
 		if (zram->wb_limit_enable && !zram->bd_wb_limit) {
 			ret = -EIO;
+			break;
+		}
+
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
 			break;
 		}
 
@@ -1632,6 +1642,9 @@ int scan_slots_for_writeback(struct zram *zram, u32 mode,
 	struct zram_pp_slot *pps = NULL;
 
 	while (index < hi) {
+		if (signal_pending(current))
+			break;
+
 		if (!pps)
 			pps = kmalloc(sizeof(*pps), GFP_KERNEL);
 		if (!pps)
@@ -1663,6 +1676,7 @@ int scan_slots_for_writeback(struct zram *zram, u32 mode,
 next:
 		zram_slot_unlock(zram, index);
 		index++;
+		cond_resched();
 	}
 	kfree(pps);
 
@@ -2813,8 +2827,8 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
-static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
-				     struct zram_pp_ctl *ctl)
+static void scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
+				      struct zram_pp_ctl *ctl)
 {
 	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	struct zram_pp_slot *pps = NULL;
@@ -2832,7 +2846,7 @@ static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 		if (!pps)
 			pps = kmalloc(sizeof(*pps), GFP_KERNEL);
 		if (!pps)
-			return -ENOMEM;
+			return;
 
 		INIT_LIST_HEAD(&pps->entry);
 
@@ -2865,7 +2879,6 @@ next:
 	}
 
 	kfree(pps);
-	return 0;
 }
 
 /*
