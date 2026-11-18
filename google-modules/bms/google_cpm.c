@@ -6546,13 +6546,13 @@ static int google_cpm_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int google_cpm_remove(struct platform_device *pdev)
+static void google_cpm_remove(struct platform_device *pdev)
 {
 	struct gcpm_drv *gcpm = platform_get_drvdata(pdev);
 	int i, j;
 
 	if (!gcpm)
-		return 0;
+		return;
 
 	/*
 	 * gcpm_init_work() is the registrant of chg_nb and the creator of the
@@ -6600,8 +6600,6 @@ static int google_cpm_remove(struct platform_device *pdev)
 		power_supply_put(gcpm->wlc_dc_psy);
 	if (gcpm->log)
 		logbuffer_unregister(gcpm->log);
-
-	return 0;
 }
 
 static void google_cpm_shutdown(struct platform_device *pdev)

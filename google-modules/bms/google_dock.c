@@ -673,12 +673,12 @@ static int google_dock_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int google_dock_remove(struct platform_device *pdev)
+static void google_dock_remove(struct platform_device *pdev)
 {
 	struct dock_drv *dock = platform_get_drvdata(pdev);
 
 	if (!dock)
-		return 0;
+		return;
 
 	power_supply_unreg_notifier(&dock->nb);
 	cancel_delayed_work_sync(&dock->init_work);

@@ -6019,7 +6019,7 @@ probe_fail:
 	return ret;
 }
 
-static int exynos_pcie_rc_remove(struct platform_device *pdev)
+static void exynos_pcie_rc_remove(struct platform_device *pdev)
 {
 	struct exynos_pcie *exynos_pcie = platform_get_drvdata(pdev);
 
@@ -6034,8 +6034,6 @@ static int exynos_pcie_rc_remove(struct platform_device *pdev)
 		exynos_pcie_rc_deinit(&exynos_pcie->pci->pp);
 
 	mutex_destroy(&exynos_pcie->power_onoff_lock);
-
-	return 0;
 }
 
 #if IS_ENABLED(CONFIG_PM)

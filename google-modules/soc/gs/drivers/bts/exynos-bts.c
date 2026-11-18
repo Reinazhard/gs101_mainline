@@ -2291,7 +2291,7 @@ err_free:
 	return ret;
 }
 
-static int bts_remove(struct platform_device *pdev)
+static void bts_remove(struct platform_device *pdev)
 {
 	/*
 	 * Unpublish everything bts_probe() published before the object it
@@ -2312,8 +2312,6 @@ static int bts_remove(struct platform_device *pdev)
 	devm_kfree(&pdev->dev, btsdev);
 	btsdev = NULL;
 	platform_set_drvdata(pdev, NULL);
-
-	return 0;
 }
 
 /* Device tree compatible information */

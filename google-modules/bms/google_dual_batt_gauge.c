@@ -1554,12 +1554,12 @@ static int google_dual_batt_gauge_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int google_dual_batt_gauge_remove(struct platform_device *pdev)
+static void google_dual_batt_gauge_remove(struct platform_device *pdev)
 {
 	struct dual_fg_drv *dual_fg_drv = platform_get_drvdata(pdev);
 
 	if (!dual_fg_drv)
-		return 0;
+		return;
 
 	if (dual_fg_drv->first_fg_link)
 		device_link_del(dual_fg_drv->first_fg_link);
@@ -1583,8 +1583,6 @@ static int google_dual_batt_gauge_remove(struct platform_device *pdev)
 
 	if (dual_fg_drv->log)
 		logbuffer_unregister(dual_fg_drv->log);
-
-	return 0;
 }
 
 static void google_dual_batt_gauge_shutdown(struct platform_device *pdev)

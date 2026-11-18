@@ -762,7 +762,7 @@ static int fth_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int fth_remove(struct platform_device *pdev)
+static void fth_remove(struct platform_device *pdev)
 {
 	struct fth_drvdata *d = platform_get_drvdata(pdev);
 	unsigned long flags;

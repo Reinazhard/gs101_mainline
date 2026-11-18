@@ -343,7 +343,7 @@ bcl_soc_probe_exit:
 	return 0;
 }
 
-static int google_bcl_remove(struct platform_device *pdev)
+static void google_bcl_remove(struct platform_device *pdev)
 {
 	struct bcl_device *bcl_dev = platform_get_drvdata(pdev);
 
