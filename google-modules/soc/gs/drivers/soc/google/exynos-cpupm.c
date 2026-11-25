@@ -599,17 +599,16 @@ static void exit_power_mode(int cpu, struct power_mode *mode, int cancel)
  */
 static void exynos_cpupm_enter(int cpu)
 {
-	struct exynos_cpupm *pm;
+	struct exynos_cpupm *pm = per_cpu_ptr(cpupm, cpu);
 	int i;
-
-	spin_lock(&cpupm_lock);
-	pm = per_cpu_ptr(cpupm, cpu);
 
 	/* Configure PMUCAL to power down core */
 	cal_cpu_disable(cpu);
+	dbg_snapshot_cpuidle_mod("c2", 0, 0, DSS_FLAG_IN);
+
+	spin_lock(&cpupm_lock);
 
 	/* Set cpu state to IDLE */
-	dbg_snapshot_cpuidle_mod("c2", 0, 0, DSS_FLAG_IN);
 	set_state_idle(pm);
 
 	/* Try to enter power mode */
@@ -628,11 +627,10 @@ static void exynos_cpupm_enter(int cpu)
 
 static void exynos_cpupm_exit(int cpu, int cancel)
 {
-	struct exynos_cpupm *pm;
+	struct exynos_cpupm *pm = per_cpu_ptr(cpupm, cpu);
 	int i;
 
 	spin_lock(&cpupm_lock);
-	pm = per_cpu_ptr(cpupm, cpu);
 
 	/* Make settings to exit from mode */
 	for (i = 0; i < POWERMODE_TYPE_END; i++) {
@@ -647,12 +645,13 @@ static void exynos_cpupm_exit(int cpu, int cancel)
 
 	/* Set cpu state to BUSY */
 	set_state_busy(pm);
+
+	spin_unlock(&cpupm_lock);
+
 	dbg_snapshot_cpuidle_mod("c2", 0, 0, DSS_FLAG_OUT);
 
 	/* Configure PMUCAL to power up core */
 	cal_cpu_enable(cpu);
-
-	spin_unlock(&cpupm_lock);
 }
 
 static int exynos_cpu_pm_notify_callback(struct notifier_block *self,
