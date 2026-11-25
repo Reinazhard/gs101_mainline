@@ -400,13 +400,11 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	}
 
 	/*
-	 * If the sum of the intercepts metric for all of the idle states
-	 * shallower than the current candidate one (idx) is greater than the
-	 * sum of the intercepts and hits metrics for the candidate state and
-	 * all of the deeper states, a shallower idle state is likely to be a
-	 * better choice.
+	 * If more than a third of relevant wakeups were shallower intercepts
+	 * (vs total wakeups minus shallower timer hits), bias toward a
+	 * shallower idle state to reduce deep-state over-prediction misses.
 	 */
-	if (2 * idx_intercept_sum > cpu_data->total - idx_hit_sum) {
+	if (3 * idx_intercept_sum > cpu_data->total - idx_hit_sum) {
 		/*
 		 * Look for the deepest enabled idle state, at most as deep as
 		 * the one with the maximum intercepts metric, whose target
