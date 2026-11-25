@@ -56,6 +56,30 @@ static int zram_major;
  * cannot resolve the name.
  */
 static const char *default_compressor = CONFIG_ZRAM_GS_DEF_COMP;
+#ifdef CONFIG_ZRAM_GS_MULTI_COMP
+static const char *default_recompressor = CONFIG_ZRAM_GS_DEF_RECOMP;
+#endif
+
+static bool is_default_comp_alg(const char *alg)
+{
+	if (alg == default_compressor)
+		return true;
+#ifdef CONFIG_ZRAM_GS_MULTI_COMP
+	if (alg == default_recompressor)
+		return true;
+#endif
+	return false;
+}
+
+static bool zram_is_default_recomp(struct zram *zram, u32 prio)
+{
+#ifdef CONFIG_ZRAM_GS_MULTI_COMP
+	return prio != ZRAM_PRIMARY_COMP &&
+	       zram->comp_algs[prio] == default_recompressor;
+#else
+	return false;
+#endif
+}
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
@@ -2121,10 +2145,19 @@ static ssize_t max_comp_streams_store(struct device *dev,
 static void comp_algorithm_set(struct zram *zram, u32 prio, const char *alg)
 {
 	/* Do not free statically defined compression algorithms */
-	if (zram->comp_algs[prio] != default_compressor)
+	if (!is_default_comp_alg(zram->comp_algs[prio]))
 		kfree(zram->comp_algs[prio]);
 
 	zram->comp_algs[prio] = alg;
+}
+
+static void zram_set_default_recomp(struct zram *zram)
+{
+#ifdef CONFIG_ZRAM_GS_MULTI_COMP
+	if (default_recompressor[0])
+		comp_algorithm_set(zram, ZRAM_SECONDARY_COMP,
+				   default_recompressor);
+#endif
 }
 
 static ssize_t __comp_algorithm_show(struct zram *zram, u32 prio, char *buf)
@@ -3277,7 +3310,7 @@ static ssize_t slowpath_comp_algorithm_store(struct device *dev,
 
 	args = skip_spaces(buf);
 	if (!*args || strncmp(args, "none", 4) == 0) {
-		if (zram->comp_algs[ZRAM_SLOWPATH_COMP] != default_compressor) {
+		if (!is_default_comp_alg(zram->comp_algs[ZRAM_SLOWPATH_COMP])) {
 			kfree(zram->comp_algs[ZRAM_SLOWPATH_COMP]);
 			zram->comp_algs[ZRAM_SLOWPATH_COMP] = NULL;
 		}
@@ -3517,7 +3550,7 @@ static void zram_destroy_comps(struct zram *zram)
 
 	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
 		/* Do not free statically defined compression algorithms */
-		if (zram->comp_algs[prio] != default_compressor)
+		if (!is_default_comp_alg(zram->comp_algs[prio]))
 			kfree(zram->comp_algs[prio]);
 		zram->comp_algs[prio] = NULL;
 	}
@@ -3530,6 +3563,7 @@ static void zram_destroy_comps(struct zram *zram)
 	 * faults the world-readable attribute. Restore the default here.
 	 */
 	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
+	zram_set_default_recomp(zram);
 }
 
 static void zram_reset_device(struct zram *zram)
@@ -3602,6 +3636,12 @@ static ssize_t disksize_store(struct device *dev,
 				    &zram->params[prio],
 				    zram, prio);
 		if (IS_ERR(comp)) {
+			if (zram_is_default_recomp(zram, prio)) {
+				pr_warn("Cannot initialise default recompressor %s (%ld), continuing without it\n",
+					zram->comp_algs[prio], PTR_ERR(comp));
+				comp_algorithm_set(zram, prio, NULL);
+				continue;
+			}
 			pr_err("Cannot initialise %s compressing backend\n",
 			       zram->comp_algs[prio]);
 			err = PTR_ERR(comp);
@@ -3835,6 +3875,7 @@ static int zram_add(void)
 	atomic_set(&zram->pp_in_progress, 0);
 	zram_comp_params_reset(zram);
 	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
+	zram_set_default_recomp(zram);
 
 	/* Actual capacity set using sysfs (/sys/block/zram<id>/disksize */
 	set_capacity(zram->disk, 0);
@@ -4071,3 +4112,6 @@ MODULE_PARM_DESC(num_devices, "Number of pre-created zram devices");
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
 MODULE_DESCRIPTION("Compressed RAM Block Device");
+#if IS_ENABLED(CONFIG_ZCOMP_CPU)
+MODULE_SOFTDEP("post: zcomp_cpu");
+#endif

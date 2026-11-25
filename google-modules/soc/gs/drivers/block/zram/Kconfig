@@ -162,6 +162,16 @@ config ZRAM_GS_MULTI_COMP
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
 
+config ZRAM_GS_DEF_RECOMP
+	string "Default secondary recompressor algorithm"
+	depends on ZRAM_GS_MULTI_COMP
+	default "lz4" if ZRAM_GS_BACKEND_LZ4
+	default ""
+	help
+	  This sets the default secondary recompression algorithm for
+	  zram devices when multiple compression streams are enabled,
+	  allowing recompression without userspace recomp_algorithm setup.
+
 config ZRAM_GS_SLOWPATH_COMP
 	bool "Enable slow path compression stream"
 	depends on ZRAM_GS_MULTI_COMP
