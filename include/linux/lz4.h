@@ -85,8 +85,8 @@
 #define LZ4_STREAMSIZE_U64 ((1 << (LZ4_MEMORY_USAGE - 3)) + 4)
 #define LZ4_STREAMSIZE	(LZ4_STREAMSIZE_U64 * sizeof(unsigned long long))
 
-#define LZ4_STREAMHCSIZE        262192
-#define LZ4_STREAMHCSIZE_SIZET (262192 / sizeof(size_t))
+#define LZ4_STREAMHCSIZE        262200
+#define LZ4_STREAMHCSIZE_SIZET (LZ4_STREAMHCSIZE / sizeof(size_t))
 
 #define LZ4_STREAMDECODESIZE_U64	4
 #define LZ4_STREAMDECODESIZE		 (LZ4_STREAMDECODESIZE_U64 * \
@@ -95,14 +95,15 @@
 /*
  * LZ4_stream_t - information structure to track an LZ4 stream.
  */
-typedef struct {
+typedef struct LZ4_stream_t_internal LZ4_stream_t_internal;
+struct LZ4_stream_t_internal {
 	uint32_t hashTable[LZ4_HASH_SIZE_U32];
-	uint32_t currentOffset;
-	uint32_t initCheck;
 	const uint8_t *dictionary;
-	uint8_t *bufferStart;
+	const LZ4_stream_t_internal *dictCtx;
+	uint32_t currentOffset;
+	uint32_t tableType;
 	uint32_t dictSize;
-} LZ4_stream_t_internal;
+};
 typedef union {
 	unsigned long long table[LZ4_STREAMSIZE_U64];
 	LZ4_stream_t_internal internal_donotuse;
@@ -111,23 +112,28 @@ typedef union {
 /*
  * LZ4_streamHC_t - information structure to track an LZ4HC stream.
  */
-typedef struct {
-	unsigned int	 hashTable[LZ4HC_HASHTABLESIZE];
-	unsigned short	 chainTable[LZ4HC_MAXD];
+typedef struct LZ4HC_CCtx_internal LZ4HC_CCtx_internal;
+struct LZ4HC_CCtx_internal {
+	uint32_t hashTable[LZ4HC_HASHTABLESIZE];
+	uint16_t chainTable[LZ4HC_MAXD];
 	/* next block to continue on current prefix */
-	const unsigned char *end;
-	/* All index relative to this position */
-	const unsigned char *base;
-	/* alternate base for extDict */
-	const unsigned char *dictBase;
+	const uint8_t *end;
+	/* Indexes relative to this position */
+	const uint8_t *prefixStart;
+	/* alternate reference for extDict */
+	const uint8_t *dictStart;
 	/* below that point, need extDict */
-	unsigned int	 dictLimit;
+	uint32_t dictLimit;
 	/* below that point, no more dict */
-	unsigned int	 lowLimit;
+	uint32_t lowLimit;
 	/* index from which to continue dict update */
-	unsigned int	 nextToUpdate;
-	unsigned int	 compressionLevel;
-} LZ4HC_CCtx_internal;
+	uint32_t nextToUpdate;
+	short compressionLevel;
+	int8_t favorDecSpeed;
+	int8_t dirty;
+	int8_t hasWorkspace;
+	const LZ4HC_CCtx_internal *dictCtx;
+};
 typedef union {
 	size_t table[LZ4_STREAMHCSIZE_SIZET];
 	LZ4HC_CCtx_internal internal_donotuse;
@@ -141,8 +147,8 @@ typedef union {
  */
 typedef struct {
 	const uint8_t *externalDict;
-	size_t extDictSize;
 	const uint8_t *prefixEnd;
+	size_t extDictSize;
 	size_t prefixSize;
 } LZ4_streamDecode_t_internal;
 typedef union {
