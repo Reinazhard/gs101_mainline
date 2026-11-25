@@ -305,8 +305,12 @@ EXPORT_SYMBOL_GPL(exynos_get_idle_ip_index);
 
 static void vendor_hook_cpu_idle_enter(void *data, int *state, struct cpuidle_device *dev)
 {
-	struct exynos_cpupm *pm = per_cpu_ptr(cpupm, dev->cpu);
+	struct exynos_cpupm *pm;
 
+	if (*state <= 0)
+		return;
+
+	pm = per_cpu_ptr(cpupm, dev->cpu);
 	pm->next_hrtimer = dev->next_hrtimer;
 }
 
