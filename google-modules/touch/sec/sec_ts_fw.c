@@ -208,7 +208,7 @@ int sec_ts_system_reset(struct sec_ts_data *ts,
 		ret = sec_ts_sw_reset(ts, wait_for_done);
 		if (ret)
 			input_err(true, &ts->client->dev,
-				  "%s: sw reset failed.");
+				  "%s: sw reset failed.\n", __func__);
 		else
 			goto sw_reset_done;
 	}
@@ -221,7 +221,7 @@ int sec_ts_system_reset(struct sec_ts_data *ts,
 		ret = sec_ts_hw_reset(ts, wait_for_done);
 		if (ret)
 			input_err(true, &ts->client->dev,
-				  "%s: hw reset failed.");
+				  "%s: hw reset failed.\n", __func__);
 	}
 
 sw_reset_done:
