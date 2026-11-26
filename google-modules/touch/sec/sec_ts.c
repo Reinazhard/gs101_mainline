@@ -5774,6 +5774,12 @@ static void sec_ts_suspend_work(struct work_struct *work)
 
 	mutex_lock(&ts->device_mutex);
 	/*
+	 * Clear bus_resumed before resetting so sec_ts_wait_for_reset_done()
+	 * polls via SPI rather than waiting 200ms for boot_completed while
+	 * sec_ts_irq_thread() drops IRQs (-EAGAIN) with bus_refmask == 0.
+	 */
+	reinit_completion(&ts->bus_resumed);
+	/*
 	 * Do the system reset to initialize the FW to the default state
 	 * before handing over to AOC. And, recover the charger mode to
 	 * have the AFE setting as the original one.
@@ -5791,7 +5797,6 @@ static void sec_ts_suspend_work(struct work_struct *work)
 			__func__, ts->charger_mode);
 	}
 
-	reinit_completion(&ts->bus_resumed);
 	sec_ts_enable_fw_grip(ts, true);
 
 	/* Stop T-IC */
