@@ -330,15 +330,16 @@ static ssize_t sec_ts_regread_show(struct device *dev,
 	struct sec_ts_data *ts = dev_get_drvdata(dev);
 	int ret;
 
+	mutex_lock(&ts->device_mutex);
+
 	if (ts->power_status == SEC_TS_STATE_POWER_OFF) {
 		input_err(true, &ts->client->dev, "%s: Power off state\n",
 			    __func__);
+		mutex_unlock(&ts->device_mutex);
 		return -EIO;
 	}
 
 	disable_irq(ts->client->irq);
-
-	mutex_lock(&ts->device_mutex);
 
 	read_lv1_buff = kzalloc(lv1_readsize, GFP_KERNEL);
 	if (!read_lv1_buff) {
@@ -361,9 +362,9 @@ static ssize_t sec_ts_regread_show(struct device *dev,
 i2c_err:
 	kfree(read_lv1_buff);
 malloc_err:
-	mutex_unlock(&ts->device_mutex);
-	lv1_readremain = 0;
 	enable_irq(ts->client->irq);
+	lv1_readremain = 0;
+	mutex_unlock(&ts->device_mutex);
 
 	return ret < 0 ? ret : lv1_readsize;
 }
