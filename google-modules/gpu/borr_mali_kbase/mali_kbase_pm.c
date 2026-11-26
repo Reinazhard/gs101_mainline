@@ -279,7 +279,14 @@ int kbase_pm_driver_suspend(struct kbase_device *kbdev)
 	 */
 	dev_dbg(kbdev->dev, ">wait_event - waiting for active_count == 0 (pid = %d)\n",
 		current->pid);
-	wait_event(kbdev->pm.zero_active_count_wait, kbdev->pm.active_count == 0);
+	if (!wait_event_timeout(kbdev->pm.zero_active_count_wait,
+				kbdev->pm.active_count == 0,
+				msecs_to_jiffies(5000))) {
+		dev_err(kbdev->dev,
+			"Timed out waiting for GPU active_count (%d) to reach 0 during suspend\n",
+			kbdev->pm.active_count);
+		goto exit;
+	}
 	dev_dbg(kbdev->dev, ">wait_event - waiting done\n");
 
 #if MALI_USE_CSF
