@@ -6123,20 +6123,25 @@ static void sec_ts_aggregate_bus_state(struct sec_ts_data *ts)
 	input_dbg(true, &ts->client->dev, "%s: bus_refmask = 0x%02X.\n",
 		  __func__, ts->bus_refmask);
 
-	/* Complete or cancel any outstanding transitions */
-	cancel_work_sync(&ts->suspend_work);
-	cancel_work_sync(&ts->resume_work);
-
-	if ((ts->bus_refmask == 0 &&
-		ts->power_status == SEC_TS_STATE_SUSPEND) ||
-	    (ts->bus_refmask != 0 &&
-		ts->power_status != SEC_TS_STATE_SUSPEND))
-		return;
-
-	if (ts->bus_refmask == 0)
-		queue_work(ts->event_wq, &ts->suspend_work);
-	else
-		queue_work(ts->event_wq, &ts->resume_work);
+	/*
+	 * Never call cancel_work_sync() here: callers hold ts->bus_mutex
+	 * (including sec_ts_irq_thread), whereas sec_ts_suspend_work invokes
+	 * disable_irq() and waits for that IRQ thread to finish. Rely on the
+	 * single-threaded ts->event_wq (max_active == 1) to order transitions.
+	 */
+	if (ts->bus_refmask == 0) {
+		cancel_work(&ts->resume_work);
+		if (ts->power_status != SEC_TS_STATE_SUSPEND ||
+		    work_busy(&ts->resume_work))
+			queue_work(ts->event_wq, &ts->suspend_work);
+	} else {
+		cancel_work(&ts->suspend_work);
+		if (ts->power_status == SEC_TS_STATE_SUSPEND ||
+		    work_busy(&ts->suspend_work)) {
+			reinit_completion(&ts->bus_resumed);
+			queue_work(ts->event_wq, &ts->resume_work);
+		}
+	}
 }
 
 int sec_ts_set_bus_ref(struct sec_ts_data *ts, u16 ref, bool enable)
@@ -6161,10 +6166,11 @@ int sec_ts_set_bus_ref(struct sec_ts_data *ts, u16 ref, bool enable)
 		/* IRQs can only keep the bus active. IRQs received while the
 		 * bus is transferred to SLPI should be ignored.
 		 */
-		if (ref == SEC_TS_BUS_REF_IRQ && ts->bus_refmask == 0)
-			result = -EAGAIN;
-		else
-			ts->bus_refmask |= ref;
+		if (ref == SEC_TS_BUS_REF_IRQ && ts->bus_refmask == 0) {
+			mutex_unlock(&ts->bus_mutex);
+			return -EAGAIN;
+		}
+		ts->bus_refmask |= ref;
 	} else
 		ts->bus_refmask &= ~ref;
 	sec_ts_aggregate_bus_state(ts);
