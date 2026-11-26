@@ -5766,13 +5766,13 @@ static void sec_ts_suspend_work(struct work_struct *work)
 			__func__, sec_ts_ptflib_get_grip_prescreen_frames(ts));
 	}
 
+	mutex_lock(&ts->device_mutex);
 	if (ts->power_status == SEC_TS_STATE_SUSPEND) {
 		input_err(true, &ts->client->dev, "%s: already suspended.\n",
 			  __func__);
+		mutex_unlock(&ts->device_mutex);
 		return;
 	}
-
-	mutex_lock(&ts->device_mutex);
 	/*
 	 * Clear bus_resumed before resetting so sec_ts_wait_for_reset_done()
 	 * polls via SPI rather than waiting 200ms for boot_completed while
@@ -5846,6 +5846,14 @@ static void sec_ts_resume_work(struct work_struct *work)
 
 	mutex_lock(&ts->device_mutex);
 
+	if (ts->power_status == SEC_TS_STATE_POWER_ON) {
+		input_err(true, &ts->client->dev, "%s: already resumed.\n",
+			  __func__);
+		complete_all(&ts->bus_resumed);
+		mutex_unlock(&ts->device_mutex);
+		return;
+	}
+
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN)
 	if (ts->tbn_register_mask)
 		tbn_request_bus(ts->tbn_register_mask);
@@ -5854,13 +5862,6 @@ static void sec_ts_resume_work(struct work_struct *work)
 	sec_set_switch_gpio(ts, SEC_SWITCH_GPIO_VALUE_AP_MASTER);
 
 	sec_ts_pinctrl_configure(ts, true);
-
-	if (ts->power_status == SEC_TS_STATE_POWER_ON) {
-		input_err(true, &ts->client->dev, "%s: already resumed.\n",
-			  __func__);
-		mutex_unlock(&ts->device_mutex);
-		return;
-	}
 
 	sec_ts_locked_release_all_finger(ts);
 
