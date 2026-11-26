@@ -481,6 +481,7 @@ static void mmu_flush_invalidate(struct kbase_device *kbdev, struct kbase_contex
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 
 	if (kbdev->pm.backend.gpu_ready &&
+	    kbdev->pm.backend.l2_state == KBASE_L2_ON &&
 	    (!kctx || ((kctx->as_nr != KBASEP_AS_NR_INVALID) &&
 		       (kbdev->as_to_kctx[kctx->as_nr] == kctx)))) {
 		as_nr = kctx ? kctx->as_nr : as_nr;
