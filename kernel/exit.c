@@ -590,12 +590,26 @@ static void exit_mm(void)
 	mmap_read_unlock(mm);
 	mm_update_next_owner(mm);
 	mmput(mm);
+	if (test_thread_flag(TIF_MEMDIE)) {
 #ifdef CONFIG_ANDROID_SIMPLE_LMK
-	clear_thread_flag(TIF_MEMDIE);
+		/*
+		 * Simple LMK sets TIF_MEMDIE on every thread of a victim
+		 * without taking an oom_victims reference, so only the thread
+		 * that took one may release one. signal->oom_mm cannot answer
+		 * that: it belongs to the whole thread group, so every thread
+		 * of a group both killers touched would release the same
+		 * reference and drive oom_victims negative. Dropping the
+		 * release entirely makes oom_victims monotonic and every later
+		 * oom_killer_disable() times out.
+		 */
+		if (has_oom_victim_ref(current))
+			exit_oom_victim();
+		else
+			clear_thread_flag(TIF_MEMDIE);
 #else
-	if (test_thread_flag(TIF_MEMDIE))
 		exit_oom_victim();
 #endif
+	}
 }
 
 static struct task_struct *find_alive_thread(struct task_struct *p)
