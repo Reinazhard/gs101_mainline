@@ -516,12 +516,15 @@ static void update_triggers(struct psi_group *group, u64 now,
 		if (cmpxchg(&t->event, 0, 1) == 0) {
 			if (t->of)
 				kernfs_notify(t->of->kn);
+			else if (t->ext_wq)
+				wake_up_interruptible(t->ext_wq);
 			else
 				wake_up_interruptible(&t->event_wait);
+
+			t->last_event_time = now;
+			/* Reset threshold breach flag once event got generated */
+			t->pending_event = false;
 		}
-		t->last_event_time = now;
-		/* Reset threshold breach flag once event got generated */
-		t->pending_event = false;
 	}
 
 	trace_android_vh_psi_group(group);
@@ -1356,8 +1359,9 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	/*
 	 * Checking the privilege here on file->f_cred implies that a privileged user
 	 * could open the file and delegate the write to an unprivileged one.
+	 * In-kernel callers pass file == NULL and are inherently privileged.
 	 */
-	privileged = cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE);
+	privileged = !file || cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE);
 
 	if (sscanf(buf, "some %u %u", &threshold_us, &window_us) == 2)
 		state = PSI_IO_SOME + res * 2;
@@ -1404,6 +1408,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	t->of = of;
 	if (!of)
 		init_waitqueue_head(&t->event_wait);
+	t->ext_wq = NULL;
 	t->pending_event = false;
 	t->aggregator = privileged ? PSI_POLL : PSI_AVGS;
 
@@ -1429,6 +1434,13 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	}
 	return t;
 }
+EXPORT_SYMBOL_GPL(psi_trigger_create);
+
+void psi_trigger_set_waitq(struct psi_trigger *t, wait_queue_head_t *wq)
+{
+	t->ext_wq = wq;
+}
+EXPORT_SYMBOL_GPL(psi_trigger_set_waitq);
 
 void psi_trigger_destroy(struct psi_trigger *t)
 {
@@ -1450,6 +1462,8 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	 */
 	if (t->of)
 		kernfs_notify(t->of->kn);
+	else if (t->ext_wq)
+		wake_up_interruptible(t->ext_wq);
 	else
 		wake_up_interruptible(&t->event_wait);
 
@@ -1506,14 +1520,16 @@ void psi_trigger_destroy(struct psi_trigger *t)
 	 */
 	if (task_to_destroy) {
 		/*
-		 * After the RCU grace period has expired, the worker
-		 * can no longer be found through group->rtpoll_task.
+		 * Ensure any re-armed timer from concurrent RCU readers
+		 * is synchronously canceled before stopping worker.
 		 */
+		timer_delete_sync(&group->rtpoll_timer);
 		kthread_stop(task_to_destroy);
 		atomic_set(&group->rtpoll_scheduled, 0);
 	}
 	kfree(t);
 }
+EXPORT_SYMBOL_GPL(psi_trigger_destroy);
 
 __poll_t psi_trigger_poll(void **trigger_ptr,
 				struct file *file, poll_table *wait)
