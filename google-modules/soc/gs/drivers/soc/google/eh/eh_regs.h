@@ -53,6 +53,9 @@
 /* Max compression fifo size */
 #define EH_MAX_FIFO_SIZE 32768
 
+/* Hardware physical DMA address width (bits [35:0]) */
+#define EH_DMA_BIT_MASK 36
+
 /* Max number of buffers used */
 #define EH_MAX_BUFFERS_USED 4
 

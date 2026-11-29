@@ -33,8 +33,27 @@
 
 struct eh_device;
 
-typedef void (*eh_cb_fn)(int compr_result, void *data, unsigned int size,
+/*
+ * Returns true if the callee has taken over releasing the request, meaning
+ * eh_request_done() will be called once whatever it deferred has finished.
+ * Returns false to have it released immediately, as the callback returns.
+ *
+ * Deferring is only for work that no longer needs @data, which belongs to
+ * the descriptor ring slot the request just vacated.
+ */
+typedef bool (*eh_cb_fn)(int compr_result, void *data, unsigned int size,
 			 void *priv);
+
+/*
+ * Hand back any requests the caller is still holding, without waiting for
+ * anything. Called by the suspend path before it decides whether the device
+ * is idle, because a caller that batches work on a block plug will never
+ * unplug once the freezer has stopped it.
+ *
+ * Takes the caller's own private pointer, since struct eh_device is opaque
+ * outside the driver.
+ */
+typedef void (*eh_drain_fn)(void *priv);
 
 /* tear down hardware block, mostly done when eh_device is unloaded */
 void eh_remove(struct eh_device *eh_dev);
@@ -51,9 +70,17 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
                        unsigned int slen, struct page *page);
 
 /* create eh_device for user */
-struct eh_device *eh_create(eh_cb_fn comp);
+struct eh_device *eh_create(eh_cb_fn comp, eh_drain_fn drain,
+			    void *drain_priv);
 
 /* destroty eh_device */
 void eh_destroy(struct eh_device *eh_dev);
+
+/*
+ * Release one request's slot in the in-flight count. A completion callback
+ * that returned true takes responsibility for calling this, once the work it
+ * deferred has released the upper layer's resources.
+ */
+void eh_request_done(struct eh_device *eh_dev);
 
 #endif /* _EH_H_ */
