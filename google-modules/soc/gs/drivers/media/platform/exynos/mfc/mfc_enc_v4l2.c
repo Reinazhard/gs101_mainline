@@ -172,8 +172,8 @@ static inline int __mfc_enc_h264_profile(struct mfc_ctx *ctx, int profile)
 static int mfc_enc_querycap(struct file *file, void *priv,
 			   struct v4l2_capability *cap)
 {
-	strncpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
-	strncpy(cap->card, "encoder", sizeof(cap->card) - 1);
+	strscpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
+	strscpy(cap->card, "encoder", sizeof(cap->card) - 1);
 
 	return 0;
 }
@@ -198,7 +198,7 @@ static int __mfc_enc_enum_fmt(struct mfc_dev *dev, struct v4l2_fmtdesc *f,
 
 		if (j == f->index) {
 			fmt = &enc_formats[i];
-			strlcpy(f->description, fmt->name,
+			strscpy(f->description, fmt->name,
 				sizeof(f->description));
 			f->pixelformat = fmt->fourcc;
 

@@ -103,8 +103,8 @@ static int __mfc_dec_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ct
 static int mfc_dec_querycap(struct file *file, void *priv,
 			   struct v4l2_capability *cap)
 {
-	strncpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
-	strncpy(cap->card, "decoder", sizeof(cap->card) - 1);
+	strscpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
+	strscpy(cap->card, "decoder", sizeof(cap->card) - 1);
 
 	return 0;
 }
@@ -127,7 +127,7 @@ static int __mfc_dec_enum_fmt(struct mfc_dev *dev, struct v4l2_fmtdesc *f,
 
 		if (j == f->index) {
 			fmt = &dec_formats[i];
-			strlcpy(f->description, fmt->name,
+			strscpy(f->description, fmt->name,
 				sizeof(f->description));
 			f->pixelformat = fmt->fourcc;
 

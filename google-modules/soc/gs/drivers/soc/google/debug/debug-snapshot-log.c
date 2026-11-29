@@ -202,7 +202,7 @@ void dbg_snapshot_get_freq_name(char (*freq_names)[DSS_FREQ_MAX_NAME_SIZE])
 	int i;
 
 	for (i = 0; i < dss_freq_size; i++)
-		strlcpy(freq_names[i], dss_freq_name[i], DSS_FREQ_MAX_NAME_SIZE);
+		strscpy(freq_names[i], dss_freq_name[i], DSS_FREQ_MAX_NAME_SIZE);
 }
 EXPORT_SYMBOL_GPL(dbg_snapshot_get_freq_name);
 
@@ -313,7 +313,7 @@ static void dbg_snapshot_task(int cpu, struct task_struct *v_task)
 	dss_log->task[cpu][i].task = v_task;
 	dss_log->task[cpu][i].pid = v_task->pid;
 	dss_log->task[cpu][i].se_exec_start = v_task->se.exec_start;
-	strncpy(dss_log->task[cpu][i].task_comm, v_task->comm, TASK_COMM_LEN - 1);
+	strscpy(dss_log->task[cpu][i].task_comm, v_task->comm, TASK_COMM_LEN - 1);
 }
 
 static void dbg_snapshot_sched_switch(void *ignore, bool preempt, struct task_struct *prev,
@@ -525,7 +525,7 @@ void dbg_snapshot_acpm(unsigned long long timestamp, const char *log,
 	dss_log->acpm[i].time = local_clock();
 	dss_log->acpm[i].acpm_time = timestamp;
 	len = sizeof(dss_log->acpm[i].log) - 1;
-	strncpy(dss_log->acpm[i].log, log, len);
+	strscpy(dss_log->acpm[i].log, log, len);
 	dss_log->acpm[i].log[len] = '\0';
 	dss_log->acpm[i].data = data;
 }
@@ -876,7 +876,7 @@ void dbg_snapshot_start_log(void)
 				__func__, dss_freq_size, ARRAY_SIZE(dss_freq_name));
 			break;
 		}
-		strlcpy(dss_freq_name[i], str, sizeof(dss_freq_name[i]));
+		strscpy(dss_freq_name[i], str, sizeof(dss_freq_name[i]));
 		++i;
 	}
 
