@@ -453,7 +453,7 @@ static struct kmemleak_object *__lookup_object(unsigned long ptr, int alias,
 
 		if (untagged_ptr < untagged_objp)
 			rb = object->rb_node.rb_left;
-		else if (untagged_objp + object->size <= untagged_ptr)
+		else if (untagged_objp + READ_ONCE(object->size) <= untagged_ptr)
 			rb = object->rb_node.rb_right;
 		else if (untagged_objp == untagged_ptr || alias)
 			return object;
@@ -761,7 +761,7 @@ static int __link_object(struct kmemleak_object *object, unsigned long ptr,
 		untagged_objp = (unsigned long)kasan_reset_tag((void *)parent->pointer);
 		if (untagged_ptr + size <= untagged_objp)
 			link = &parent->rb_node.rb_left;
-		else if (untagged_objp + parent->size <= untagged_ptr)
+		else if (untagged_objp + READ_ONCE(parent->size) <= untagged_ptr)
 			link = &parent->rb_node.rb_right;
 		else {
 			/*
@@ -1162,6 +1162,47 @@ void __ref kmemleak_vmalloc(const struct vm_struct *area, size_t size, gfp_t gfp
 	}
 }
 EXPORT_SYMBOL_GPL(kmemleak_vmalloc);
+
+/**
+ * kmemleak_krealloc - update the size of a resized object
+ * @ptr:	pointer to beginning of the object
+ * @size:	new size of the object
+ *
+ * Called when an allocator resizes an existing allocation in place (such
+ * as large kmalloc objects backed by compound pages) so kmemleak scans the
+ * updated byte range.
+ */
+void __ref kmemleak_krealloc(const void *ptr, size_t size)
+{
+	struct kmemleak_object *object;
+	unsigned long untagged_ptr;
+	unsigned long flags;
+
+	pr_debug("%s(0x%px, %zu)\n", __func__, ptr, size);
+
+	if (!kmemleak_enabled || !ptr || IS_ERR(ptr))
+		return;
+
+	object = find_and_get_object((unsigned long)ptr, 0);
+	if (!object)
+		return;
+
+	size = kfence_ksize((void *)ptr) ?: size;
+
+	raw_spin_lock_irqsave(&object->lock, flags);
+	if (object->flags & OBJECT_ALLOCATED)
+		WRITE_ONCE(object->size, size);
+	raw_spin_unlock_irqrestore(&object->lock, flags);
+
+	untagged_ptr = (unsigned long)kasan_reset_tag((void *)ptr);
+	raw_spin_lock_irqsave(&kmemleak_lock, flags);
+	if (!(object->flags & (OBJECT_PERCPU | OBJECT_PHYS)))
+		max_addr = max(max_addr, untagged_ptr + size);
+	raw_spin_unlock_irqrestore(&kmemleak_lock, flags);
+
+	put_object(object);
+}
+EXPORT_SYMBOL_GPL(kmemleak_krealloc);
 
 /**
  * kmemleak_free - unregister a previously registered object

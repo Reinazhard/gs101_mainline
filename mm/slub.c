@@ -6970,6 +6970,8 @@ __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, 
 	}
 
 	p = kasan_krealloc(p, new_size, flags);
+	if (!s && !is_kfence_address(p))
+		kmemleak_krealloc(p, new_size);
 	return (void *)p;
 
 alloc_new:
