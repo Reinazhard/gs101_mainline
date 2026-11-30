@@ -614,7 +614,9 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 #endif /* DHD_MQ && DHD_MQ_STATS */
 
 	if (dhd_query_bus_erros(&dhd->pub)) {
-		return -ENODEV;
+		dhd->pub.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
 	}
 
 	DHD_GENERAL_LOCK(&dhd->pub, flags);
@@ -731,7 +733,10 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 			DHD_ERROR_RLMT(("%s: sbk_unclone fails ! err = %d\n",
 				__FUNCTION__, res));
 #ifdef CUSTOMER_HW2_DEBUG
-			return -ENOMEM;
+			bcm_object_trace_opr(skb, BCM_OBJDBG_REMOVE, __FUNCTION__, __LINE__);
+			dev_kfree_skb_any(skb);
+			ret = -ENOMEM;
+			goto done;
 #endif /* CUSTOMER_HW2_DEBUG */
 		}
 	}

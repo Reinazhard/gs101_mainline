@@ -3760,7 +3760,10 @@ BCMFASTPATH(dhd_start_xmit_wrapper)(struct sk_buff *skb, struct net_device *net)
 		if (!start_xmit_work) {
 			netdev_err(net,
 				   "error: failed to alloc start_xmit_work\n");
-			ret = -ENOMEM;
+			dhd->pub.tx_dropped++;
+			dev_kfree_skb_any(skb);
+			dhd_netif_start_queue(dhd->pub.bus);
+			ret = NETDEV_TX_OK;
 			goto exit;
 		}
 
@@ -3774,7 +3777,9 @@ BCMFASTPATH(dhd_start_xmit_wrapper)(struct sk_buff *skb, struct net_device *net)
 		ret = dhd_start_xmit(skb, net);
 	} else {
 		/* when bus is down */
-		ret = -ENODEV;
+		dhd->pub.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		ret = NETDEV_TX_OK;
 	}
 
 exit:
