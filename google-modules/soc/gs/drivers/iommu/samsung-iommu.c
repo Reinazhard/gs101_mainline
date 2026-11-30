@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
+#include <linux/rculist.h>
 #include <linux/slab.h>
 
 #include <soc/google/pkvm-s2mpu.h>
@@ -284,21 +285,29 @@ static void samsung_sysmmu_domain_free(struct iommu_domain *dom)
 	kfree(domain);
 }
 
-static inline void samsung_sysmmu_detach_drvdata(struct sysmmu_drvdata *data)
+static inline void samsung_sysmmu_detach_drvdata(struct sysmmu_groupdata *groupdata,
+						 struct sysmmu_drvdata *data)
 {
 	unsigned long flags;
+	bool detached = false;
 
-	spin_lock_irqsave(&data->lock, flags);
+	spin_lock_irqsave(&groupdata->sysmmu_list_lock[0], flags);
+	spin_lock(&data->lock);
 	if (--data->attached_count[0] == 0) {
 		if (pm_runtime_active(data->dev))
 			__sysmmu_disable(data);
 
-		list_del(&data->list[0]);
+		list_del_rcu(&data->list[0]);
 		data->pgtable[0] = 0;
 		data->group = NULL;
 		data->domain[0] = NULL;
+		detached = true;
 	}
-	spin_unlock_irqrestore(&data->lock, flags);
+	spin_unlock(&data->lock);
+	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[0], flags);
+
+	if (detached)
+		synchronize_rcu();
 }
 
 /* TODO: Since upstream has removed of_get_dma_window() we'll temporarily
@@ -428,7 +437,7 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
 
 		spin_lock(&drvdata->lock);
 		if (drvdata->attached_count[0]++ == 0) {
-			list_add(&drvdata->list[0], &groupdata->sysmmu_list[0]);
+			list_add_rcu(&drvdata->list[0], &groupdata->sysmmu_list[0]);
 			groupdata->has_vcr &= drvdata->has_vcr;
 			drvdata->group = group;
 			drvdata->pgtable[0] = page_table;
@@ -442,7 +451,7 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
 			spin_unlock(&drvdata->lock);
 			spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[0], flags);
 			/* The post-increment above already ran for this index. */
-			samsung_sysmmu_detach_drvdata(drvdata);
+			samsung_sysmmu_detach_drvdata(groupdata, drvdata);
 			goto err_drvdata_add;
 		}
 		spin_unlock(&drvdata->lock);
@@ -461,7 +470,7 @@ err_drvdata_add:
 	while (i-- > 0) {
 		drvdata = client->sysmmus[i];
 
-		samsung_sysmmu_detach_drvdata(drvdata);
+		samsung_sysmmu_detach_drvdata(groupdata, drvdata);
 	}
 
 	return ret;
@@ -744,19 +753,21 @@ static void samsung_sysmmu_flush_iotlb_all(struct iommu_domain *dom)
 	struct sysmmu_drvdata *drvdata;
 	struct iommu_group *group = domain->group;
 	struct sysmmu_groupdata *groupdata;
+	unsigned int vid;
 
 	if (!group)
 		return;
 	smp_rmb(); /* Ensure domain->group is read before domain->vid */
+	vid = READ_ONCE(domain->vid);
 	groupdata = iommu_group_get_iommudata(group);
-	spin_lock_irqsave(&groupdata->sysmmu_list_lock[domain->vid], flags);
-	list_for_each_entry(drvdata, &groupdata->sysmmu_list[domain->vid], list[domain->vid]) {
-		spin_lock(&drvdata->lock);
+	rcu_read_lock();
+	list_for_each_entry_rcu(drvdata, &groupdata->sysmmu_list[vid], list[vid]) {
+		spin_lock_irqsave(&drvdata->lock, flags);
 		if (drvdata->attached_count[0] && drvdata->rpm_resume)
-			__sysmmu_tlb_invalidate_all(drvdata, domain->vid);
-		spin_unlock(&drvdata->lock);
+			__sysmmu_tlb_invalidate_all(drvdata, vid);
+		spin_unlock_irqrestore(&drvdata->lock, flags);
 	}
-	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[domain->vid], flags);
+	rcu_read_unlock();
 }
 
 static int samsung_sysmmu_iotlb_sync_map(struct iommu_domain *dom,
@@ -797,19 +808,21 @@ static void samsung_sysmmu_iotlb_sync(struct iommu_domain *dom,
 	struct sysmmu_drvdata *drvdata;
 	struct iommu_group *group = domain->group;
 	struct sysmmu_groupdata *groupdata;
+	unsigned int vid;
 
 	if (!group)
 		return;
 	smp_rmb(); /* Ensure domain->group is read before domain->vid */
+	vid = READ_ONCE(domain->vid);
 	groupdata = iommu_group_get_iommudata(group);
-	spin_lock_irqsave(&groupdata->sysmmu_list_lock[domain->vid], flags);
-	list_for_each_entry(drvdata, &groupdata->sysmmu_list[domain->vid], list[domain->vid]) {
-		spin_lock(&drvdata->lock);
+	rcu_read_lock();
+	list_for_each_entry_rcu(drvdata, &groupdata->sysmmu_list[vid], list[vid]) {
+		spin_lock_irqsave(&drvdata->lock, flags);
 		if (drvdata->attached_count[0] && drvdata->rpm_resume)
-			__sysmmu_tlb_invalidate(drvdata, domain->vid, gather->start, gather->end);
-		spin_unlock(&drvdata->lock);
+			__sysmmu_tlb_invalidate(drvdata, vid, gather->start, gather->end);
+		spin_unlock_irqrestore(&drvdata->lock, flags);
 	}
-	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[domain->vid], flags);
+	rcu_read_unlock();
 }
 
 static phys_addr_t samsung_sysmmu_iova_to_phys(struct iommu_domain *dom,
@@ -1092,7 +1105,7 @@ static int samsung_sysmmu_set_dev_pasid(struct iommu_domain *dom, struct device 
 		drvdata = client->sysmmus[i];
 		spin_lock(&drvdata->lock);
 		if (drvdata->attached_count[vid]++ == 0) {
-			list_add(&drvdata->list[vid], &groupdata->sysmmu_list[vid]);
+			list_add_rcu(&drvdata->list[vid], &groupdata->sysmmu_list[vid]);
 			drvdata->pgtable[vid] = page_table;
 			drvdata->domain[vid] = domain;
 
@@ -1128,6 +1141,7 @@ static void samsung_sysmmu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
 	unsigned long map;
 	unsigned int vid = pasid;
 	unsigned int i;
+	bool detached = false;
 
 	WARN(vid >= MAX_VIDS, "VID %u for device %s above or equal maximum of %u\n",
 	     vid, dev_name(dev), MAX_VIDS);
@@ -1148,15 +1162,19 @@ static void samsung_sysmmu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
 			continue;
 		spin_lock(&drvdata->lock);
 		if (--drvdata->attached_count[vid] == 0) {
-			list_del(&drvdata->list[vid]);
+			list_del_rcu(&drvdata->list[vid]);
 			drvdata->pgtable[vid] = 0;
 			drvdata->domain[vid] = NULL;
 			if (pm_runtime_active(drvdata->dev))
 				__sysmmu_disable_vid(drvdata, vid);
+			detached = true;
 		}
 		spin_unlock(&drvdata->lock);
 	}
 	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[vid], flags);
+
+	if (detached)
+		synchronize_rcu();
 
 	/* De-allocate VID */
 	vid_map = groupdata->vid_map;
