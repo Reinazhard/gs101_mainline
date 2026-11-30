@@ -590,6 +590,7 @@ static int pt_handle_sysctl_register(struct pt_handle *handle)
 		goto exit_free_tmp_dir_path;
 	}
 
+	handle->sysctl_table = sysctl_table;
 	kfree(tmp_dir_path);
 	return 0;
 
@@ -606,6 +607,8 @@ static void pt_handle_sysctl_unregister(struct pt_handle *handle)
 		return;
 	unregister_sysctl_table(handle->sysctl_header);
 	kfree(handle->sysctl_table);
+	handle->sysctl_header = NULL;
+	handle->sysctl_table = NULL;
 }
 
 void pt_global_disable(struct pt_global *global)
