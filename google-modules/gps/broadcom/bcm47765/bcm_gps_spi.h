@@ -142,6 +142,7 @@ struct bcm_ssi_rx_frame {
 } __attribute__((__packed__));
 
 struct bbd_device;
+struct gpio_desc;
 
 struct bcm_spi_priv {
 	struct spi_device *spi;
@@ -158,10 +159,10 @@ struct bcm_spi_priv {
 	wait_queue_head_t poll_wait;		/* for poll */
 
 	/* GPIO pins */
-	int host_req;
-	int mcu_req;
-	int mcu_resp;
-	int nstandby;
+	struct gpio_desc *host_req;
+	struct gpio_desc *mcu_req;
+	struct gpio_desc *mcu_resp;
+	struct gpio_desc *nstandby;
 
 	/* IRQ and its control */
 	atomic_t irq_enabled;
