@@ -97,11 +97,14 @@ static unsigned long get_target_pages(bool from_oom, bool full_stall)
 			 (avail < MIN_FREE_PAGES ? MIN_FREE_PAGES - avail : 0);
 
 #ifdef CONFIG_SWAP
-	if (total_swap_pages > 0 && avail < MIN_FREE_PAGES * 2) {
+	if (total_swap_pages > 0) {
 		long free_swap = get_nr_swap_pages();
 		long swap_floor = total_swap_pages / 10;
 
-		if (free_swap < swap_floor) {
+		if (free_swap < swap_floor &&
+		    (full_stall || avail < MIN_FREE_PAGES * 2 ||
+		     (free_swap < total_swap_pages / 20 &&
+		      zones_below_low_wmark()))) {
 			unsigned long swap_ram_deficit;
 
 			swap_ram_deficit = (unsigned long)(swap_floor -
