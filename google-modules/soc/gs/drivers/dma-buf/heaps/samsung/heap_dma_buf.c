@@ -31,6 +31,7 @@
 struct dma_iovm_map {
 	struct list_head list;
 	struct device *dev;
+	struct iommu_domain *domain;
 	struct sg_table table;
 	unsigned long attrs;
 	unsigned int mapcnt;
@@ -62,6 +63,7 @@ static struct dma_iovm_map *dma_iova_create(struct dma_buf_attachment *a,
 	}
 
 	iovm_map->dev = a->dev;
+	iovm_map->domain = iommu_get_domain_for_dev(a->dev);
 	iovm_map->attrs = a->dma_map_attrs;
 	iovm_map->dir = dir;
 
@@ -100,6 +102,7 @@ static struct dma_iovm_map *dma_find_iovm_map(struct dma_buf_attachment *a,
 					      enum dma_data_direction dir)
 {
 	struct samsung_dma_buffer *buffer = a->dmabuf->priv;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(a->dev);
 	struct dma_iovm_map *iovm_map;
 	unsigned long attrs;
 
@@ -117,8 +120,7 @@ static struct dma_iovm_map *dma_find_iovm_map(struct dma_buf_attachment *a,
 	attrs = DMA_MAP_ATTRS(a->dma_map_attrs);
 
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if ((iommu_get_domain_for_dev(iovm_map->dev) ==
-		    iommu_get_domain_for_dev(a->dev)) &&
+		if ((iovm_map->domain == domain) &&
 		    (DMA_MAP_ATTRS(iovm_map->attrs) == attrs) &&
 		    (iovm_map->dir == dir)) {
 			return iovm_map;
@@ -131,7 +133,7 @@ static struct dma_iovm_map *dma_put_iovm_map(struct dma_buf_attachment *a,
 					     enum dma_data_direction dir)
 {
 	struct samsung_dma_buffer *buffer = a->dmabuf->priv;
-	struct dma_iovm_map *iovm_map;
+	struct dma_iovm_map *iovm_map, *to_unmap = NULL;
 
 	mutex_lock(&buffer->lock);
 	iovm_map = dma_find_iovm_map(a, dir);
@@ -140,14 +142,18 @@ static struct dma_iovm_map *dma_put_iovm_map(struct dma_buf_attachment *a,
 
 		if (!iovm_map->mapcnt && (a->dma_map_attrs & DMA_ATTR_SKIP_LAZY_UNMAP)) {
 			list_del(&iovm_map->list);
-			if (!dma_heap_tzmp_buffer(iovm_map->dev, buffer->flags))
-				dma_unmap_sgtable(iovm_map->dev, &iovm_map->table,
-						  iovm_map->dir, DMA_ATTR_SKIP_CPU_SYNC);
-			dma_iova_remove(iovm_map);
+			to_unmap = iovm_map;
 			iovm_map = NULL;
 		}
 	}
 	mutex_unlock(&buffer->lock);
+
+	if (to_unmap) {
+		if (!dma_heap_tzmp_buffer(to_unmap->dev, buffer->flags))
+			dma_unmap_sgtable(to_unmap->dev, &to_unmap->table,
+					  to_unmap->dir, DMA_ATTR_SKIP_CPU_SYNC);
+		dma_iova_remove(to_unmap);
+	}
 
 	return iovm_map;
 }
@@ -156,7 +162,7 @@ static struct dma_iovm_map *dma_get_iovm_map(struct dma_buf_attachment *a,
 					     enum dma_data_direction direction)
 {
 	struct samsung_dma_buffer *buffer = a->dmabuf->priv;
-	struct dma_iovm_map *iovm_map, *dup_iovm_map;
+	struct dma_iovm_map *iovm_map, *dup_iovm_map, *to_free = NULL;
 	int ret;
 
 	mutex_lock(&buffer->lock);
@@ -193,14 +199,18 @@ static struct dma_iovm_map *dma_get_iovm_map(struct dma_buf_attachment *a,
 	if (!dup_iovm_map) {
 		list_add(&iovm_map->list, &buffer->attachments);
 	} else {
-		if (!dma_heap_tzmp_buffer(iovm_map->dev, buffer->flags))
-			dma_unmap_sgtable(iovm_map->dev, &iovm_map->table, iovm_map->dir,
-					  DMA_ATTR_SKIP_CPU_SYNC);
-		dma_iova_remove(iovm_map);
+		to_free = iovm_map;
 		iovm_map = dup_iovm_map;
 	}
 	iovm_map->mapcnt++;
 	mutex_unlock(&buffer->lock);
+
+	if (to_free) {
+		if (!dma_heap_tzmp_buffer(to_free->dev, buffer->flags))
+			dma_unmap_sgtable(to_free->dev, &to_free->table, to_free->dir,
+					  DMA_ATTR_SKIP_CPU_SYNC);
+		dma_iova_remove(to_free);
+	}
 
 	return iovm_map;
 }
@@ -238,14 +248,23 @@ static int samsung_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
 	struct dma_iovm_map *iovm_map;
+	bool synced = false;
 
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return 0;
 
 	mutex_lock(&buffer->lock);
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev))
-			dma_sync_sgtable_for_cpu(iovm_map->dev, &iovm_map->table, direction);
+		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
+			if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
+				dma_sync_sgtable_for_cpu(iovm_map->dev, &iovm_map->table,
+							 direction);
+			} else if (!synced) {
+				dma_sync_sgtable_for_cpu(iovm_map->dev, &iovm_map->table,
+							 direction);
+				synced = true;
+			}
+		}
 	}
 	mutex_unlock(&buffer->lock);
 
@@ -257,14 +276,23 @@ static int samsung_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
 	struct dma_iovm_map *iovm_map;
+	bool synced = false;
 
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return 0;
 
 	mutex_lock(&buffer->lock);
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev))
-			dma_sync_sgtable_for_device(iovm_map->dev, &iovm_map->table, direction);
+		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
+			if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
+				dma_sync_sgtable_for_device(iovm_map->dev, &iovm_map->table,
+							    direction);
+			} else if (!synced) {
+				dma_sync_sgtable_for_device(iovm_map->dev, &iovm_map->table,
+							    direction);
+				synced = true;
+			}
+		}
 	}
 	mutex_unlock(&buffer->lock);
 
@@ -277,7 +305,7 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
 	struct device *dev = dma_heap_get_dev(buffer->heap->dma_heap);
 	struct dma_iovm_map *iovm_map;
-	struct sg_table *sgt = NULL;
+	bool need_sync = false;
 	struct scatterlist *sg;
 	int i;
 	unsigned int size;
@@ -288,16 +316,16 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 	mutex_lock(&buffer->lock);
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {
 		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
-			sgt = &iovm_map->table;
+			need_sync = true;
 			break;
 		}
 	}
 	mutex_unlock(&buffer->lock);
 
-	if (!sgt)
+	if (!need_sync)
 		return;
 
-	for_each_sgtable_sg(sgt, sg, i) {
+	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
 		dma_addr_t dma_addr;
 
 		if (offset >= sg->length) {
@@ -345,8 +373,10 @@ static int samsung_heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
 	struct sg_table *table = &buffer->sg_table;
 	unsigned long addr = vma->vm_start;
-	struct sg_page_iter piter;
-	int ret;
+	unsigned long pgoff = vma->vm_pgoff;
+	unsigned long len = vma->vm_end - vma->vm_start;
+	struct scatterlist *sg;
+	int i, ret;
 
 	if (dma_heap_flags_static_protected(buffer->flags)) {
 		perr("mmap() to protected buffer is not allowed");
@@ -359,16 +389,28 @@ static int samsung_heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	if (dma_heap_flags_uncached(buffer->flags))
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 
-	for_each_sgtable_page(table, &piter, vma->vm_pgoff) {
-		struct page *page = sg_page_iter_page(&piter);
+	for_each_sgtable_sg(table, sg, i) {
+		unsigned long sg_pages = sg->length >> PAGE_SHIFT;
+		unsigned long pfn, map_len;
 
-		ret = remap_pfn_range(vma, addr, page_to_pfn(page), PAGE_SIZE,
+		if (pgoff >= sg_pages) {
+			pgoff -= sg_pages;
+			continue;
+		}
+
+		pfn = page_to_pfn(sg_page(sg)) + (sg->offset >> PAGE_SHIFT) + pgoff;
+		map_len = min(len, (sg_pages - pgoff) << PAGE_SHIFT);
+
+		ret = remap_pfn_range(vma, addr, pfn, map_len,
 				      vma->vm_page_prot);
 		if (ret)
 			return ret;
-		addr += PAGE_SIZE;
-		if (addr >= vma->vm_end)
-			return 0;
+
+		addr += map_len;
+		len -= map_len;
+		pgoff = 0;
+		if (!len)
+			break;
 	}
 	return 0;
 }
@@ -377,20 +419,22 @@ static void *samsung_heap_do_vmap(struct samsung_dma_buffer *buffer)
 {
 	struct sg_table *table = &buffer->sg_table;
 	unsigned int npages = PAGE_ALIGN(buffer->len) / PAGE_SIZE;
-	struct page **pages = vmalloc(sizeof(struct page *) * npages);
-	struct page **tmp = pages;
+	struct page **pages;
+	struct page **tmp;
 	struct sg_page_iter piter;
 	pgprot_t pgprot;
 	void *vaddr;
-
-	if (!pages)
-		return ERR_PTR(-ENOMEM);
 
 	if (dma_heap_flags_static_protected(buffer->flags)) {
 		perr("vmap() to protected buffer is not allowed");
 		return ERR_PTR(-EACCES);
 	}
 
+	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return ERR_PTR(-ENOMEM);
+
+	tmp = pages;
 	pgprot = dma_heap_flags_uncached(buffer->flags) ?
 		pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL;
 
@@ -400,7 +444,7 @@ static void *samsung_heap_do_vmap(struct samsung_dma_buffer *buffer)
 	}
 
 	vaddr = vmap(pages, npages, VM_MAP, pgprot);
-	vfree(pages);
+	kvfree(pages);
 
 	if (!vaddr)
 		return ERR_PTR(-ENOMEM);
