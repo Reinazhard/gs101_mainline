@@ -88,7 +88,7 @@ static void bbd_init_stat(struct bbd_device *bbd)
 	stat1hz->bbd = bbd;
 	stat1hz->min_rx_lat = (u64)-1;
 	stat1hz->min_rx_dur = (u64)-1;
-	stat1hz->workq = create_singlethread_workqueue("BBD_1HZ_TICK");
+	stat1hz->workq = alloc_ordered_workqueue("BBD_1HZ_TICK", 0);
 }
 
 static void bbd_exit_stat(struct bbd_device *bbd)
@@ -180,7 +180,7 @@ void bbd_disable_stat(struct bbd_device *bbd)
 		dev_dbg(bbd->dev, "1HZ stat already disabled. skipping.\n");
 		return;
 	}
-	del_timer_sync(&stat1hz->timer);
+	timer_delete_sync(&stat1hz->timer);
 	cancel_work_sync(&stat1hz->work);
 	stat1hz->enabled = false;
 }
