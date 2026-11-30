@@ -59,15 +59,9 @@ void heap_cache_flush(struct samsung_dma_buffer *buffer)
 void heap_sgtable_pages_clean(struct sg_table *sgt)
 {
 	struct sg_page_iter piter;
-	struct page *p;
-	void *vaddr;
 
-	for_each_sgtable_page(sgt, &piter, 0) {
-		p = sg_page_iter_page(&piter);
-		vaddr = kmap_atomic(p);
-		memset(vaddr, 0, PAGE_SIZE);
-		kunmap_atomic(vaddr);
-	}
+	for_each_sgtable_page(sgt, &piter, 0)
+		clear_highpage(sg_page_iter_page(&piter));
 }
 
 /*
@@ -84,12 +78,8 @@ void heap_page_clean(struct page *pages, unsigned long size)
 
 	nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
 
-	for (i = 0; i < nr_pages; i++) {
-		void *vaddr = kmap_atomic(&pages[i]);
-
-		memset(vaddr, 0, PAGE_SIZE);
-		kunmap_atomic(vaddr);
-	}
+	for (i = 0; i < nr_pages; i++)
+		clear_highpage(&pages[i]);
 }
 
 struct samsung_dma_buffer *samsung_dma_buffer_alloc(struct samsung_dma_heap *samsung_dma_heap,
@@ -422,6 +412,7 @@ err_cma:
 static void __exit samsung_dma_heap_exit(void)
 {
 	system_dma_heap_exit();
+	gcma_dma_heap_exit();
 	carveout_dma_heap_exit();
 	cma_dma_heap_exit();
 	chunk_dma_heap_exit();

@@ -200,7 +200,8 @@ static struct dma_buf *chunk_heap_allocate(struct dma_heap *heap, unsigned long 
 	return dmabuf;
 
 err_export:
-	protret = chunk_heap_unprotect(buffer);
+	if (dma_heap_flags_protected(samsung_dma_heap->flags))
+		protret = chunk_heap_unprotect(buffer);
 err_prot:
 	samsung_dma_buffer_free(buffer);
 err_buffer:
