@@ -336,6 +336,7 @@ static inline unsigned long __pkvm_el2_mod_va(struct pkvm_el2_module *mod, void 
 }
 
 void pkvm_el2_mod_frob_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs, char *secstrings);
+int pkvm_load_early_modules(void);
 #else
 static inline int __pkvm_load_el2_module(struct module *this)
 {
@@ -362,9 +363,12 @@ static inline unsigned long __pkvm_el2_mod_va(void *mod, void *kern_va)
 	WARN_ON(1);
 	return 0;
 }
-#endif /* CONFIG_MODULES && KVM */
 
-int pkvm_load_early_modules(void);
+static inline int pkvm_load_early_modules(void)
+{
+	return 0;
+}
+#endif /* CONFIG_MODULES && KVM */
 
 #ifdef MODULE
 /*
