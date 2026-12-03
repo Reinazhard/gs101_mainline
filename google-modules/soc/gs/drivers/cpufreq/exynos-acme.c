@@ -381,6 +381,8 @@ static int exynos_cpufreq_init(struct cpufreq_policy *policy)
 	tensor_aio_init_cpu_domain(domain);
 #endif
 
+	enable_domain(domain);
+
 	pr_info("CPUFREQ domain%d registered\n", domain->id);
 
 	return 0;
@@ -496,7 +498,9 @@ static int __exynos_cpufreq_target(struct cpufreq_policy *policy,
 	}
 #endif
 
-	if (target_freq > domain->user_max_qos_req.pnode.prio) {
+	if (target_freq > (freq_qos_request_active(&domain->user_max_qos_req) ?
+			   domain->user_max_qos_req.pnode.prio :
+			   domain->soft_max_freq)) {
 		ret = -EINVAL;
 		goto out;
 	}
