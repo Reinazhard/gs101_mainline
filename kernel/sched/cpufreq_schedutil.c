@@ -9,6 +9,7 @@
 #include "sched.h"
 
 #define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
+#define IOWAIT_BOOST_MAX	(SCHED_CAPACITY_SCALE / 2)
 
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
@@ -377,7 +378,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	/* Double the boost at each request */
 	if (sg_cpu->iowait_boost) {
 		sg_cpu->iowait_boost =
-			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
+			min_t(unsigned int, sg_cpu->iowait_boost << 1, IOWAIT_BOOST_MAX);
 		return;
 	}
 

@@ -8312,7 +8312,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 	update_curr_eevdf(cfs_rq);
 
-	should_iowait_boost = p->in_iowait;
+	should_iowait_boost = p->in_iowait && p->prio <= DEFAULT_PRIO;
 	trace_android_rvh_set_iowait(p, rq, &should_iowait_boost);
 
 	if (flags & ENQUEUE_DELAYED) {
