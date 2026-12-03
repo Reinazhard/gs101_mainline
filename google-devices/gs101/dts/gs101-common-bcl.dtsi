@@ -8,6 +8,7 @@
 
 #include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/soc/google/gs101-bcl.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 
 / {
 	fragment@battery {
@@ -50,6 +51,7 @@
 				cpu2_cluster = <6>;
 				smpl_ctrl = <0xA4>; /* 3.1V, No HYS, 0us Debounce */
 				non_monitored_module_ids = <AUDIO_MITIGATION_ID HAPTICS_MITIGATION_ID>;
+				ifpmic_irq_drv_en;
 
 				ifpmic_irq_mapping {
 					sys_uvlo1_cnt = <1>;
@@ -204,6 +206,37 @@
 						cpucl2 = <2294000 2294000>;
 						gpu = <649000 649000>;
 						tpu = <627000 627000>;
+					};
+				};
+			};
+			max77759_bcl_irq: max77759-bcl-irq {
+				compatible = "max77759-bcl-irq";
+				status = "okay";
+
+				ifpmic = <&max77759_chg>;
+
+				gpios = <&gpa5 5 0>,
+					<&gpa5 6 0>;
+				max77759-bcl-interrupts {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					uvlo1: interrupt@0 {
+						reg = <0>;
+						label = "uvlo1";
+						interrupts-extended = <&gpa5 5 0
+							IRQ_TYPE_EDGE_RISING>;
+						interrupt-parent = <&gpa5>;
+						interrupt-name = "vd1";
+						irq-handler = "vdroop";
+					};
+					uvlo2: interrupt@1 {
+						reg = <1>;
+						label = "uvlo2";
+						interrupts-extended = <&gpa5 6 0
+							IRQ_TYPE_EDGE_RISING>;
+						interrupt-parent = <&gpa5>;
+						interrupt-name = "vd2";
+						irq-handler = "vdroop";
 					};
 				};
 			};
