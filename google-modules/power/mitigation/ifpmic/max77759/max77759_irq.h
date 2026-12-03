@@ -14,6 +14,7 @@
 
 int max77759_ifpmic_setup(struct bcl_device *bcl_dev, struct platform_device *pdev);
 int google_bcl_max77759_vimon_init(struct bcl_device *bcl_dev);
+extern struct platform_driver max77759_bcl_irq_driver;
 static inline int evt_cnt_rd_and_clr(struct bcl_device *bcl_dev, int idx, bool update_evt_cnt) {
     return 0;
 }

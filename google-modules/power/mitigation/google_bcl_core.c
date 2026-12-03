@@ -378,7 +378,33 @@ static struct platform_driver google_bcl_driver = {
 	},
 };
 
-module_platform_driver(google_bcl_driver);
+static int __init google_bcl_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&google_bcl_driver);
+	if (ret)
+		return ret;
+
+	if (IS_ENABLED(CONFIG_GOOGLE_BCL_MAX77759)) {
+		ret = platform_driver_register(&max77759_bcl_irq_driver);
+		if (ret) {
+			platform_driver_unregister(&google_bcl_driver);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+module_init(google_bcl_init);
+
+static void __exit google_bcl_exit(void)
+{
+	if (IS_ENABLED(CONFIG_GOOGLE_BCL_MAX77759))
+		platform_driver_unregister(&max77759_bcl_irq_driver);
+	platform_driver_unregister(&google_bcl_driver);
+}
+module_exit(google_bcl_exit);
 
 MODULE_SOFTDEP("pre: i2c-acpm");
 MODULE_DESCRIPTION("Google Battery Current Limiter");

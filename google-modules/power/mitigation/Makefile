@@ -37,6 +37,7 @@ endif
 ifneq ($(filter y m,$(CONFIG_GOOGLE_BCL_MAX77759) $(CONFIG_SOC_GS101)),)
 subdir-ccflags-y		+= -DCONFIG_GOOGLE_BCL_MAX77759=1
 google_bcl-y			+= ifpmic/max77759/max77759_vdroop.o
+google_bcl-y			+= ifpmic/max77759/max77759_bcl_irq.o
 endif
 
 KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
