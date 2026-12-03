@@ -19,6 +19,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
+#include <linux/sched.h>
 
 #include <trace/hooks/cpuidle.h>
 
@@ -542,7 +543,8 @@ static void enter_power_mode(int cpu, struct power_mode *mode)
 	 */
 	switch (mode->type) {
 	case POWERMODE_TYPE_CLUSTER:
-		cal_cluster_disable(mode->cal_id);
+		if (!cal_cluster_disable(mode->cal_id))
+			sched_set_cpus_cpd(&mode->siblings, true);
 		break;
 	case POWERMODE_TYPE_SYSTEM:
 		if (system_disabled)
@@ -576,7 +578,8 @@ static void exit_power_mode(int cpu, struct power_mode *mode, int cancel)
 
 	switch (mode->type) {
 	case POWERMODE_TYPE_CLUSTER:
-		cal_cluster_enable(mode->cal_id);
+		if (!cal_cluster_enable(mode->cal_id))
+			sched_set_cpus_cpd(&mode->siblings, false);
 		break;
 	case POWERMODE_TYPE_SYSTEM:
 		if (!system_disabled)
@@ -784,8 +787,9 @@ static int cpuhp_cpupm_online(unsigned int cpu)
 
 		cpumask_and(&mask, &mode->siblings, cpu_online_mask);
 
-		if (cpumask_weight(&mask) == 0)
-			cal_cluster_enable(mode->cal_id);
+		if (cpumask_weight(&mask) == 0 &&
+		    !cal_cluster_enable(mode->cal_id))
+			sched_set_cpus_cpd(&mode->siblings, false);
 	}
 
 	cal_cpu_enable(cpu);
@@ -818,8 +822,9 @@ static int cpuhp_cpupm_offline(unsigned int cpu)
 
 		cpumask_and(&mask, &mode->siblings, cpu_online_mask);
 
-		if (cpumask_weight(&mask) == 1)
-			cal_cluster_disable(mode->cal_id);
+		if (cpumask_weight(&mask) == 1 &&
+		    !cal_cluster_disable(mode->cal_id))
+			sched_set_cpus_cpd(&mode->siblings, true);
 	}
 
 	return 0;
@@ -987,8 +992,9 @@ static int exynos_cpupm_mode_init(struct platform_device *pdev)
 		 * CPUPM cannot know cal-id at that time.
 		 * Explicitly call cal_cluster_enable() here.
 		 */
-		if (mode->type == POWERMODE_TYPE_CLUSTER)
-			cal_cluster_enable(mode->cal_id);
+		if (mode->type == POWERMODE_TYPE_CLUSTER &&
+		    !cal_cluster_enable(mode->cal_id))
+			sched_set_cpus_cpd(&mode->siblings, false);
 	}
 
 	wakeup_mask_init(pdev->dev.of_node);

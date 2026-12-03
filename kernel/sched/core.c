@@ -3784,6 +3784,23 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 }
 EXPORT_SYMBOL_GPL(set_task_cpu);
 
+#ifdef CONFIG_SMP
+cpumask_t sched_cpd_cpus __read_mostly;
+
+void sched_set_cpus_cpd(const struct cpumask *cpus, bool cpd)
+{
+	int cpu;
+
+	for_each_cpu(cpu, cpus) {
+		if (cpd)
+			cpumask_set_cpu(cpu, &sched_cpd_cpus);
+		else
+			cpumask_clear_cpu(cpu, &sched_cpd_cpus);
+	}
+}
+EXPORT_SYMBOL_GPL(sched_set_cpus_cpd);
+#endif
+
 static void __migrate_swap_task(struct task_struct *p, int cpu)
 {
 	if (task_on_rq_queued(p)) {

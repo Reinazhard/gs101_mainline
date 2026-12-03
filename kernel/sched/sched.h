@@ -3708,6 +3708,7 @@ extern unsigned long cpu_util_cfs_boost(int cpu);
 #ifdef CONFIG_SMP
 extern int sched_eas_select_cpu(struct task_struct *p, int prev_cpu);
 extern void check_migrate_rt_task(struct rq *rq);
+extern cpumask_t sched_cpd_cpus;
 #else
 static inline int sched_eas_select_cpu(struct task_struct *p, int prev_cpu)
 {

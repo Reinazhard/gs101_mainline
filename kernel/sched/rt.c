@@ -1895,6 +1895,11 @@ static int find_least_loaded_rt_cpu(struct task_struct *sched_ctx,
 			if (idle_state)
 				lat = idle_state->exit_latency;
 			util = 0;
+
+			if (cpumask_test_cpu(cpu, &sched_cpd_cpus)) {
+				imp = UINT_MAX;
+				lat = UINT_MAX - 1;
+			}
 		} else {
 			util = cpu_util_cfs(cpu) + cpu_util_rt(rq);
 		}

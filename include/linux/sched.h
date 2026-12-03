@@ -1980,6 +1980,11 @@ extern void release_user_cpus_ptr(struct task_struct *p);
 extern int dl_task_check_affinity(struct task_struct *p, const struct cpumask *mask);
 extern void force_compatible_cpus_allowed_ptr(struct task_struct *p);
 extern void relax_compatible_cpus_allowed_ptr(struct task_struct *p);
+#ifdef CONFIG_SMP
+extern void sched_set_cpus_cpd(const struct cpumask *cpus, bool cpd);
+#else
+static inline void sched_set_cpus_cpd(const struct cpumask *cpus, bool cpd) { }
+#endif
 
 extern int yield_to(struct task_struct *p, bool preempt);
 extern void set_user_nice(struct task_struct *p, long nice);
