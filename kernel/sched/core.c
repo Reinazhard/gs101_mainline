@@ -70,6 +70,7 @@
 #include <linux/workqueue_api.h>
 #include <linux/livepatch_sched.h>
 #include <linux/tensor_aio.h>
+#include <linux/suspend.h>
 
 #ifdef CONFIG_PREEMPT_DYNAMIC
 # ifdef CONFIG_GENERIC_IRQ_ENTRY
@@ -1839,6 +1840,10 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
  *   group or in an autogroup
  * - the system default clamp value, defined by the sysadmin
  */
+#ifdef CONFIG_PM_SLEEP
+static DEFINE_STATIC_KEY_FALSE(sched_in_suspend_resume);
+#endif
+
 static inline struct uclamp_se
 uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 {
@@ -1850,6 +1855,14 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	trace_android_rvh_uclamp_eff_get(p, clamp_id, &uc_max, &uc_eff, &ret);
 	if (ret)
 		return uc_eff;
+
+#ifdef CONFIG_PM_SLEEP
+	/* Boost tasks during suspend/resume to avoid stalling on min OPP */
+	if (clamp_id == UCLAMP_MIN &&
+	    static_branch_unlikely(&sched_in_suspend_resume) &&
+	    uc_req.value < SCHED_CAPACITY_SCALE / 4)
+		uclamp_se_set(&uc_req, SCHED_CAPACITY_SCALE / 4, false);
+#endif
 
 	/* System default restrictions always apply */
 	if (unlikely(uc_req.value > uc_max.value))
@@ -2269,6 +2282,35 @@ static void __init init_uclamp(void)
 #endif
 	}
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int sched_uclamp_pm_notify(struct notifier_block *nb,
+				  unsigned long mode, void *_unused)
+{
+	switch (mode) {
+	case PM_SUSPEND_PREPARE:
+		static_branch_enable(&sched_in_suspend_resume);
+		break;
+	case PM_POST_SUSPEND:
+		static_branch_disable(&sched_in_suspend_resume);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block sched_uclamp_pm_nb = {
+	.notifier_call = sched_uclamp_pm_notify,
+};
+
+static int __init sched_uclamp_pm_init(void)
+{
+	return register_pm_notifier(&sched_uclamp_pm_nb);
+}
+late_initcall(sched_uclamp_pm_init);
+#endif /* CONFIG_PM_SLEEP */
 
 #else /* !CONFIG_UCLAMP_TASK: */
 static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p, int flags) { }
