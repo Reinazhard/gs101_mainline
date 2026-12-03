@@ -5,6 +5,7 @@ ccflags-y			+= -DCONFIG_ABROLHOS=1
 
 ccflags-y	+= -I$(ROOT_DIR)/private/google-modules/power/mitigation -DCONFIG_GOOGLE_BCL
 ccflags-y	+= -I$(srctree)/google-modules/soc/gs/include
+ccflags-y	+= -I$(srctree)/drivers/thermal
 
 edgetpu-objs	:= edgetpu-mailbox.o edgetpu-mapping.o edgetpu-dmabuf.o edgetpu-async.o edgetpu-iremap-pool.o edgetpu-sw-watchdog.o edgetpu-firmware.o edgetpu-firmware-util.o edgetpu-domain-pool.o
 

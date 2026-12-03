@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/thermal.h>
 #include <linux/version.h>
+#include <thermal_core.h>
 
 #include "edgetpu-config.h"
 #include "edgetpu-internal.h"
@@ -329,11 +330,7 @@ static ssize_t user_vote_store(struct device *dev, struct device_attribute *attr
 	cdev->updated = false;
 	mutex_unlock(&cdev->lock);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
 	thermal_cdev_update(cdev);
-#elif IS_ENABLED(CONFIG_THERMAL)
-	dev_err(dev, "Thermal update not implemented");
-#endif
 
 	return count;
 }
