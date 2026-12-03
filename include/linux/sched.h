@@ -793,6 +793,12 @@ struct uclamp_se {
 };
 #endif /* CONFIG_UCLAMP_TASK */
 
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+void sched_thermal_set_bg_uclamp_max(unsigned int uclamp_max);
+#else
+static inline void sched_thermal_set_bg_uclamp_max(unsigned int uclamp_max) { }
+#endif
+
 union rcu_special {
 	struct {
 		u8			blocked;

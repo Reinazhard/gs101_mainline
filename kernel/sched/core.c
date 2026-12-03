@@ -1805,6 +1805,35 @@ static void uclamp_update_util_min_rt_default(struct task_struct *p)
 	__uclamp_update_util_min_rt_default(p);
 }
 
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+static unsigned int sched_thermal_bg_uclamp_max __read_mostly = SCHED_CAPACITY_SCALE;
+
+void sched_thermal_set_bg_uclamp_max(unsigned int uclamp_max)
+{
+	if (uclamp_max > SCHED_CAPACITY_SCALE)
+		uclamp_max = SCHED_CAPACITY_SCALE;
+	WRITE_ONCE(sched_thermal_bg_uclamp_max, uclamp_max);
+}
+EXPORT_SYMBOL_GPL(sched_thermal_set_bg_uclamp_max);
+
+static bool cpu_cgroup_is_thermal_bg(struct cgroup_subsys_state *css)
+{
+	char name[32];
+
+	if (!css->cgroup)
+		return false;
+
+	if (cgroup_name(css->cgroup, name, sizeof(name)) < 0)
+		return false;
+
+	return !strcmp(name, "background") ||
+	       !strcmp(name, "system-background") ||
+	       !strcmp(name, "restricted") ||
+	       !strcmp(name, "dex2oat") ||
+	       !strcmp(name, "ota");
+}
+#endif
+
 static inline struct uclamp_se
 uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 {
@@ -1824,6 +1853,15 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 
 	tg_min = task_group(p)->uclamp[UCLAMP_MIN].value;
 	tg_max = task_group(p)->uclamp[UCLAMP_MAX].value;
+	if (unlikely(task_group(p)->thermal_bg_shed)) {
+		unsigned int bg_max = READ_ONCE(sched_thermal_bg_uclamp_max);
+
+		if (bg_max < tg_max) {
+			tg_max = bg_max;
+			if (tg_min > tg_max)
+				tg_min = tg_max;
+		}
+	}
 	value = uc_req.value;
 	value = clamp(value, tg_min, tg_max);
 	uclamp_se_set(&uc_req, value, false);
@@ -10569,6 +10607,8 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 		sched_online_group(tg, parent);
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
+	tg->thermal_bg_shed = (parent && parent->thermal_bg_shed) ||
+			      cpu_cgroup_is_thermal_bg(css);
 	/* Propagate the effective uclamp value for the new group */
 	guard(mutex)(&uclamp_mutex);
 	guard(rcu)();
