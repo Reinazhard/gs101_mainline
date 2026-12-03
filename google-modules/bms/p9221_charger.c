@@ -8396,9 +8396,10 @@ static int p9221_wlc_disable_callback(struct gvotable_election *el,
 		 * checks unreliable. This path is also taken for hardware configurations
 		 * that require EOP for state control.
 		 */
-		charger->send_eop = gvotable_get_int_vote(charger->dc_icl_votable,
-					THERMAL_DAEMON_VOTER) == 0 ||
-					defender_disabling_now;
+		charger->send_eop = charger->online &&
+			(gvotable_get_int_vote(charger->dc_icl_votable,
+					       THERMAL_DAEMON_VOTER) == 0 ||
+			 defender_disabling_now);
 		if ((!gvotable_get_int_vote(el, P9221_WLC_VOTER) && !charger->send_eop) ||
 			defender_disabling_now)
 			val = P9221_EOP_RESTART_POWER; /* auto restart */
