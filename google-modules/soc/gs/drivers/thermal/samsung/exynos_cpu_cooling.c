@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/cpu.h>
 #include <linux/units.h>
+#include <linux/sched.h>
 
 #include <soc/google/tmu.h>
 #include <soc/google/cal-if.h>
@@ -124,6 +125,7 @@ struct exynos_cpu_cooling_device {
 
 	struct thermal_zone_device *tzd;
 	struct thermal_cooling_device *tj_cdev;
+	int tzid;
 	unsigned long sysfs_req;
 	bool sysfs_req_bypass;
 	bool apply_dsu_bci_constraints;
@@ -136,6 +138,58 @@ struct exynos_cpu_cooling_device {
 static DEFINE_IDA(cpufreq_ida);
 static DEFINE_MUTEX(cooling_list_lock);
 static LIST_HEAD(cpufreq_cdev_list);
+
+#define THERMAL_CPU_CLUSTERS	3
+
+static atomic_t cluster_thermal_pct[THERMAL_CPU_CLUSTERS];
+static bool bg_uclamp_shed_enable = true;
+module_param(bg_uclamp_shed_enable, bool, 0644);
+MODULE_PARM_DESC(bg_uclamp_shed_enable,
+		 "Cap background cgroup uclamp.max under thermal pressure");
+
+static void exynos_cpu_apply_bg_uclamp(void)
+{
+	int max_pct;
+	unsigned int bg_max;
+
+	if (!READ_ONCE(bg_uclamp_shed_enable)) {
+		sched_thermal_set_bg_uclamp_max(SCHED_CAPACITY_SCALE);
+		return;
+	}
+
+	max_pct = max3(atomic_read(&cluster_thermal_pct[0]),
+		       atomic_read(&cluster_thermal_pct[1]),
+		       atomic_read(&cluster_thermal_pct[2]));
+
+	if (max_pct <= 0)
+		bg_max = SCHED_CAPACITY_SCALE;
+	else if (max_pct < 25)
+		bg_max = 512;
+	else if (max_pct < 50)
+		bg_max = 320;
+	else
+		bg_max = 192;
+
+	sched_thermal_set_bg_uclamp_max(bg_max);
+}
+
+static void exynos_cpu_update_bg_uclamp(struct exynos_cpu_cooling_device *cpufreq_cdev,
+					unsigned long tj_state)
+{
+	unsigned long raw_state;
+	unsigned int pct;
+
+	if (cpufreq_cdev->tzid < 0 || cpufreq_cdev->tzid >= THERMAL_CPU_CLUSTERS)
+		return;
+
+	raw_state = cpufreq_cdev->sysfs_req_bypass ?
+		    tj_state : max(tj_state, cpufreq_cdev->sysfs_req);
+	pct = cpufreq_cdev->max_level ?
+	      (unsigned int)((raw_state * 100) / cpufreq_cdev->max_level) : 0;
+
+	atomic_set(&cluster_thermal_pct[cpufreq_cdev->tzid], (int)pct);
+	exynos_cpu_apply_bg_uclamp();
+}
 
 static int init_dsu_bci_constraint_table_dt(struct exynos_cpu_cooling_device *cpufreq_cdev,
                                     struct device_node *dn)
@@ -661,14 +715,19 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 				 unsigned long state)
 {
 	struct exynos_cpu_cooling_device *cpufreq_cdev = cdev->devdata;
+	unsigned long tj_state;
 	int ret = 0;
 
 	/* Request state should be less than max_level */
 	if (WARN_ON(state > cpufreq_cdev->max_level))
 		return -EINVAL;
 
+	tj_state = state;
+
 	if (!cpufreq_cdev->sysfs_req_bypass)
 		state = max(cpufreq_cdev->sysfs_req, state);
+
+	exynos_cpu_update_bg_uclamp(cpufreq_cdev, tj_state);
 
 	/* Check if the old cooling action is same as new cooling action */
 	if (cpufreq_cdev->cpufreq_state == state)
@@ -1144,6 +1203,8 @@ __exynos_cpu_cooling_register(struct device_node *np,
 		goto remove_ida;
 	}
 
+	cpufreq_cdev->tzid = exynos_cpu_cooling_name_to_tzid(cooling_name);
+
 	cdev = thermal_of_cooling_device_register(np, 0, dev_name, cpufreq_cdev,
 						  cooling_ops);
 	if (IS_ERR(cdev))
@@ -1198,10 +1259,9 @@ __exynos_cpu_cooling_register(struct device_node *np,
 		cpufreq_cdev->apply_dsu_bci_constraints = false;
 	}
 
-	ret = exynos_cpu_cooling_name_to_tzid(cooling_name);
-	if (ret >= 0) {
+	if (cpufreq_cdev->tzid >= 0) {
 		cpufreq_cdev->tj_cdev =
-			gs_tmu_tj_cdev_register(cooling_name, ret,
+			gs_tmu_tj_cdev_register(cooling_name, cpufreq_cdev->tzid,
 						cpufreq_cdev->max_level);
 		if (IS_ERR(cpufreq_cdev->tj_cdev)) {
 			pr_warn("%s: failed to register %s-tj cooling device: %ld\n",
