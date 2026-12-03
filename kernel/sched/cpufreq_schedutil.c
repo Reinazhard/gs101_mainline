@@ -78,6 +78,26 @@ static bool sugov_should_rate_limit(struct sugov_policy *sg_policy, u64 time)
 	return delta_ns < sg_policy->freq_update_delay_ns;
 }
 
+static bool sugov_should_down_rate_limit(struct sugov_policy *sg_policy,
+					 u64 time, unsigned int next_freq)
+{
+	s64 delta_ns = time - sg_policy->last_freq_update_time;
+
+	if (delta_ns <= 0)
+		return true;
+	if (delta_ns >= sg_policy->freq_update_delay_ns)
+		return false;
+
+	/*
+	 * Scale the downward delay by next_freq / cur_freq so large load drops
+	 * step down quickly while small step-downs hold across frame periods.
+	 * Guarded above so delta_ns < freq_update_delay_ns (~16 ms) prevents
+	 * u64 overflow when multiplying by kHz frequencies.
+	 */
+	return (u64)delta_ns * sg_policy->next_freq <
+	       (u64)sg_policy->freq_update_delay_ns * next_freq;
+}
+
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 {
 	/*
@@ -164,7 +184,7 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 		return false;
 
 	if (next_freq < sg_policy->next_freq &&
-	    sugov_should_rate_limit(sg_policy, time)) {
+	    sugov_should_down_rate_limit(sg_policy, time, next_freq)) {
 		/*
 		 * The cache no longer describes sg_policy->next_freq, so
 		 * invalidate it; otherwise the shortcut in get_next_freq()
