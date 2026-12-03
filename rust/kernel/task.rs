@@ -346,6 +346,18 @@ impl Task {
         // SAFETY: By the type invariant, `self.0.get()` is a valid task_struct pointer.
         unsafe { bindings::set_user_nice(self.0.get(), nice as kernel::ffi::c_long) };
     }
+
+    /// Inherit or clear utilization clamp performance inheritance from `pi_task`.
+    #[inline]
+    pub fn set_uclamp_pi(&self, pi_task: Option<&Task>, pi_type: u32) {
+        let pi_ptr = match pi_task {
+            Some(t) => t.as_ptr(),
+            None => core::ptr::null_mut(),
+        };
+        // SAFETY: By the type invariant, `self.0.get()` is a valid task_struct pointer,
+        // and `pi_ptr` is either null or a valid task_struct pointer.
+        unsafe { bindings::sched_set_uclamp_pi(self.0.get(), pi_ptr, pi_type) };
+    }
 }
 
 impl CurrentTask {

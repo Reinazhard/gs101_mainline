@@ -406,6 +406,10 @@ enum uclamp_id {
 	UCLAMP_CNT
 };
 
+#define UCLAMP_PI_RTMUTEX	0
+#define UCLAMP_PI_BINDER	1
+#define UCLAMP_PI_CNT		2
+
 extern struct root_domain def_root_domain;
 extern struct mutex sched_domains_mutex;
 extern void sched_domains_mutex_lock(void);
@@ -935,6 +939,11 @@ struct task_struct {
 	 * Must be updated with task_rq_lock() held.
 	 */
 	struct uclamp_se		uclamp[UCLAMP_CNT];
+	/*
+	 * Utilization clamp values inherited across RT-mutex and Binder PI.
+	 * Must be updated with task_rq_lock() held.
+	 */
+	u16				uclamp_pi[UCLAMP_PI_CNT][UCLAMP_CNT];
 #endif
 
 	struct sched_statistics         stats;
@@ -1992,6 +2001,8 @@ extern int task_curr(const struct task_struct *p);
 extern int idle_cpu(int cpu);
 extern int sched_setscheduler(struct task_struct *, int, const struct sched_param *);
 extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sched_param *);
+extern void sched_set_uclamp_pi(struct task_struct *p, struct task_struct *pi_task,
+				unsigned int type);
 extern void sched_set_fifo(struct task_struct *p);
 extern void sched_set_fifo_low(struct task_struct *p);
 extern void sched_set_fifo_secondary(struct task_struct *p);

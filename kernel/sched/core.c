@@ -1845,16 +1845,27 @@ static DEFINE_STATIC_KEY_FALSE(sched_in_suspend_resume);
 #endif
 
 static inline struct uclamp_se
-uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
+__uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id,
+		 unsigned int skip_pi_type)
 {
 	struct uclamp_se uc_req = uclamp_tg_restrict(p, clamp_id);
 	struct uclamp_se uc_max = uclamp_default[clamp_id];
 	struct uclamp_se uc_eff;
+	unsigned int pi_val = 0;
 	int ret = 0;
+	int i;
 
 	trace_android_rvh_uclamp_eff_get(p, clamp_id, &uc_max, &uc_eff, &ret);
 	if (ret)
 		return uc_eff;
+
+	for (i = 0; i < UCLAMP_PI_CNT; i++) {
+		if (i == skip_pi_type)
+			continue;
+		pi_val = max_t(unsigned int, pi_val, p->uclamp_pi[i][clamp_id]);
+	}
+	if (pi_val > uc_req.value)
+		uclamp_se_set(&uc_req, pi_val, false);
 
 #ifdef CONFIG_PM_SLEEP
 	/* Boost tasks during suspend/resume to avoid stalling on min OPP */
@@ -1869,6 +1880,12 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 		return uc_max;
 
 	return uc_req;
+}
+
+static inline struct uclamp_se
+uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
+{
+	return __uclamp_eff_get(p, clamp_id, UCLAMP_PI_CNT);
 }
 
 unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id)
@@ -2229,6 +2246,7 @@ static void uclamp_fork(struct task_struct *p)
 	 */
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
+	memset(p->uclamp_pi, 0, sizeof(p->uclamp_pi));
 
 	if (likely(!p->sched_reset_on_fork))
 		return;
@@ -2283,6 +2301,68 @@ static void __init init_uclamp(void)
 	}
 }
 
+static inline void
+__sched_set_uclamp_pi(struct rq *rq, struct task_struct *p,
+		      struct task_struct *pi_task, unsigned int type)
+{
+	u16 new_min = 0, new_max = 0;
+	bool min_changed, max_changed;
+
+	lockdep_assert_held(&p->pi_lock);
+	lockdep_assert_rq_held(rq);
+
+	if (type >= UCLAMP_PI_CNT || unlikely(is_idle_task(p)))
+		return;
+
+	if (pi_task) {
+		unsigned long p_min = __uclamp_eff_get(p, UCLAMP_MIN, type).value;
+		unsigned long p_max = __uclamp_eff_get(p, UCLAMP_MAX, type).value;
+		unsigned long pi_min = uclamp_eff_value(pi_task, UCLAMP_MIN);
+		unsigned long pi_max = uclamp_eff_value(pi_task, UCLAMP_MAX);
+#ifdef CONFIG_SMP
+		unsigned long p_util = READ_ONCE(p->se.avg.util_avg);
+		unsigned long pi_util = READ_ONCE(pi_task->se.avg.util_avg);
+#else
+		unsigned long p_util = 0;
+		unsigned long pi_util = 0;
+#endif
+		unsigned long p_eff_min = clamp(p_util, p_min, p_max);
+		unsigned long pi_eff_min = clamp(pi_util, pi_min, pi_max);
+
+		if (pi_eff_min > p_eff_min)
+			new_min = min_t(unsigned long, pi_eff_min,
+					SCHED_CAPACITY_SCALE);
+		if (pi_max > p_max)
+			new_max = min_t(unsigned long, pi_max,
+					SCHED_CAPACITY_SCALE);
+	}
+
+	min_changed = p->uclamp_pi[type][UCLAMP_MIN] != new_min;
+	max_changed = p->uclamp_pi[type][UCLAMP_MAX] != new_max;
+	if (!min_changed && !max_changed)
+		return;
+
+	p->uclamp_pi[type][UCLAMP_MIN] = new_min;
+	p->uclamp_pi[type][UCLAMP_MAX] = new_max;
+
+	if (min_changed)
+		uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
+	if (max_changed)
+		uclamp_rq_reinc_id(rq, p, UCLAMP_MAX);
+}
+
+void sched_set_uclamp_pi(struct task_struct *p, struct task_struct *pi_task,
+			 unsigned int type)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+
+	rq = task_rq_lock(p, &rf);
+	__sched_set_uclamp_pi(rq, p, pi_task, type);
+	task_rq_unlock(rq, p, &rf);
+}
+EXPORT_SYMBOL_GPL(sched_set_uclamp_pi);
+
 #ifdef CONFIG_PM_SLEEP
 static int sched_uclamp_pm_notify(struct notifier_block *nb,
 				  unsigned long mode, void *_unused)
@@ -2318,6 +2398,12 @@ static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p) { }
 static inline void uclamp_fork(struct task_struct *p) { }
 static inline void uclamp_post_fork(struct task_struct *p) { }
 static inline void init_uclamp(void) { }
+static inline void
+__sched_set_uclamp_pi(struct rq *rq, struct task_struct *p,
+		      struct task_struct *pi_task, unsigned int type) { }
+void sched_set_uclamp_pi(struct task_struct *p, struct task_struct *pi_task,
+			 unsigned int type) { }
+EXPORT_SYMBOL_GPL(sched_set_uclamp_pi);
 #endif /* !CONFIG_UCLAMP_TASK */
 
 bool sched_task_on_rq(struct task_struct *p)
@@ -8565,6 +8651,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 	 * points to a blocked task -- which guarantees the task is present.
 	 */
 	p->pi_top_task = pi_task;
+	__sched_set_uclamp_pi(rq, p, pi_task, UCLAMP_PI_RTMUTEX);
 
 	/*
 	 * For FIFO/RR we only need to set prio, if that matches we're done.

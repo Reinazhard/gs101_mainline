@@ -755,17 +755,20 @@ impl Thread {
         }
     }
 
-    fn do_set_priority(&self, desired: &BinderPriority, verify: bool) {
+    fn do_set_priority(&self, desired: &BinderPriority, verify: bool) -> bool {
         let task = &*self.task;
         let mut policy = desired.sched_policy;
         let mut priority;
 
         if task.policy() == policy && task.normal_prio() == desired.prio {
             let mut prio_state = self.prio_lock.lock();
+            if !verify && prio_state.state == PriorityState::Abort {
+                return false;
+            }
             if prio_state.state == PriorityState::Pending {
                 prio_state.state = PriorityState::Set;
             }
-            return;
+            return true;
         }
 
         let has_cap_nice = task.has_capability_noaudit(bindings::CAP_SYS_NICE as i32);
@@ -788,7 +791,7 @@ impl Thread {
 
             if min_nice > prio::MAX_NICE {
                 pr_err!("{} RLIMIT_NICE not set", task.pid());
-                return;
+                return true;
             } else if priority < min_nice {
                 priority = min_nice;
             }
@@ -817,7 +820,7 @@ impl Thread {
             // the transaction to run at the new desired priority.
             drop(prio_state);
             pr_debug!("{}: aborting priority restore", task.pid());
-            return;
+            return false;
         }
 
         // Set the actual priority.
@@ -835,16 +838,23 @@ impl Thread {
         }
 
         prio_state.state = PriorityState::Set;
+        true
     }
 
     pub(crate) fn set_priority(&self, desired: &BinderPriority, t: &Transaction) {
         self.do_set_priority(desired, true);
+        if !t.flags.is_oneway() {
+            self.task
+                .set_uclamp_pi(Some(&t.from.task), bindings::UCLAMP_PI_BINDER);
+        }
         crate::trace::vh_set_priority(t, &self.task);
     }
 
     pub(crate) fn restore_priority(&self, desired: &BinderPriority) {
         crate::trace::vh_restore_priority(&self.task);
-        self.do_set_priority(desired, false);
+        if self.do_set_priority(desired, false) {
+            self.task.set_uclamp_pi(None, bindings::UCLAMP_PI_BINDER);
+        }
     }
 
     pub(crate) fn pop_work_even_if_deferred(&self) -> Option<DLArc<dyn DeliverToRead>> {
