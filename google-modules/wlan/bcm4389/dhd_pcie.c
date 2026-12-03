@@ -9632,7 +9632,7 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 				/* resume all interface network queue. */
 				dhd_bus_start_queue(bus);
 				DHD_GENERAL_UNLOCK(bus->dhd, flags);
-				rc = BCME_ERROR;
+				rc = -EBUSY;
 			} else {
 				/* Actual Suspend after no wakelock */
 				/* At this time bus->bus_low_power_state will be
