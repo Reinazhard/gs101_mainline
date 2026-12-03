@@ -440,44 +440,37 @@ static inline int on_rt_rq(struct sched_rt_entity *rt_se)
 	return rt_se->on_rq;
 }
 
-#ifdef CONFIG_UCLAMP_TASK
 /*
- * Verify the fitness of task @p to run on @cpu taking into account the uclamp
- * settings.
- *
- * This check is only important for heterogeneous systems where uclamp_min value
- * is higher than the capacity of a @cpu. For non-heterogeneous system this
- * function will always return true.
- *
- * The function will return true if the capacity of the @cpu is >= the
- * uclamp_min and false otherwise.
- *
- * Note that uclamp_min will be clamped to uclamp_max if uclamp_min
- * > uclamp_max.
+ * Verify the fitness of task @p to run on @cpu taking into account actual
+ * RT PELT utilization and uclamp constraints.
  */
 static inline bool rt_task_fits_capacity(struct task_struct *p, int cpu)
 {
-	unsigned int min_cap;
-	unsigned int max_cap;
 	unsigned int cpu_cap;
+	unsigned long util;
 
 	/* Only heterogeneous systems can benefit from this check */
 	if (!sched_asym_cpucap_active())
 		return true;
 
-	min_cap = uclamp_eff_value(p, UCLAMP_MIN);
-	max_cap = uclamp_eff_value(p, UCLAMP_MAX);
-
 	cpu_cap = arch_scale_cpu_capacity(cpu);
+	if (cpu_cap == SCHED_CAPACITY_SCALE)
+		return true;
 
-	return cpu_cap >= min(min_cap, max_cap);
+	util = READ_ONCE(p->se.avg.util_avg);
+
+#ifdef CONFIG_UCLAMP_TASK
+	{
+		unsigned int min_cap = uclamp_eff_value(p, UCLAMP_MIN);
+		unsigned int max_cap = uclamp_eff_value(p, UCLAMP_MAX);
+		bool fits = fits_capacity(util, cpu_cap) || max_cap <= cpu_cap;
+
+		return fits && cpu_cap >= min(min_cap, max_cap);
+	}
+#else
+	return fits_capacity(util, cpu_cap);
+#endif
 }
-#else /* !CONFIG_UCLAMP_TASK: */
-static inline bool rt_task_fits_capacity(struct task_struct *p, int cpu)
-{
-	return true;
-}
-#endif /* !CONFIG_UCLAMP_TASK */
 
 #ifdef CONFIG_RT_GROUP_SCHED
 
@@ -1765,6 +1758,7 @@ static inline void set_next_task_rt(struct rq *rq, struct task_struct *p, bool f
 	 */
 	if (rq->donor->sched_class != &rt_sched_class)
 		update_rt_rq_load_avg(rq_clock_pelt(rq), rq, 0);
+	update_rt_task_load_avg(rq_clock_pelt(rq), rq, p, 0);
 	trace_android_rvh_update_rt_rq_load_avg(rq_clock_pelt(rq), rq, p, 0);
 
 	rt_queue_push_tasks(rq);
@@ -1826,6 +1820,7 @@ static void put_prev_task_rt(struct rq *rq, struct task_struct *p, struct task_s
 	update_curr_rt(rq);
 
 	update_rt_rq_load_avg(rq_clock_pelt(rq), rq, 1);
+	update_rt_task_load_avg(rq_clock_pelt(rq), rq, p, 1);
 	trace_android_rvh_update_rt_rq_load_avg(rq_clock_pelt(rq), rq, p, 1);
 
 	if (task_is_blocked(p))
@@ -2638,6 +2633,36 @@ static void task_woken_rt(struct rq *rq, struct task_struct *p)
 		push_rt_tasks(rq);
 }
 
+void check_migrate_rt_task(struct rq *rq)
+{
+	struct task_struct *p, *push_task;
+
+	if (!sched_asym_cpucap_active())
+		return;
+
+	p = READ_ONCE(rq->donor);
+	if (p->sched_class != &rt_sched_class)
+		return;
+
+	raw_spin_rq_lock(rq);
+	p = rq->donor;
+	if (p->sched_class != &rt_sched_class ||
+	    p->nr_cpus_allowed <= 1 || task_on_rq_migrating(p))
+		goto unlock;
+
+	if (!rt_task_fits_capacity(p, cpu_of(rq))) {
+		push_task = get_push_task(rq);
+		if (push_task) {
+			raw_spin_rq_unlock(rq);
+			stop_one_cpu_nowait(cpu_of(rq), push_cpu_stop,
+					    push_task, &rq->push_work);
+			return;
+		}
+	}
+unlock:
+	raw_spin_rq_unlock(rq);
+}
+
 /* Assumes rq->lock is held */
 static void rq_online_rt(struct rq *rq)
 {
@@ -2798,6 +2823,7 @@ static void task_tick_rt(struct rq *rq, struct task_struct *p, int queued)
 
 	update_curr_rt(rq);
 	update_rt_rq_load_avg(rq_clock_pelt(rq), rq, 1);
+	update_rt_task_load_avg(rq_clock_pelt(rq), rq, p, 1);
 	trace_android_rvh_update_rt_rq_load_avg(rq_clock_pelt(rq), rq, p, 1);
 
 	watchdog(rq, p);

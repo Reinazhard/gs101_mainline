@@ -1307,6 +1307,9 @@ struct rq {
 	struct list_head cfs_tasks;
 
 	struct sched_avg	avg_rt;
+#ifdef CONFIG_SMP
+	atomic_long_t		rt_util_removed;
+#endif
 	struct sched_avg	avg_dl;
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	struct sched_avg	avg_irq;
@@ -3693,15 +3696,24 @@ static inline unsigned long cpu_util_dl(struct rq *rq)
 }
 
 
+/*
+ * The margin used when comparing utilization with CPU capacity.
+ *
+ * (default: ~20%)
+ */
+#define fits_capacity(cap, max)	((cap) * 1280 < (max) * 1024)
+
 extern unsigned long cpu_util_cfs(int cpu);
 extern unsigned long cpu_util_cfs_boost(int cpu);
 #ifdef CONFIG_SMP
 extern int sched_eas_select_cpu(struct task_struct *p, int prev_cpu);
+extern void check_migrate_rt_task(struct rq *rq);
 #else
 static inline int sched_eas_select_cpu(struct task_struct *p, int prev_cpu)
 {
 	return -1;
 }
+static inline void check_migrate_rt_task(struct rq *rq) { }
 #endif
 
 static inline unsigned long cpu_util_rt(struct rq *rq)

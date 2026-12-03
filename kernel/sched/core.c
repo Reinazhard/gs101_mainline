@@ -3687,6 +3687,8 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 	if (task_cpu(p) != new_cpu) {
 		if (p->sched_class->migrate_task_rq)
 			p->sched_class->migrate_task_rq(p, new_cpu);
+		if (p->sched_class == &rt_sched_class)
+			migrate_rt_task_load_avg(p, new_cpu);
 		p->se.nr_migrations++;
 		perf_event_task_migrate(p);
 		trace_android_rvh_set_task_cpu(p, new_cpu);
@@ -6500,6 +6502,8 @@ void sched_tick(void)
 		rq->idle_balance = idle_cpu(cpu);
 		sched_balance_trigger(rq);
 	}
+
+	check_migrate_rt_task(rq);
 
 	trace_android_vh_scheduler_tick(rq);
 }
@@ -9935,6 +9939,9 @@ void __init sched_init(void)
 		rq->push_cpu = 0;
 		rq->cpu = i;
 		rq->online = 0;
+#ifdef CONFIG_SMP
+		atomic_long_set(&rq->rt_util_removed, 0);
+#endif
 		rq->idle_stamp = 0;
 		rq->avg_idle = 2*sysctl_sched_migration_cost;
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;

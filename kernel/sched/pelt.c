@@ -388,6 +388,82 @@ int update_rt_rq_load_avg(u64 now, struct rq *rq, int running)
 	return 0;
 }
 
+#ifdef CONFIG_SMP
+static void drain_rt_util_removed(struct rq *rq, u32 divider)
+{
+	unsigned long removed = atomic_long_xchg(&rq->rt_util_removed, 0);
+	u64 removed_sum;
+
+	if (!removed)
+		return;
+
+	rq->avg_rt.util_avg = rq->avg_rt.util_avg > removed ?
+			      rq->avg_rt.util_avg - removed : 0;
+	removed_sum = (u64)removed * divider;
+	rq->avg_rt.util_sum = rq->avg_rt.util_sum > removed_sum ?
+			      rq->avg_rt.util_sum - removed_sum : 0;
+	rq->avg_rt.util_sum = max_t(u32, rq->avg_rt.util_sum,
+				    rq->avg_rt.util_avg * PELT_MIN_DIVIDER);
+	trace_pelt_rt_tp(rq);
+}
+
+void update_rt_task_load_avg(u64 now, struct rq *rq, struct task_struct *p, int running)
+{
+	u32 divider = get_pelt_divider(&rq->avg_rt);
+
+	drain_rt_util_removed(rq, divider);
+
+	if (unlikely(p->dl.flags & SCHED_FLAG_SUGOV)) {
+		p->se.avg.util_avg = 0;
+		p->se.avg.util_sum = 0;
+		return;
+	}
+
+	if (!p->se.avg.last_update_time) {
+		p->se.avg.last_update_time = rq->avg_rt.last_update_time ?: now;
+		p->se.avg.util_sum = p->se.avg.util_avg * divider;
+		rq->avg_rt.util_avg = min_t(unsigned long,
+					    rq->avg_rt.util_avg + p->se.avg.util_avg,
+					    SCHED_CAPACITY_SCALE);
+		rq->avg_rt.util_sum = min_t(unsigned long,
+					    rq->avg_rt.util_sum + p->se.avg.util_sum,
+					    (unsigned long)SCHED_CAPACITY_SCALE * divider);
+		trace_pelt_rt_tp(rq);
+		return;
+	}
+
+	if (___update_load_sum(now, &p->se.avg, running, 0, running)) {
+		___update_load_avg(&p->se.avg, se_weight(&p->se));
+		trace_pelt_se_tp(&p->se);
+	}
+}
+
+void migrate_rt_task_load_avg(struct task_struct *p, unsigned int new_cpu)
+{
+	struct rq *prev_rq = cpu_rq(task_cpu(p));
+
+	if (p->se.avg.last_update_time) {
+		u64 prev_clock = READ_ONCE(prev_rq->clock_pelt);
+		u64 prev_lost = READ_ONCE(prev_rq->lost_idle_time);
+
+		/*
+		 * Decay the task's RT util before subtracting it from prev_rq
+		 * and migrating, without taking prev_rq->lock.
+		 */
+		if (prev_clock > prev_lost &&
+		    ___update_load_sum(prev_clock - prev_lost, &p->se.avg, 0, 0, 0)) {
+			___update_load_avg(&p->se.avg, se_weight(&p->se));
+			trace_pelt_se_tp(&p->se);
+		}
+	}
+
+	if (p->se.avg.util_avg)
+		atomic_long_add(p->se.avg.util_avg, &prev_rq->rt_util_removed);
+
+	p->se.avg.last_update_time = 0;
+}
+#endif /* CONFIG_SMP */
+
 /*
  * dl_rq:
  *
