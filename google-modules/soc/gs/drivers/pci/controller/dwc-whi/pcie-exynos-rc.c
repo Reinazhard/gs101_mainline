@@ -194,13 +194,16 @@ static void s2mpu_update_refcnt(struct device *dev,
 		if (incr) {
 			refcnt = s2mpu_get_and_modify(exynos_pcie, refcnt_ptr,
 						      true);
-			/* Note that this will open the memory with read/write
-			 * permissions based on the first invocation. Subsequent
-			 * read/write permissions will be ignored.
+			/*
+			 * Multiple concurrent TX and RX mappings can share a
+			 * single 4 KB granule under one refcount. Open with
+			 * DMA_BIDIRECTIONAL so subsequent opposite-direction
+			 * mappings on the same page are not locked out.
 			 */
 			if (refcnt == 1) {
 				ret = s2mpu_open(exynos_pcie->s2mpu,
-						 align_addr, ALIGN_SIZE, dir);
+						 align_addr, ALIGN_SIZE,
+						 DMA_BIDIRECTIONAL);
 				if (ret) {
 					dev_err(dev,
 						"s2mpu_open failed addr=%pad, size=%zx\n",
@@ -217,7 +220,8 @@ static void s2mpu_update_refcnt(struct device *dev,
 			}
 			if (refcnt == 0) {
 				ret = s2mpu_close(exynos_pcie->s2mpu,
-						  align_addr, ALIGN_SIZE, dir);
+						  align_addr, ALIGN_SIZE,
+						  DMA_BIDIRECTIONAL);
 				if (ret) {
 					dev_err(dev,
 						"s2mpu_close failed addr=%pad, size=%zx\n",
