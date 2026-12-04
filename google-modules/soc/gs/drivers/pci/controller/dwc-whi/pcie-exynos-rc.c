@@ -1065,7 +1065,6 @@ static void link_stats_log_link_up(struct exynos_pcie *pcie, u32 link_up_time)
 			      link_up_time * NEW_DATA_AVERAGE_WEIGHT, 100);
 }
 
-#if IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)
 static void link_stats_log_pll_lock(struct exynos_pcie *pcie, u32 pll_lock_time)
 {
 	pcie->link_stats.pll_lock_time_avg =
@@ -1080,7 +1079,7 @@ static int check_exynos_pcie_reg_status(struct exynos_pcie *exynos_pcie,
 {
 	int i;
 	bool status = false;
-	u32 value;
+	u32 value = 0;
 	ktime_t timestamp = ktime_get();
 
 	for (i = 0; i < 10000; i++) {
@@ -1100,14 +1099,15 @@ static int check_exynos_pcie_reg_status(struct exynos_pcie *exynos_pcie,
 	if (status) {
 		dev_dbg(exynos_pcie->pci->dev, "status %#x passed cnt=%d\n", offset, i);
 		logbuffer_log(exynos_pcie->log, "status %#x passed cnt=%d", offset, i);
-	} else {
+	} else if (IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)) {
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 			       "status %#x=%#x failed", offset, value);
+	} else {
+		dev_err(exynos_pcie->pci->dev, "status %#x=%#x failed\n", offset, value);
 	}
 
 	return status;
 }
-#endif
 
 static ssize_t link_down_irqs_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -2118,7 +2118,7 @@ static int exynos_pcie_rc_parse_dt(struct device *dev, struct exynos_pcie *exyno
 	}
 
 	if (of_property_read_u32(np, "chip-ver", &exynos_pcie->chip_ver)) {
-		dev_err(dev, "Failed to parse the number of chip-ver, default '0'\n");
+		dev_dbg(dev, "Failed to parse the number of chip-ver, default '0'\n");
 		exynos_pcie->chip_ver = 0;
 	}
 
@@ -2351,7 +2351,7 @@ static int exynos_pcie_rc_parse_dt(struct device *dev, struct exynos_pcie *exyno
 	}
 
 	dev_info(dev, "customized de-emphasis enable %d with value: %d\n",
-		 exynos_pcie->de_emphasis_value, exynos_pcie->de_emphasis_value);
+		 exynos_pcie->customized_de_emphasis, exynos_pcie->de_emphasis_value);
 
 	return 0;
 }
@@ -2383,7 +2383,7 @@ static int exynos_pcie_rc_get_pin_state(struct platform_device *pdev,
 	exynos_pcie->pin_state[PCIE_PIN_IDLE] =
 		pinctrl_lookup_state(exynos_pcie->pcie_pinctrl, "idle");
 	if (IS_ERR(exynos_pcie->pin_state[PCIE_PIN_IDLE]))
-		dev_err(&pdev->dev, "No idle pin state(but it's OK)!!\n");
+		dev_dbg(&pdev->dev, "No idle pin state(but it's OK)!!\n");
 	else
 		pinctrl_select_state(exynos_pcie->pcie_pinctrl,
 				     exynos_pcie->pin_state[PCIE_PIN_IDLE]);
@@ -3849,11 +3849,9 @@ static int exynos_pcie_rc_establish_link(struct dw_pcie_rp *pp)
 	int count = 0, try_cnt = 0;
 	unsigned int save_before_state = 0xff;
 	u32 cur_link_width = 0;
-#if IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)
 	void __iomem *phy_base_regs = exynos_pcie->phy_base;
 	bool pll_lock, cdr_lock, oc_done;
 	int lock_cnt;
-#endif
 
 retry:
 	logbuffer_log(exynos_pcie->log,
@@ -3863,7 +3861,6 @@ retry:
 	/* to call exynos_pcie_rc_pcie_phy_config() in cal.c file */
 	exynos_pcie_rc_assert_phy_reset(pp);
 
-#if IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)
 	/* check pll lock */
 	pll_lock = check_exynos_pcie_reg_status(exynos_pcie, phy_base_regs,
 						0x03F0, BIT(3), BIT(3), &lock_cnt);
@@ -3884,7 +3881,6 @@ retry:
 	logbuffer_log(exynos_pcie->log,
 		      "PLL_LOCK:%d, CDR_LOCK:%d, OC:%d",
 		      pll_lock, cdr_lock, oc_done);
-#endif
 
 	/* Soft Power RST */
 	val = exynos_elbi_read(exynos_pcie, PCIE_SOFT_RESET);
@@ -3896,13 +3892,24 @@ retry:
 
 	val = exynos_phy_read(exynos_pcie, 0x0E18) & (1 << 7);
 	if (!val) {
-		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR, "OC Fail after soft power reset!");
-		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
-			      "PMA Info : 0x760(0x%x), 0xE0C(0x%x), 0x3F0(0x%x), 0xFC0(0x%x)",
-			      exynos_phy_read(exynos_pcie, 0x760),
-			      exynos_phy_read(exynos_pcie, 0xE0C),
-			      exynos_phy_read(exynos_pcie, 0x3F0),
-			      exynos_phy_read(exynos_pcie, 0xFC0));
+		if (IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)) {
+			logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
+				       "OC Fail after soft power reset!");
+			logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
+				       "PMA Info : 0x760(0x%x), 0xE0C(0x%x), 0x3F0(0x%x), 0xFC0(0x%x)",
+				       exynos_phy_read(exynos_pcie, 0x760),
+				       exynos_phy_read(exynos_pcie, 0xE0C),
+				       exynos_phy_read(exynos_pcie, 0x3F0),
+				       exynos_phy_read(exynos_pcie, 0xFC0));
+		} else {
+			dev_err(dev, "OC Fail after soft power reset!\n");
+			dev_err(dev,
+				"PMA Info : 0x760(0x%x), 0xE0C(0x%x), 0x3F0(0x%x), 0xFC0(0x%x)\n",
+				exynos_phy_read(exynos_pcie, 0x760),
+				exynos_phy_read(exynos_pcie, 0xE0C),
+				exynos_phy_read(exynos_pcie, 0x3F0),
+				exynos_phy_read(exynos_pcie, 0xFC0));
+		}
 	}
 	/* Device Type (Sub Controller: DEVICE_TYPE offset: 0x80) */
 	exynos_elbi_write(exynos_pcie, 0x04, 0x80);
@@ -5880,6 +5887,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 	exynos_pcie->linkup_offset = PCIE_ELBI_RDLH_LINKUP;
 
 	exynos_pcie->log = NULL;
+#if IS_ENABLED(CONFIG_GOOGLE_LOGBUFFER)
 	if (ch_num == 0)
 		exynos_pcie->log = logbuffer_register("pcie0");
 	else if (ch_num == 1)
@@ -5890,6 +5898,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "logbuffer register failed\n");
 		exynos_pcie->log = NULL;
 	}
+#endif
 
 	pm_runtime_enable(&pdev->dev);
 	pm_runtime_get_sync(&pdev->dev);
