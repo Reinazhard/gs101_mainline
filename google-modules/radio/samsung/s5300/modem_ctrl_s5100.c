@@ -1813,10 +1813,8 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 	/* wait Tx done if it is running */
 	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
 
-	if (exynos_pcie_rc_get_sudden_linkdown_state(mc->pcie_ch_num))
-		exynos_pcie_set_ready_cto_recovery(mc->pcie_ch_num);
-
-	if (exynos_pcie_rc_get_cpl_timeout_state(mc->pcie_ch_num))
+	if (exynos_pcie_rc_get_sudden_linkdown_state(mc->pcie_ch_num) ||
+	    exynos_pcie_rc_get_cpl_timeout_state(mc->pcie_ch_num))
 		exynos_pcie_set_ready_cto_recovery(mc->pcie_ch_num);
 
 	exynos_pcie_set_msi_ctrl_addr(mc->pcie_ch_num, shm_get_msi_base());

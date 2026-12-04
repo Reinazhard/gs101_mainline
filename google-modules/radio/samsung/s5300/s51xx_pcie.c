@@ -183,6 +183,7 @@ void first_save_s51xx_status(struct pci_dev *pdev)
 void s51xx_pcie_save_state(struct pci_dev *pdev)
 {
 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
+	struct pci_saved_state *new_state;
 
 	dev_dbg(&pdev->dev, "[%s]\n", __func__);
 
@@ -198,12 +199,15 @@ void s51xx_pcie_save_state(struct pci_dev *pdev)
 
 	pci_clear_master(pdev);
 
-	if (s51xx_pcie->pci_saved_configs)
-		kfree(s51xx_pcie->pci_saved_configs);
-
 	pci_save_state(pdev);
 
-	s51xx_pcie->pci_saved_configs = pci_store_saved_state(pdev);
+	new_state = pci_store_saved_state(pdev);
+	if (new_state) {
+		kfree(s51xx_pcie->pci_saved_configs);
+		s51xx_pcie->pci_saved_configs = new_state;
+	} else {
+		mif_err("Failed to store saved PCIe state\n");
+	}
 
 	s51xx_pcie_chk_ep_conf(pdev);
 
@@ -235,11 +239,12 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 	if (pci_set_power_state(pdev, PCI_D0))
 		mif_err("Can't set D0 state!!!!\n");
 
-	if (!s51xx_pcie->pci_saved_configs)
+	if (!s51xx_pcie->pci_saved_configs) {
 		dev_err(&pdev->dev, "[%s] s51xx pcie saved configs is NULL\n", __func__);
-
-	pci_load_saved_state(pdev, s51xx_pcie->pci_saved_configs);
-	pci_restore_state(pdev);
+	} else {
+		pci_load_saved_state(pdev, s51xx_pcie->pci_saved_configs);
+		pci_restore_state(pdev);
+	}
 
 	/* move chk_ep_conf function after setting BME(Bus Master Enable)
 	 * s51xx_pcie_chk_ep_conf(pdev);
@@ -278,8 +283,9 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 		s51xx_pcie_chk_ep_conf(pdev);
 	}
 
-	/* Enable L1.2 after PCIe power on */
-	s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
+	/* Enable L1.2 after PCIe power on when not cold-booting */
+	if (!boot_on)
+		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
 
 	s51xx_pcie->link_status = 1;
 	/* pci_pme_active(s51xx_pcie.s51xx_pdev, 1); */
@@ -515,6 +521,8 @@ static void s51xx_pcie_remove(struct pci_dev *pdev)
 
 	if (s51xx_pcie->pci_saved_configs)
 		kfree(s51xx_pcie->pci_saved_configs);
+
+	exynos_pcie_deregister_event(&s51xx_pcie->pcie_event);
 
 	pci_release_regions(pdev);
 }
