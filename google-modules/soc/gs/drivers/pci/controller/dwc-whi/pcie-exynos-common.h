@@ -369,6 +369,8 @@ struct exynos_pcie {
 	struct logbuffer *log;
 
 	bool pcie_must_resume;
+	bool pcie_must_resume_saved;
+	bool pcieon_sleep_cnt_saved;
 	int pcieon_sleep_enable_cnt;
 
 	struct mutex power_onoff_lock;

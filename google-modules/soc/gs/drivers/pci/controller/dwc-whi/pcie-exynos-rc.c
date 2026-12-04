@@ -3362,20 +3362,28 @@ static void exynos_pcie_rc_resumed_phydown(struct dw_pcie_rp *pp)
 
 		pmu_addr = ioremap(exynos_pcie->pmu_alive_pa + 0x3C10, 0x4);
 		cmu_addr = ioremap(0x14400800, 0x4);
-		pmu_val = readl(pmu_addr);
-		cmu_val = readl(cmu_addr);
-		/* Make sure TXCO always on was enabled */
-		if ((pmu_val & PMU_CHECK_MASK) != PMU_CHECK_MASK) {
-			dev_err(dev, "ERR pmu+0x3C10=%#x\n", pmu_val);
-			pmu_val |= 0x40C;
-			writel(pmu_val, pmu_addr);
+		if (!pmu_addr || !cmu_addr) {
+			dev_err(dev, "Failed to ioremap pmu/cmu registers\n");
+			if (pmu_addr)
+				iounmap(pmu_addr);
+			if (cmu_addr)
+				iounmap(cmu_addr);
+		} else {
+			pmu_val = readl(pmu_addr);
+			cmu_val = readl(cmu_addr);
+			/* Make sure TXCO always on was enabled */
+			if ((pmu_val & PMU_CHECK_MASK) != PMU_CHECK_MASK) {
+				dev_err(dev, "ERR pmu+0x3C10=%#x\n", pmu_val);
+				pmu_val |= 0x40C;
+				writel(pmu_val, pmu_addr);
+			}
+			/* Disable automatic clock gating on OSCCLK */
+			cmu_val &= ~BIT(28);
+			writel(cmu_val, cmu_addr);
+			logbuffer_log(exynos_pcie->log, "Disable automatic clock gating on OSCCLK");
+			iounmap(pmu_addr);
+			iounmap(cmu_addr);
 		}
-		/* Disable automatic clock gating on OSCCLK */
-		cmu_val &= ~BIT(28);
-		writel(cmu_val, cmu_addr);
-		logbuffer_log(exynos_pcie->log, "Disable automatic clock gating on OSCCLK");
-		iounmap(pmu_addr);
-		iounmap(cmu_addr);
 	}
 
 	if (exynos_pcie->phy_ops.phy_all_pwrdn)
@@ -3455,6 +3463,8 @@ static void exynos_pcie_setup_rc(struct dw_pcie_rp *pp)
 	val &= ~(PCIE_CAP_CPL_TIMEOUT_VAL_MASK);
 	val |= PCIE_CAP_CPL_TIMEOUT_VAL_44MS_DEFALT;
 	exynos_pcie_rc_wr_own_conf(pp, pcie_cap_off + PCI_EXP_DEVCTL2, 4, val);
+
+	dw_pcie_dbi_ro_wr_dis(pci);
 }
 
 #ifdef CONFIG_SMP
@@ -4532,8 +4542,7 @@ int exynos_pcie_rc_poweron(int ch_num)
 				if (ret) {
 					dev_err(dev, "%s: Failed MSI initialization(%d)\n",
 						__func__, ret);
-					mutex_unlock(&exynos_pcie->power_onoff_lock);
-					return ret;
+					goto poweron_fail;
 				}
 			}
 
@@ -4563,8 +4572,7 @@ int exynos_pcie_rc_poweron(int ch_num)
 					logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 						      "%s: Failed MSI initialization(%d)",
 						      __func__, ret);
-					mutex_unlock(&exynos_pcie->power_onoff_lock);
-					return ret;
+					goto poweron_fail;
 				}
 			}
 
@@ -4594,19 +4602,25 @@ int exynos_pcie_rc_poweron(int ch_num)
 		u32 cmu_val;
 
 		cmu_addr = ioremap(0x14400800, 0x4);
-		cmu_val = readl(cmu_addr);
+		if (!cmu_addr) {
+			dev_err(dev, "Failed to ioremap cmu register\n");
+		} else {
+			cmu_val = readl(cmu_addr);
 
-		/* Enable automatic clock gating on OSCCLK */
-		cmu_val |= BIT(28);
-		writel(cmu_val, cmu_addr);
-		logbuffer_log(exynos_pcie->log, "Enable automatic clock gating on OSCCLK");
-		iounmap(cmu_addr);
+			/* Enable automatic clock gating on OSCCLK */
+			cmu_val |= BIT(28);
+			writel(cmu_val, cmu_addr);
+			logbuffer_log(exynos_pcie->log, "Enable automatic clock gating on OSCCLK");
+			iounmap(cmu_addr);
+		}
 	}
 
 	return 0;
 
 poweron_fail:
-	exynos_pcie->state = STATE_LINK_UP;
+	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	exynos_pcie->state = STATE_LINK_DOWN_TRY;
+	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 	mutex_unlock(&exynos_pcie->power_onoff_lock);
 	exynos_pcie_rc_poweroff(exynos_pcie->ch_num);
 
@@ -4645,20 +4659,24 @@ void exynos_pcie_rc_poweroff(int ch_num)
 
 	if (exynos_pcie->state == STATE_LINK_UP ||
 	    exynos_pcie->state == STATE_LINK_DOWN_TRY) {
+		bool save_pci_state = (exynos_pcie->state == STATE_LINK_UP);
+
 		spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
 		exynos_pcie->state = STATE_LINK_DOWN_TRY;
 		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
 
 		disable_irq(pp->irq);
 
-		dev_dbg(dev, "Saving PCI state");
-		pci_save_state(exynos_pcie->pci_dev);
-		newbackup = pci_store_saved_state(exynos_pcie->pci_dev);
-		if (newbackup) {
-			kfree(exynos_pcie->pci_saved_configs);
-			exynos_pcie->pci_saved_configs = newbackup;
-		} else {
-			dev_err(dev, "%s: Unable to store saved state\n", __func__);
+		if (save_pci_state) {
+			dev_dbg(dev, "Saving PCI state");
+			pci_save_state(exynos_pcie->pci_dev);
+			newbackup = pci_store_saved_state(exynos_pcie->pci_dev);
+			if (newbackup) {
+				kfree(exynos_pcie->pci_saved_configs);
+				exynos_pcie->pci_saved_configs = newbackup;
+			} else {
+				dev_err(dev, "%s: Unable to store saved state\n", __func__);
+			}
 		}
 
 		/* disable LINKDOWN irq */
@@ -6387,6 +6405,23 @@ static int exynos_pcie_rc_suspend_noirq(struct device *dev)
 	u32 val, val_irq0, val_irq1, val_irq2;
 
 	logbuffer_log(exynos_pcie->log, "pm_suspend_no_irq called");
+	if (exynos_pcie->use_pcieon_sleep && exynos_pcie->ep_pci_dev) {
+		dev_dbg(dev, "Default must_resume value : %d\n",
+			exynos_pcie->ep_pci_dev->dev.power.must_resume);
+		exynos_pcie->pcie_must_resume = exynos_pcie->ep_pci_dev->dev.power.must_resume;
+		exynos_pcie->pcie_must_resume_saved = true;
+		if (exynos_pcie->ep_pci_dev->dev.power.must_resume)
+			exynos_pcie->ep_pci_dev->dev.power.must_resume = false;
+
+		if (exynos_pcie->pcieon_sleep_cnt_saved) {
+			dev_dbg(dev, "restore enable cnt = %d\n",
+				exynos_pcie->pcieon_sleep_enable_cnt);
+			atomic_set(&exynos_pcie->ep_pci_dev->enable_cnt,
+				   exynos_pcie->pcieon_sleep_enable_cnt);
+			exynos_pcie->pcieon_sleep_cnt_saved = false;
+		}
+	}
+
 	if (exynos_pcie->state == STATE_LINK_DOWN) {
 		dev_info(dev, "PCIe PMU ISOLATION\n");
 		exynos_pcie_phy_isolation(exynos_pcie, PCIE_PHY_ISOLATION);
@@ -6415,18 +6450,6 @@ static int exynos_pcie_rc_suspend_noirq(struct device *dev)
 		exynos_elbi_write(exynos_pcie, val, PCIE_IRQ2_EN);
 	}
 
-	if (exynos_pcie->use_pcieon_sleep && exynos_pcie->ep_pci_dev) {
-		dev_info(dev, "Default must_resume value : %d\n",
-				exynos_pcie->ep_pci_dev->dev.power.must_resume);
-		exynos_pcie->pcie_must_resume = exynos_pcie->ep_pci_dev->dev.power.must_resume;
-		if (exynos_pcie->ep_pci_dev->dev.power.must_resume)
-			exynos_pcie->ep_pci_dev->dev.power.must_resume = false;
-
-		dev_info(dev, "restore enable cnt = %d\n", exynos_pcie->pcieon_sleep_enable_cnt);
-		atomic_set(&exynos_pcie->ep_pci_dev->enable_cnt,
-				exynos_pcie->pcieon_sleep_enable_cnt);
-	}
-
 	return 0;
 }
 
@@ -6442,6 +6465,10 @@ static int exynos_pcie_rc_resume_noirq(struct device *dev)
 	if (exynos_pcie->state == STATE_LINK_DOWN) {
 		dev_dbg(dev, "[%s] dislink state after resume -> phy pwr off\n", __func__);
 		exynos_pcie_rc_resumed_phydown(&pci->pp);
+#if IS_ENABLED(CONFIG_GS_S2MPU)
+		if (exynos_pcie->s2mpu)
+			s2mpu_restore(exynos_pcie->s2mpu);
+#endif
 	} else if (exynos_pcie->separated_msi && exynos_pcie->use_pcieon_sleep) {
 		dev_info(dev, "PCIe on sleep resume...\n");
 		val = exynos_elbi_read(exynos_pcie, PCIE_IRQ2_EN);
@@ -6463,8 +6490,10 @@ static int exynos_pcie_suspend_prepare(struct device *dev)
 	if (exynos_pcie->use_pcieon_sleep && exynos_pcie->ep_pci_dev) {
 		exynos_pcie->pcieon_sleep_enable_cnt =
 			atomic_read(&exynos_pcie->ep_pci_dev->enable_cnt);
-		dev_info(dev, "remove enable cnt to fake enable = %d\n",
-				exynos_pcie->pcieon_sleep_enable_cnt);
+		exynos_pcie->pcieon_sleep_cnt_saved = true;
+		exynos_pcie->pcie_must_resume_saved = false;
+		dev_dbg(dev, "remove enable cnt to fake enable = %d\n",
+			exynos_pcie->pcieon_sleep_enable_cnt);
 		atomic_set(&exynos_pcie->ep_pci_dev->enable_cnt, 0);
 	}
 
@@ -6480,9 +6509,18 @@ static void exynos_pcie_resume_complete(struct device *dev)
 	    exynos_pcie->state == STATE_LINK_DOWN)
 		exynos_pcie_phy_isolation(exynos_pcie, PCIE_PHY_ISOLATION);
 	else if (exynos_pcie->use_pcieon_sleep && exynos_pcie->ep_pci_dev) {
-		exynos_pcie->ep_pci_dev->dev.power.must_resume = exynos_pcie->pcie_must_resume;
-		dev_info(dev, "Default must_resume value : %d\n",
+		if (exynos_pcie->pcieon_sleep_cnt_saved) {
+			atomic_set(&exynos_pcie->ep_pci_dev->enable_cnt,
+				   exynos_pcie->pcieon_sleep_enable_cnt);
+			exynos_pcie->pcieon_sleep_cnt_saved = false;
+		}
+		if (exynos_pcie->pcie_must_resume_saved) {
+			exynos_pcie->ep_pci_dev->dev.power.must_resume =
+				exynos_pcie->pcie_must_resume;
+			exynos_pcie->pcie_must_resume_saved = false;
+			dev_dbg(dev, "Default must_resume value : %d\n",
 				exynos_pcie->ep_pci_dev->dev.power.must_resume);
+		}
 	}
 }
 
