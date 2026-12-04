@@ -137,9 +137,6 @@ void exynos_pcie_rc_pcie_phy_config(struct exynos_pcie *exynos_pcie, int ch_num)
 	writel(0x1, elbi_base_regs + 0x1404);
 	udelay(10);
 
-	/* slv pend check */
-	writel(0x1, elbi_base_regs + PCIE_SLV_PEND_SEL_NAK);
-
 	/* pma_setting */
 	/* Common */
 	writel(0x50, phy_base_regs + 0x018);
@@ -349,38 +346,58 @@ int exynos_pcie_rc_eom(struct device *dev, void *phy_base_regs)
 	u32 eom_done = 0;
 	u32 err_cnt_13_8;
 	u32 err_cnt_7_0;
+	int timeout;
+
+	if (!exynos_pcie || exynos_pcie->state != STATE_LINK_UP ||
+	    exynos_pcie->phy_control == PCIE_PHY_ISOLATION) {
+		dev_err(dev, "[%s] link is down or PHY is isolated\n", __func__);
+		return -ENODEV;
+	}
 
 	dev_info(dev, "[%s] START!\n", __func__);
 
-	ret = of_property_read_u32(np, "num-lanes", &lane_width);
+	ret = pcie_ops->rd_own_conf(pp, PCIE_LINK_CTRL_STAT, 4, &val);
 	if (ret) {
-		dev_err(dev, "[%s] failed to get num of lane(lane width=0\n", __func__);
-		lane_width = 0;
-	} else {
-		dev_info(dev, "[%s] num-lanes : %d\n", __func__, lane_width);
+		dev_err(dev, "[%s] failed to read link status (%d)\n", __func__, ret);
+		return -ENODEV;
+	}
+	speed_rate = (val >> 16) & 0xf;
+	if (speed_rate == 1 || speed_rate == 2) {
+		dev_err(dev, "[%s] speed_rate(GEN%d) is not GEN3 or GEN4\n", __func__, speed_rate);
+		return -EINVAL;
+	}
+
+	ret = of_property_read_u32(np, "num-lanes", &lane_width);
+	if (ret || !lane_width) {
+		dev_err(dev, "[%s] invalid num-lanes\n", __func__);
+		return -EINVAL;
+	}
+	dev_info(dev, "[%s] num-lanes : %d\n", __func__, lane_width);
+
+	if (exynos_pcie->eom_result) {
+		for (i = 0; i < lane_width; i++)
+			kfree(exynos_pcie->eom_result[i]);
+		kfree(exynos_pcie->eom_result);
+		exynos_pcie->eom_result = NULL;
 	}
 
 	/* eom_result[lane_num][test_cnt] */
-	eom_result = kcalloc(1, sizeof(struct pcie_eom_result *) * lane_width, GFP_KERNEL);
-	for (i = 0; i < lane_width; i++) {
-		eom_result[i] = kcalloc(1, sizeof(*eom_result[i]) *
-				EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX, GFP_KERNEL);
-	}
+	eom_result = kcalloc(lane_width, sizeof(struct pcie_eom_result *), GFP_KERNEL);
 	if (!eom_result)
 		return -ENOMEM;
 
-	exynos_pcie->eom_result = eom_result;
-
-	pcie_ops->rd_own_conf(pp, PCIE_LINK_CTRL_STAT, 4, &val);
-	speed_rate = (val >> 16) & 0xf;
-
-	if (speed_rate == 1 || speed_rate == 2) {
-		dev_err(dev, "[%s] speed_rate(GEN%d) is not GEN3 or GEN4\n", __func__, speed_rate);
-		/* memory free 'eom_result' */
-		kfree(eom_result);
-
-		return -EINVAL;
+	for (i = 0; i < lane_width; i++) {
+		eom_result[i] = kcalloc(EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX,
+					sizeof(*eom_result[i]), GFP_KERNEL);
+		if (!eom_result[i]) {
+			while (--i >= 0)
+				kfree(eom_result[i]);
+			kfree(eom_result);
+			return -ENOMEM;
+		}
 	}
+
+	exynos_pcie->eom_result = eom_result;
 
 	num_of_smpl = 13;
 
@@ -427,8 +444,14 @@ int exynos_pcie_rc_eom(struct device *dev, void *phy_base_regs)
 				val |= 0x1;	/* value changed: 0x13 -> 0x1 */
 				writel(val, phy_base_regs + RX_EFOM_MODE);
 
+				timeout = 0;
 				val = readl(phy_base_regs + RX_EFOM_DONE) & 0x1;
 				while (val != 0x1) {
+					if (++timeout > 10000) {
+						dev_err(dev, "[%s] RX_EFOM_DONE timeout\n",
+							__func__);
+						return -ETIMEDOUT;
+					}
 					udelay(1);
 					val = readl(phy_base_regs +
 							RX_EFOM_DONE) & 0x1;
