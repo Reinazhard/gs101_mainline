@@ -1959,10 +1959,21 @@ static struct pci_ops exynos_pcie_rc_root_ops = {
 
 u32 exynos_pcie_rc_read_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg, size_t size)
 {
-	struct dw_pcie_rp *pp = &pci->pp;
-	u32 val;
+	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
+	unsigned long flags;
+	u32 val = 0xffffffff;
 
-	exynos_pcie_rc_rd_own_conf(pp, reg, size, &val);
+	if (exynos_pcie_check_skip_config(exynos_pcie)) {
+		dev_err(pci->dev, "skip read_dbi reg=%#04x\n", reg);
+		return 0xffffffff;
+	}
+
+	if (exynos_pcie->phy_control == PCIE_PHY_ISOLATION)
+		return 0xffffffff;
+
+	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	dw_pcie_read(base + reg, size, &val);
+	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 	return val;
 }
@@ -1970,9 +1981,20 @@ u32 exynos_pcie_rc_read_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg, si
 void exynos_pcie_rc_write_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg, size_t size,
 			      u32 val)
 {
-	struct dw_pcie_rp *pp = &pci->pp;
+	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
+	unsigned long flags;
 
-	exynos_pcie_rc_wr_own_conf(pp, reg, size, val);
+	if (exynos_pcie_check_skip_config(exynos_pcie)) {
+		dev_err(pci->dev, "skip write_dbi reg=%#04x val=%#02x\n", reg, val);
+		return;
+	}
+
+	if (exynos_pcie->phy_control == PCIE_PHY_ISOLATION)
+		return;
+
+	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	dw_pcie_write(base + reg, size, val);
+	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 }
 
 static const struct dw_pcie_ops dw_pcie_ops = {
