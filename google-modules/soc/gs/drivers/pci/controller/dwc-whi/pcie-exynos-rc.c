@@ -2113,9 +2113,9 @@ static int exynos_pcie_rc_rd_other_conf(struct dw_pcie_rp *pp, struct pci_bus *b
 		if (pdev == NULL)
 			return ret;
 
-		// Set MSI multiple message capable to a fake value of 16
-		if (where == pdev->msi_cap + PCI_MSI_FLAGS &&
-					(*val & PCI_MSI_FLAGS_QMASK) == 0x0) {
+		/* Set MSI multiple message capable to a fake value of 16 */
+		if (pdev->msi_cap && where == pdev->msi_cap + PCI_MSI_FLAGS &&
+		    (*val & PCI_MSI_FLAGS_QMASK) == 0x0) {
 			dev_dbg(dev, "Fake return as supporting 16 MSI...\n");
 			*val |= (0x4 << 1);
 		}
@@ -2149,17 +2149,19 @@ static int exynos_pcie_rc_rd_other_conf_new(struct pci_bus *bus,
 	struct dw_pcie_rp *pp = bus->sysdata;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
-	int ret = 0;
 
 	if (exynos_pcie_check_skip_config(exynos_pcie)) {
 		*val = 0xffffffff;
-		dev_err(pci->dev,"skip rd_other_conf where=%#04x\n", where);
-		return ret;
+		dev_err(pci->dev, "skip rd_other_conf where=%#04x\n", where);
+		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
 
-	if (exynos_pcie_rc_link_up(pci))
-		ret = exynos_pcie_rc_rd_other_conf(pp, bus, devfn, where, size, val);
-	return ret;
+	if (!exynos_pcie_rc_link_up(pci)) {
+		*val = 0xffffffff;
+		return PCIBIOS_DEVICE_NOT_FOUND;
+	}
+
+	return exynos_pcie_rc_rd_other_conf(pp, bus, devfn, where, size, val);
 }
 
 static int exynos_pcie_rc_wr_other_conf_new(struct pci_bus *bus,
@@ -2169,16 +2171,16 @@ static int exynos_pcie_rc_wr_other_conf_new(struct pci_bus *bus,
 	struct dw_pcie_rp *pp = bus->sysdata;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
-	int ret = 0;
 
 	if (exynos_pcie_check_skip_config(exynos_pcie)) {
-		dev_err(pci->dev,"skip wr_other_conf where=%#04x val=%#02x\n", where, val);
-		return ret;
+		dev_err(pci->dev, "skip wr_other_conf where=%#04x val=%#02x\n", where, val);
+		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
 
-	if (exynos_pcie_rc_link_up(pci))
-		ret = exynos_pcie_rc_wr_other_conf(pp, bus, devfn, where, size, val);
-	return ret;
+	if (!exynos_pcie_rc_link_up(pci))
+		return PCIBIOS_DEVICE_NOT_FOUND;
+
+	return exynos_pcie_rc_wr_other_conf(pp, bus, devfn, where, size, val);
 }
 
 static int exynos_pcie_rc_rd_own_conf_new(struct pci_bus *bus,
@@ -3805,36 +3807,52 @@ static void exynos_pcie_msi_post_process(struct dw_pcie_rp *pp)
 
 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
 	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
+		unsigned long flags;
+		u32 mask;
+
+		raw_spin_lock_irqsave(&pp->lock, flags);
+		mask = pp->irq_mask[ctrl];
 		/* clear MSI register because of edge */
 		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK +
 				(ctrl * MSI_REG_CTRL_BLOCK_SIZE), 4, 0xffffffff);
 		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK +
-				(ctrl * MSI_REG_CTRL_BLOCK_SIZE), 4, 0x0);
+				(ctrl * MSI_REG_CTRL_BLOCK_SIZE), 4, mask);
+		raw_spin_unlock_irqrestore(&pp->lock, flags);
 	}
 }
 
-void exynos_pcie_rc_force_linkdown_work(int ch_num) {
-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
-	struct dw_pcie *pci = exynos_pcie->pci;
-	struct dw_pcie_rp *pp = &pci->pp;
-	struct device *dev = pci->dev;
+void exynos_pcie_rc_force_linkdown_work(int ch_num)
+{
+	struct exynos_pcie *exynos_pcie;
+	struct dw_pcie *pci;
+	struct device *dev;
+	unsigned long flags;
 
+	if (ch_num < 0 || ch_num >= MAX_RC_NUM)
+		return;
+
+	exynos_pcie = &g_pcie_rc[ch_num];
+	pci = exynos_pcie->pci;
+	if (!pci || !exynos_pcie->pcie_wq)
+		return;
+
+	dev = pci->dev;
 	dev_info(dev, "start force Link down S/W recovery\n");
-	if (exynos_pcie->cpl_timeout_recovery)
+	if (exynos_pcie->cpl_timeout_recovery) {
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
-				"already in cpl recovery");
-	else {
-		if (exynos_pcie->sudden_linkdown)
-			logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
-					"already in linkdown recovery");
-		else {
-			logbuffer_log(exynos_pcie->log, "start linkdown recovery");
-			exynos_pcie->sudden_linkdown = 1;
-			exynos_pcie->state = STATE_LINK_DOWN_TRY;
-			exynos_pcie_notify_callback(pp, EXYNOS_PCIE_EVENT_LINKDOWN);
-		}
+			       "already in cpl recovery");
+	} else if (exynos_pcie->sudden_linkdown) {
+		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
+			       "already in linkdown recovery");
+	} else {
+		logbuffer_log(exynos_pcie->log, "start linkdown recovery");
+		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		exynos_pcie->sudden_linkdown = 1;
+		exynos_pcie->state = STATE_LINK_DOWN_TRY;
+		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		queue_delayed_work(exynos_pcie->pcie_wq,
+				   &exynos_pcie->dislink_work, 0);
 	}
-
 }
 EXPORT_SYMBOL(exynos_pcie_rc_force_linkdown_work);
 
@@ -4013,8 +4031,14 @@ static int exynos_pcie_rc_msi_init(struct dw_pcie_rp *pp)
 	exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, &mask_val);
 #endif
 	if (exynos_pcie->ep_device_type == EP_BCM_WIFI) {
+		unsigned long msi_flags;
+		u32 mask;
+
+		raw_spin_lock_irqsave(&pp->lock, msi_flags);
+		mask = pp->irq_mask[0];
 		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4, 0xffffffff);
-		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, 0x0);
+		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, mask);
+		raw_spin_unlock_irqrestore(&pp->lock, msi_flags);
 		udelay(1);
 		exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, &mask_val);
 		exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4, &val);
@@ -4940,10 +4964,20 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 	/* get the domain_num & ep_pci_bus of EP device */
 	domain_num = exynos_pcie->pci_dev->bus->domain_nr;
 	ep_pci_bus = pci_find_bus(domain_num, 1);
+	if (!ep_pci_bus)
+		return -ENODEV;
 	dev_dbg(dev, "%s:[DBG] domain_num = %d, ep_pci_bus = %pK\n",
 		__func__, domain_num, ep_pci_bus);
 
 	spin_lock_irqsave(&exynos_pcie->conf_lock, flags);
+	if (exynos_pcie->state != STATE_LINK_UP || !exynos_pcie->atu_ok) {
+		if (enable)
+			exynos_pcie->l1ss_ctrl_id_state &= ~(id);
+		else
+			exynos_pcie->l1ss_ctrl_id_state |= id;
+		spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
+		return -1;
+	}
 	if (enable) {
 		if (exynos_pcie->l1ss_force) {
 			enable &= ~LINK_L11_ENABLE;
