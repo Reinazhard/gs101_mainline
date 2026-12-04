@@ -132,7 +132,16 @@ static int chk_epmem_access(struct exynos_pcie *exynos_pcie)
 		return -1;
 	}
 
+	if (!entry || !exynos_pcie->pci_dev || !exynos_pcie->pci_dev->bus) {
+		pr_err("PCIe bridge resource or root bus is unavailable\n");
+		return -1;
+	}
+
 	ep_pci_bus = pci_find_bus(exynos_pcie->pci_dev->bus->domain_nr, 1);
+	if (!ep_pci_bus) {
+		pr_err("Can't find EP PCI bus\n");
+		return -1;
+	}
 	pcie_ops->wr_other_conf(pp, ep_pci_bus, 0, PCI_BASE_ADDRESS_0,
 				4, lower_32_bits(entry->res->start));
 	pcie_ops->rd_other_conf(pp, ep_pci_bus, 0, PCI_BASE_ADDRESS_0,
@@ -140,6 +149,10 @@ static int chk_epmem_access(struct exynos_pcie *exynos_pcie)
 	pr_info("Set BAR0 : 0x%x\n", val);
 
 	reg_addr = ioremap(entry->res->start, SZ_4K);
+	if (!reg_addr) {
+		pr_err("Failed to ioremap EP BAR0\n");
+		return -1;
+	}
 
 	val = readl(reg_addr);
 	iounmap(reg_addr);
@@ -174,7 +187,16 @@ static int chk_epconf_access(struct exynos_pcie *exynos_pcie)
 		return -1;
 	}
 
+	if (!exynos_pcie->pci_dev || !exynos_pcie->pci_dev->bus) {
+		pr_err("PCIe root device or bus is unavailable\n");
+		return -1;
+	}
+
 	ep_pci_bus = pci_find_bus(exynos_pcie->pci_dev->bus->domain_nr, 1);
+	if (!ep_pci_bus) {
+		pr_err("Can't find EP PCI bus\n");
+		return -1;
+	}
 
 	pcie_ops->rd_other_conf(pp, ep_pci_bus, 0, 0x0, 4, &val);
 	pr_info("PCIe EP Vendor ID/Device ID = 0x%x\n", val);
