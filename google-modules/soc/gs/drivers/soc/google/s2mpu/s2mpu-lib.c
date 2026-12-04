@@ -192,24 +192,82 @@ irqreturn_t s2mpu_lib_irq_handler(int irq, void *data)
 	u32 fault_status, pa_low, pa_high, fault_info, fault_type;
 	struct s2mpu_info *info = data;
 	phys_addr_t full_pa;
+	unsigned int vid;
 
 	fault_status = __raw_readl(S2MPU_FAULT_STATUS(info->base));
-	pa_low = __raw_readl(S2MPU_FAULT_PA_LOW(info->base, info->vid));
-	pa_high = __raw_readl(S2MPU_FAULT_PA_HIGH(info->base, info->vid)) & 0xf;
-	fault_info = __raw_readl(S2MPU_FAULT_INFO(info->base, info->vid));
-	fault_type = S2MPU_FAULT_TYPE(fault_info);
+	if (!fault_status)
+		return IRQ_NONE;
 
-	full_pa = pa_high;
-	full_pa = (full_pa << INT_SHIFT) | pa_low;
+	for (vid = 0; vid < 8; vid++) {
+		if (!(fault_status & BIT(vid)))
+			continue;
 
-	dev_err(info->dev, "IRQ (%d): FAULT_STATUS=0x%x\nPA=0x%pap\nDIRECTION=%s\nFAULT_TYPE=%s\nFAULT_INFO=0x%x\n",
-		irq, fault_status, &full_pa, fault_info & BIT(20) ? "write" : "read",
-		fault_type == 2 ? "access perm fault" : fault_type == 1 ? "ptw fault" : "[n/a]",
-		fault_info);
+		pa_low = __raw_readl(S2MPU_FAULT_PA_LOW(info->base, vid));
+		pa_high = __raw_readl(S2MPU_FAULT_PA_HIGH(info->base, vid)) & 0xf;
+		fault_info = __raw_readl(S2MPU_FAULT_INFO(info->base, vid));
+		fault_type = S2MPU_FAULT_TYPE(fault_info);
 
-	__raw_writel(0xff, S2MPU_INTERRUPT_CLEAR(info->base));
+		full_pa = pa_high;
+		full_pa = (full_pa << INT_SHIFT) | pa_low;
+
+		dev_err(info->dev,
+			"IRQ (%d): vid=%u FAULT_STATUS=0x%x\nPA=0x%pap\nDIRECTION=%s\nFAULT_TYPE=%s\nFAULT_INFO=0x%x\n",
+			irq, vid, fault_status, &full_pa,
+			fault_info & BIT(20) ? "write" : "read",
+			fault_type == 2 ? "access perm fault" :
+			fault_type == 1 ? "ptw fault" : "[n/a]",
+			fault_info);
+	}
+
+	__raw_writel(fault_status, S2MPU_INTERRUPT_CLEAR(info->base));
 
 	return IRQ_HANDLED;
+}
+
+static void s2mpu_program_common_regs(void __iomem *base)
+{
+	u32 reg;
+
+	/* first make sure that S2MPU is disabled */
+	__raw_writel(0, S2MPU_CTRL0(base));
+
+	/* ensure we don't skip SysMMU PTW permission checks */
+	reg = (0 << S2MPU_CTRL1_DISABLE_CHK_S1L1PTW_SHIFT) |
+			(0 << S2MPU_CTRL1_DISABLE_CHK_S1L2PTW_SHIFT) |
+			(0 << S2MPU_CTRL1_ENABLE_PAGE_SIZE_AWARENESS_SHIFT) |
+			(0 << S2MPU_CTRL1_DISABLE_CHK_USER_MATCHED_REQ_SHIFT);
+	__raw_writel(reg, S2MPU_CTRL1(base));
+
+	/* no SLC caching for S2MPU PTWs */
+	reg = (0 << S2MPU_CFG_MPTW_CACHE_OVERRIDE_SHIFT) |
+			(0 << S2MPU_CFG_MPTW_CACHE_VALUE_SHIFT) |
+			(0 << S2MPU_CFG_MPTW_QOS_OVERRIDE_SHIFT) |
+			(0 << S2MPU_CFG_MPTW_SHAREABLE_SHIFT);
+	__raw_writel(reg, S2MPU_CFG(base));
+
+	/* bypass SLC with PID = 0 */
+	reg = (0 << S2MPU_CFG_MPTW_USER_LOW_PBHA_SHIFT) |
+			(0 << S2MPU_CFG_MPTW_USER_LOW_PID_SHIFT) |
+			(0 << S2MPU_CFG_MPTW_USER_LOW_VC_SHIFT);
+	__raw_writel(reg, S2MPU_CFG_MPTW_USER_LOW(base));
+
+	reg = (0 << S2MPU_CFG_MPTW_USER_HIGH_EXT_DOMAIN_SHIFT);
+	__raw_writel(reg, S2MPU_CFG_MPTW_USER_HIGH(base));
+
+	/* enable per-vid interrupts */
+	__raw_writel(0xff, S2MPU_INTERRUPT_ENABLE_PER_VID_SET(base));
+
+	reg = (0 << S2MPU_MPC_CTRL_RD_CH_TKN_SHIFT) |
+			(0 << S2MPU_MPC_CTRL_WR_CH_TKN_SHIFT);
+	__raw_writel(reg, S2MPU_MPC_CTRL(base));
+
+	reg = 0x00f200f1;
+	__raw_writel(reg, S2MPU_PAGE_AWARE_DECODING_0(base));
+	__raw_writel(reg, S2MPU_PAGE_AWARE_DECODING_1(base));
+
+	/* disable performance measurement counter */
+	reg = (0 << S2MPU_PM_CFG_CNT_EN_SHIFT);
+	__raw_writel(reg, S2MPU_PM_CFG(base));
 }
 
 /* this does two things:
@@ -242,66 +300,7 @@ struct s2mpu_info *s2mpu_lib_init(struct device *dev, void __iomem *base,
 
 	spin_lock_init(&info->lock);
 
-	/* first make sure that S2MPU is disabled */
-	__raw_writel(0, S2MPU_CTRL0(base));
-
-	/* ensure we don't skip SysMMU PTW permission checks */
-	reg = (0 << S2MPU_CTRL1_DISABLE_CHK_S1L1PTW_SHIFT) |
-			(0 << S2MPU_CTRL1_DISABLE_CHK_S1L2PTW_SHIFT) |
-			/* TODO: page-size awareness is an optimisation we
-			 * should return to after we have everything working
-			 */
-			(0 << S2MPU_CTRL1_ENABLE_PAGE_SIZE_AWARENESS_SHIFT) |
-			/* this only applies when S2MPU is in path but no
-			 * SysMMU. WHI has no such situation.
-			 */
-			(0 << S2MPU_CTRL1_DISABLE_CHK_USER_MATCHED_REQ_SHIFT);
-	__raw_writel(reg, S2MPU_CTRL1(base));
-
-	/* no SLC caching for S2MPU PTWs */
-	reg = (0 << S2MPU_CFG_MPTW_CACHE_OVERRIDE_SHIFT) |
-			(0 << S2MPU_CFG_MPTW_CACHE_VALUE_SHIFT) |
-			(0 << S2MPU_CFG_MPTW_QOS_OVERRIDE_SHIFT) |
-			(0 << S2MPU_CFG_MPTW_SHAREABLE_SHIFT);
-	__raw_writel(reg, S2MPU_CFG(base));
-
-	/* based on discussions with SLC PoC, PID = 0 effectively means SLC
-	 * bypass.
-	 */
-	reg = (0 << S2MPU_CFG_MPTW_USER_LOW_PBHA_SHIFT) |
-			(0 << S2MPU_CFG_MPTW_USER_LOW_PID_SHIFT) |
-			/* TODO: check with SLC PoC that VC related to SLC.
-			 * if it is then it shouldn't matter what value we set
-			 * as long as we bypass SLC with PID = 0
-			 */
-			(0 << S2MPU_CFG_MPTW_USER_LOW_VC_SHIFT);
-	__raw_writel(reg, S2MPU_CFG_MPTW_USER_LOW(base));
-
-	/* TODO: check if this is related to SLC and whether it matters if
-	 * we bypass SLC with PID = 0
-	 */
-	reg = (0 << S2MPU_CFG_MPTW_USER_HIGH_EXT_DOMAIN_SHIFT);
-	__raw_writel(reg, S2MPU_CFG_MPTW_USER_HIGH(base));
-
-	/* enable per-vid interrupts */
-	__raw_writel(0xff, S2MPU_INTERRUPT_ENABLE_PER_VID_SET(base));
-
-	/* TODO: come back to this when optimising performance */
-	reg = (0 << S2MPU_MPC_CTRL_RD_CH_TKN_SHIFT) |
-			(0 << S2MPU_MPC_CTRL_WR_CH_TKN_SHIFT);
-	__raw_writel(reg, S2MPU_MPC_CTRL(base));
-
-	/* it doesn't matter what we set for page aware decoding registers
-	 * because we have disabled this feature. here setting them to reset
-	 * values
-	 */
-	reg = 0x00f200f1;
-	__raw_writel(reg, S2MPU_PAGE_AWARE_DECODING_0(base));
-	__raw_writel(reg, S2MPU_PAGE_AWARE_DECODING_1(base));
-
-	/* disable performance measurement counter */
-	reg = (0 << S2MPU_PM_CFG_CNT_EN_SHIFT);
-	__raw_writel(reg, S2MPU_PM_CFG(base));
+	s2mpu_program_common_regs(base);
 
 	/* TODO: we may have to enable reading from MPTC for testing purposes */
 
@@ -426,14 +425,16 @@ static void range_invalidate_mptc_vid_specific(void __iomem *base, u32 vmid,
 	start = start & mask;
 	val = start >> 12;
 	__raw_writel(val, S2MPU_RANGE_INVALIDATION_START_PPN(base));
-	start = start + (1 << shift);
-	val = start >> 12;
+	val = (start + (1ULL << shift) - 1) >> 12;
 	__raw_writel(val, S2MPU_RANGE_INVALIDATION_END_PPN(base));
 
 	val = (vmid << S2MPU_RANGE_INVALIDATION_VID_SHIFT) |
 			(1 << S2MPU_RANGE_INVALIDATION_VID_SPECIFIC_SHIFT) |
 			(1 << S2MPU_RANGE_INVALIDATION_INVALIDATE_SHIFT);
 	__raw_writel(val, S2MPU_RANGE_INVALIDATION(base));
+
+	/* Ensure range invalidation MMIO finishes before DMA starts/resumes. */
+	mb();
 }
 
 static void copy_decompose(size_t curr_gran_shift, u8 *curr_smpt,
@@ -497,30 +498,31 @@ static struct smpt_region *get_smpt_region(struct s2mpu_info *info, u32 gb_index
 	return r;
 }
 
-static void decompose(struct s2mpu_info *info, u32 gb_index, enum s2_gran curr_gran,
-		      enum s2_gran new_gran)
+static int decompose(struct s2mpu_info *info, u32 gb_index, enum s2_gran curr_gran,
+		     enum s2_gran new_gran)
 {
-	struct smpt_region *r = alloc_smpt(info, s2_table_size(gran_shift[new_gran]));
-	u8 *new_smpt, *curr_smpt;
-	u32 new_l1;
+	struct smpt_region *curr_r = NULL, *r;
+	u8 *new_smpt, *curr_smpt = NULL;
+	u32 new_l1, inv_reg;
 
+	if (curr_gran != S2_GRAN_1GB) {
+		curr_r = get_smpt_region(info, gb_index);
+		if (WARN_ON(!curr_r)) {
+			dev_err(info->dev, "failed to find smpt region\n");
+			return -EINVAL;
+		}
+		curr_smpt = curr_r->va;
+	}
+
+	r = alloc_smpt(info, s2_table_size(gran_shift[new_gran]));
 	if (!r) {
 		dev_err(info->dev, "failed to allocate smpt\n");
-		return;
+		return -ENOMEM;
 	}
 
 	new_smpt = r->va;
 
 	if (curr_gran != S2_GRAN_1GB) {
-		struct smpt_region *curr_r = get_smpt_region(info, gb_index);
-
-		if (WARN_ON(!curr_r)) {
-			dev_err(info->dev, "failed to find smpt region\n");
-			return;
-		}
-
-		curr_smpt = curr_r->va;
-
 		copy_decompose(gran_shift[curr_gran], curr_smpt,
 			       gran_shift[new_gran], new_smpt);
 	} else {
@@ -530,6 +532,9 @@ static void decompose(struct s2mpu_info *info, u32 gb_index, enum s2_gran curr_g
 		copy_decompose_gb(two_bits, new_smpt,
 				  s2_table_size(gran_shift[new_gran]));
 	}
+
+	/* Ensure Normal-NC SMPT entries reach memory before MMIO L1/L2 update. */
+	dma_wmb();
 
 	__raw_writel((((u64)r->pa) >> 4) & 0xffffffff,
 		     S2MPU_L1ENTRY_L2TABLE_ADDR(info->base, info->vid, gb_index));
@@ -543,25 +548,36 @@ static void decompose(struct s2mpu_info *info, u32 gb_index, enum s2_gran curr_g
 	info->pt.l2table_addrs[gb_index] = (((u64)r->pa) >> 4) & 0xffffffff;
 	info->pt.l1entry_attrs[gb_index] = new_l1;
 
-	if (curr_gran != S2_GRAN_1GB)
+	/* Invalidate cached L2 pointers before freeing the old SMPT buffer. */
+	inv_reg = (1 << S2MPU_ALL_INVALIDATION_INVALIDATE_SHIFT) |
+		  (1 << S2MPU_ALL_INVALIDATION_VID_SPECIFIC_SHIFT) |
+		  (info->vid << S2MPU_ALL_INVALIDATION_VID_SHIFT);
+	__raw_writel(inv_reg, S2MPU_ALL_INVALIDATION(info->base));
+
+	/* Wait for full MPTC invalidation before retiring old SMPT pages. */
+	mb();
+
+	if (curr_gran != S2_GRAN_1GB && !irqs_disabled())
 		free_smpt(info, curr_smpt);
+
+	return 0;
 }
 
-static void open_close_granules(struct s2mpu_info *info, u64 start,
-				enum s2_gran win_gran, size_t gcount,
-				bool open, enum dma_data_direction dir);
+static int open_close_granules(struct s2mpu_info *info, u64 start,
+			       enum s2_gran win_gran, size_t gcount,
+			       bool open, enum dma_data_direction dir);
 
-static void open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum s2_gran g,
-			       bool open, enum dma_data_direction dir)
+static int open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum s2_gran g,
+			      bool open, enum dma_data_direction dir)
 {
 	u32 gb_index = start >> gran_shift[S2_GRAN_1GB];
 	enum s2_gran eg;
 	u32 l1_entry;
-	unsigned long flags;
 	enum dir_mask dm;
+	int ret = 0;
 
 	if (WARN_ON(dir == DMA_NONE))
-		return;
+		return -EINVAL;
 
 	if (dir == DMA_BIDIRECTIONAL)
 		dm = DIR_BIDRECTIONAL;
@@ -571,7 +587,7 @@ static void open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum 
 		dm = DIR_WRITE;
 
 	if (WARN_ON(gb_index >= 64))
-		return;
+		return -EINVAL;
 
 	l1_entry = info->pt.l1entry_attrs[gb_index];
 	eg = l1_existing_granularity(l1_entry);
@@ -598,15 +614,14 @@ static void open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum 
 			u8 b;
 
 			if (WARN_ON(!r))
-				return;
+				return -EINVAL;
 
 			smpt = r->va;
 
 			bit_offset = get_bit_offset(start, eg);
 			if (WARN_ON(bit_offset >= BITS_PER_BYTE || (bit_offset & 1) != 0))
-				return;
+				return -EINVAL;
 
-			spin_lock_irqsave(&info->lock, flags);
 			b = smpt[byte_offset];
 			if (open)
 				b = b | (dm << bit_offset);
@@ -614,7 +629,8 @@ static void open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum 
 				b = b & ~(3 << bit_offset);
 			smpt[byte_offset] = b;
 
-			spin_unlock_irqrestore(&info->lock, flags);
+			/* Order Normal-NC SMPT write before MPTC MMIO invalidation. */
+			dma_wmb();
 
 			/* invalidate MPTC */
 			range_invalidate_mptc_vid_specific(info->base, info->vid, start, eg);
@@ -635,25 +651,34 @@ static void open_close_granule(struct s2mpu_info *info, phys_addr_t start, enum 
 			/* divide window_granularity by existing_granularity */
 			size_t gcount = 1 << (gran_shift[g] - gran_shift[eg]);
 
-			open_close_granules(info, start, eg, gcount, open, dir);
+			ret = open_close_granules(info, start, eg, gcount, open, dir);
 		} else {
 			/* break existing granularity to match win gran */
-			decompose(info, gb_index, eg, g);
-			open_close_granule(info, start, g, open, dir);
+			ret = decompose(info, gb_index, eg, g);
+			if (ret)
+				return ret;
+			ret = open_close_granule(info, start, g, open, dir);
 		}
 	}
+
+	return ret;
 }
 
-static void open_close_granules(struct s2mpu_info *info, phys_addr_t start,
-				enum s2_gran win_gran, size_t gcount,
-				bool open, enum dma_data_direction dir)
+static int open_close_granules(struct s2mpu_info *info, phys_addr_t start,
+			       enum s2_gran win_gran, size_t gcount,
+			       bool open, enum dma_data_direction dir)
 {
 	size_t i;
+	int ret;
 
 	for (i = 0; i < gcount; i++) {
-		open_close_granule(info, start, win_gran, open, dir);
-		start += (1 << gran_shift[win_gran]);
+		ret = open_close_granule(info, start, win_gran, open, dir);
+		if (ret)
+			return ret;
+		start += (1ULL << gran_shift[win_gran]);
 	}
+
+	return 0;
 }
 
 static enum s2_gran get_gran(u64 num)
@@ -714,6 +739,7 @@ int s2mpu_lib_open_close(struct s2mpu_info *info, phys_addr_t start, size_t len,
 {
 	/* ag = alignment granularity, lg = length granularity */
 	enum s2_gran ag, lg, winnerg;
+	unsigned long flags;
 	size_t gcount;
 	int ret;
 
@@ -739,7 +765,9 @@ int s2mpu_lib_open_close(struct s2mpu_info *info, phys_addr_t start, size_t len,
 	winnerg = ag < lg ? ag : lg;
 	gcount = len >> gran_shift[winnerg];
 
-	open_close_granules(info, start, winnerg, gcount, open, dir);
+	spin_lock_irqsave(&info->lock, flags);
+	ret = open_close_granules(info, start, winnerg, gcount, open, dir);
+	spin_unlock_irqrestore(&info->lock, flags);
 out:
 	return ret;
 }
@@ -747,10 +775,25 @@ out:
 int s2mpu_lib_restore(struct s2mpu_info *info)
 {
 	void __iomem *base = info->base;
-	u32 gb_index, reg;
+	u32 count, gb_index, reg;
 	unsigned long flags;
 
 	spin_lock_irqsave(&info->lock, flags);
+
+	s2mpu_program_common_regs(base);
+
+	reg = (0 << S2MPU_L1ENTRY_ATTR_L2TABLE_EN_SHIFT) |
+		(0 << S2MPU_L1ENTRY_ATTR_RD_ACCESS_SHIFT) |
+		(0 << S2MPU_L1ENTRY_ATTR_WR_ACCESS_SHIFT) |
+		(0 << S2MPU_L1ENTRY_ATTR_L2TABLE_GRANULE_SHIFT);
+	for (count = 0; count < 8; count++) {
+		if (count == info->vid || (info->vid == 1 && count == 0))
+			continue;
+		for (gb_index = 0; gb_index < 4; gb_index++)
+			__raw_writel(reg, S2MPU_L1ENTRY_ATTR(base, count, gb_index));
+		for (gb_index = 34; gb_index < 64; gb_index++)
+			__raw_writel(reg, S2MPU_L1ENTRY_ATTR(base, count, gb_index));
+	}
 
 	for (gb_index = 0; gb_index < 4; gb_index++) {
 		__raw_writel(info->pt.l2table_addrs[gb_index],
@@ -779,6 +822,8 @@ int s2mpu_lib_restore(struct s2mpu_info *info)
 		ssmt_set_vid(info);
 	}
 
+	__raw_writel(0xff, S2MPU_INTERRUPT_CLEAR(base));
+
 #ifndef S2MPU_TEST
 	reg = BIT(S2MPU_CTRL0_ENABLE_SHIFT) |
 #else
@@ -794,6 +839,9 @@ int s2mpu_lib_restore(struct s2mpu_info *info)
 	reg = (1 << S2MPU_ALL_INVALIDATION_INVALIDATE_SHIFT) |
 			(0 << S2MPU_ALL_INVALIDATION_VID_SPECIFIC_SHIFT);
 	__raw_writel(reg, S2MPU_ALL_INVALIDATION(base));
+
+	/* Ensure restored S2MPU tables and invalidation settle before DMA. */
+	mb();
 
 	spin_unlock_irqrestore(&info->lock, flags);
 
