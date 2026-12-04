@@ -2327,20 +2327,19 @@ static int exynos_pcie_rc_parse_dt(struct device *dev, struct exynos_pcie *exyno
 	}
 
 	/* SSD & WIFI power control */
-	exynos_pcie->wlan_gpio = devm_gpiod_get_optional(dev, "pcie,wlan", GPIOD_ASIS);
-	if (IS_ERR_OR_NULL(exynos_pcie->wlan_gpio)) {
-		dev_err(dev, "wlan gpio is not defined -> don't use wifi through pcie#%d\n",
+	exynos_pcie->wlan_gpio = devm_gpiod_get_optional(dev, "pcie,wlan",
+							 GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+	if (IS_ERR_OR_NULL(exynos_pcie->wlan_gpio))
+		dev_dbg(dev, "wlan gpio is not defined -> don't use wifi through pcie#%d\n",
 			exynos_pcie->ch_num);
-	} else {
-		gpiod_direction_output(exynos_pcie->wlan_gpio, 0);
-	}
 
-	exynos_pcie->ssd_gpio = devm_gpiod_get_optional(dev, "pcie,ssd", GPIOD_ASIS);
+	exynos_pcie->ssd_gpio = devm_gpiod_get_optional(dev, "pcie,ssd",
+							GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
 	if (IS_ERR_OR_NULL(exynos_pcie->ssd_gpio)) {
-		dev_err(dev, "ssd gpio is not defined -> don't use ssd through pcie#%d\n",
+		dev_dbg(dev, "ssd gpio is not defined -> don't use ssd through pcie#%d\n",
 			exynos_pcie->ch_num);
 	} else {
-		gpiod_direction_output(exynos_pcie->ssd_gpio, 0);
+		gpiod_direction_output_raw(exynos_pcie->ssd_gpio, 0);
 	}
 
 	exynos_pcie->customized_de_emphasis = of_property_read_bool(np, "customized-de-emphasis");
@@ -2361,7 +2360,7 @@ static int exynos_pcie_rc_get_pin_state(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 
-	exynos_pcie->perst_gpio = devm_gpiod_get_index(dev, NULL, 0, GPIOD_OUT_LOW);
+	exynos_pcie->perst_gpio = devm_gpiod_get_index(dev, NULL, 0, GPIOD_OUT_HIGH);
 	if (IS_ERR(exynos_pcie->perst_gpio)) {
 		dev_err(&pdev->dev, "cannot get perst_gpio\n");
 		return -EINVAL;

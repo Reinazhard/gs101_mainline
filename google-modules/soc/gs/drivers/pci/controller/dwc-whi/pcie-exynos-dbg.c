@@ -264,8 +264,8 @@ int exynos_pcie_dbg_unit_test(struct device *dev, struct exynos_pcie *exynos_pci
 	if (IS_ERR_OR_NULL(exynos_pcie->wlan_gpio)) {
 		dev_warn(dev, "can't find wlan pin info. Need to check EP device power pin\n");
 	} else {
-		gpiod_direction_output(exynos_pcie->wlan_gpio, 0);
-		gpiod_set_value(exynos_pcie->wlan_gpio, 0);
+		gpiod_direction_output_raw(exynos_pcie->wlan_gpio, 0);
+		gpiod_set_raw_value(exynos_pcie->wlan_gpio, 1);
 		mdelay(100);
 	}
 
@@ -353,10 +353,10 @@ int exynos_pcie_dbg_link_test(struct device *dev, struct exynos_pcie *exynos_pci
 			dev_err(dev, "can't find wlan pin info. Need to check EP device pwr pin\n");
 		} else {
 			dev_err(dev, "## make gpio direction to output\n");
-			gpiod_direction_output(exynos_pcie->wlan_gpio, 0);
+			gpiod_direction_output_raw(exynos_pcie->wlan_gpio, 0);
 
-			dev_err(dev, "## make gpio set logical 0\n");
-			gpiod_set_value(exynos_pcie->wlan_gpio, 0);
+			dev_err(dev, "## make gpio set high\n");
+			gpiod_set_raw_value(exynos_pcie->wlan_gpio, 1);
 			mdelay(100);
 		}
 
@@ -378,7 +378,7 @@ int exynos_pcie_dbg_link_test(struct device *dev, struct exynos_pcie *exynos_pci
 		if (IS_ERR_OR_NULL(exynos_pcie->wlan_gpio))
 			dev_err(dev, "can't find wlan pin info. Need to check EP device pwr pin\n");
 		else
-			gpiod_set_value(exynos_pcie->wlan_gpio, 1);
+			gpiod_set_raw_value(exynos_pcie->wlan_gpio, 0);
 
 		ret = 0;
 	}
