@@ -1158,7 +1158,7 @@ static int dhdpcie_suspend_dev(struct pci_dev *dev)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
 	if (bus->is_linkdown) {
 		DHD_ERROR(("%s: PCIe link is down\n", __FUNCTION__));
-		return BCME_ERROR;
+		return -ENODEV;
 	}
 #endif /* OEM_ANDROID && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 
@@ -1183,6 +1183,7 @@ static int dhdpcie_suspend_dev(struct pci_dev *dev)
 #endif /* OEM_ANDROID && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 	pci_save_state(dev);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
+	kfree(pch->state);
 	pch->state = pci_store_saved_state(dev);
 #endif /* OEM_ANDROID && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 	pci_enable_wake(dev, PCI_D0, TRUE);
@@ -1251,7 +1252,9 @@ static int dhdpcie_resume_dev(struct pci_dev *dev)
 {
 	int err = 0;
 	dhdpcie_info_t *pch = pci_get_drvdata(dev);
+	bool has_saved_state = true;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
+	has_saved_state = (pch->state != NULL);
 	pci_load_and_free_saved_state(dev, &pch->state);
 #endif /* OEM_ANDROID && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 #if defined(CUSTOMER_HW4_DEBUG)
@@ -1282,8 +1285,10 @@ static int dhdpcie_resume_dev(struct pci_dev *dev)
 		goto out;
 	}
 
-	dev->state_saved = TRUE;
-	pci_restore_state(dev);
+	if (has_saved_state) {
+		dev->state_saved = TRUE;
+		pci_restore_state(dev);
+	}
 
 	BCM_REFERENCE(pch);
 	dhdpcie_suspend_dump_cfgregs(pch->bus, "AFTER_EP_RESUME");

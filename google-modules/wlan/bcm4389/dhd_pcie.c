@@ -9371,22 +9371,22 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 
 	if (bus->dhd == NULL) {
 		DHD_ERROR(("bus not inited\n"));
-		return BCME_ERROR;
+		return -ENODEV;
 	}
 	if (bus->dhd->prot == NULL) {
 		DHD_ERROR(("prot is not inited\n"));
-		return BCME_ERROR;
+		return -ENODEV;
 	}
 
 	if (dhd_query_bus_erros(bus->dhd)) {
-		return BCME_ERROR;
+		return -EIO;
 	}
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	if (!(bus->dhd->busstate == DHD_BUS_DATA || bus->dhd->busstate == DHD_BUS_SUSPEND)) {
 		DHD_ERROR(("not in a readystate\n"));
 		DHD_GENERAL_UNLOCK(bus->dhd, flags);
-		return BCME_ERROR;
+		return -ENODEV;
 	}
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 	if (bus->dhd->dongle_reset) {
@@ -9413,7 +9413,7 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 		if (bus->is_linkdown) {
 			DHD_ERROR(("%s: PCIe link was down, state=%d\n",
 				__FUNCTION__, state));
-			return BCME_ERROR;
+			return -ENODEV;
 		}
 
 		/* Suspend */
@@ -9432,6 +9432,9 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 			DHD_ERROR(("Tx Request is not ended\n"));
 			bus->dhd->busstate = DHD_BUS_DATA;
 			DHD_GENERAL_UNLOCK(bus->dhd, flags);
+			if (bus->dhd->dhd_watchdog_ms_backup)
+				dhd_os_wd_timer(bus->dhd,
+						bus->dhd->dhd_watchdog_ms_backup);
 #ifndef DHD_EFI
 			return -EBUSY;
 #else
