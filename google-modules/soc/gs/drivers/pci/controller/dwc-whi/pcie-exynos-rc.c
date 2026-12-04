@@ -5926,6 +5926,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 	if (ret)
 		goto probe_fail;
 
+	pci->l1ss_support = exynos_pcie->use_l1ss;
+
 	ret = exynos_pcie_rc_get_pin_state(pdev, exynos_pcie);
 	if (ret)
 		goto probe_fail;
