@@ -97,6 +97,7 @@ struct exynos_pm_qos_request exynos_pcie_int_qos[MAX_RC_NUM];
 static const struct dma_map_ops pcie_dma_ops;
 
 #define MODEM_CH_NUM    0
+#define WIFI_CH_NUM     1
 
 #if IS_ENABLED(CONFIG_GS_S2MPU)
 struct phys_mem {
@@ -106,21 +107,21 @@ struct phys_mem {
 	unsigned char *refcnt_array;
 };
 
-#define MODEM_CH_NUM    0
-#define WIFI_CH_NUM     1
 #define ALIGN_SIZE	0x1000UL
 #define REF_COUNT_UNDERFLOW 255
 
 static unsigned char *s2mpu_get_refcnt_ptr(struct exynos_pcie *exynos_pcie,
-					   phys_addr_t addr)
+					   phys_addr_t addr, size_t size)
 {
 	struct phys_mem *pm;
 
-	/* Find the memory region the address falls into, then determine the
-	 * offset into the corresponding refcnt_array.
+	/*
+	 * Ensure the full [addr, addr + size) range fits inside a single
+	 * DRAM region so subsequent per-page refcnt_ptr++ never overruns.
 	 */
 	list_for_each_entry(pm, &exynos_pcie->phys_mem_list, list) {
-		if (addr >= pm->start && addr < (pm->start + pm->size))
+		if (addr >= pm->start && addr < (pm->start + pm->size) &&
+		    size <= (pm->start + pm->size) - addr)
 			return pm->refcnt_array
 			       + (addr - pm->start) / ALIGN_SIZE;
 	}
@@ -142,10 +143,12 @@ static unsigned char s2mpu_get_and_modify(struct exynos_pcie *exynos_pcie,
 
 	val = (*refcnt_ptr);
 	if (inc) {
+		if (val >= REF_COUNT_UNDERFLOW - 1)
+			return REF_COUNT_UNDERFLOW;
 		val++;
 		*refcnt_ptr = val;
 	} else {
-		// Check for underflow. Should never happen.
+		/* Check for underflow. Should never happen. */
 		if (val == 0) {
 			val = REF_COUNT_UNDERFLOW;
 		} else {
@@ -157,43 +160,54 @@ static unsigned char s2mpu_get_and_modify(struct exynos_pcie *exynos_pcie,
 	return val;
 }
 
-static void s2mpu_update_refcnt(struct device *dev,
-				dma_addr_t dma_addr, size_t size, bool incr,
-				enum dma_data_direction dir)
+static int s2mpu_update_refcnt(struct exynos_pcie *exynos_pcie,
+			       struct device *dev, dma_addr_t dma_addr,
+			       size_t size, bool incr,
+			       enum dma_data_direction dir)
 {
-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[WIFI_CH_NUM];
-	phys_addr_t align_addr;
-	size_t align_size;
-	unsigned char *refcnt_ptr;
-	int ret;
+	phys_addr_t orig_align, align_addr;
+	size_t align_size, mapped = 0;
+	unsigned char *orig_refcnt_ptr, *refcnt_ptr;
+	int ret = 0;
 	unsigned char refcnt;
 	unsigned long flags;
 
+	if (!exynos_pcie || !exynos_pcie->s2mpu)
+		return -EINVAL;
+
 	/* Align to 4K as required by S2MPU */
 	s2mpu_get_alignment(dma_addr, size, &align_addr, &align_size);
+	orig_align = align_addr;
 
-	/* Get the pointer into the ref count array used to keep track of
-	 * the number of map and unmap calls for 4K blocks
-	 * needed by the S2MPU.
-	 * This is needed because there may be a few skbs within one 4K
-	 * aligned block and we need to ensure that we don't prematurely
-	 * disable access to this skb by calling s2mpu_close.
+	/*
+	 * Get the pointer into the ref count array used to keep track of
+	 * the number of map and unmap calls for 4K blocks needed by S2MPU.
 	 */
-	refcnt_ptr = s2mpu_get_refcnt_ptr(exynos_pcie, align_addr);
+	refcnt_ptr = s2mpu_get_refcnt_ptr(exynos_pcie, align_addr, align_size);
 	if (!refcnt_ptr) {
 		dev_err(dev,
 			"s2mpu refcnt_ptr failed addr=%pad, size=%zx\n",
 			&dma_addr, size);
-		return;
+		return -EINVAL;
 	}
+	orig_refcnt_ptr = refcnt_ptr;
 
-	/* Put lock on while-loop to protect race condition on
-	 * s2mpu_open/s2mpu_close and the case of align_size over 4K */
+	/*
+	 * Hold lock across the whole 4K page loop to serialize s2mpu_open/close
+	 * transitions and prevent multi-page partial races.
+	 */
 	spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
 	while (align_size != 0) {
 		if (incr) {
 			refcnt = s2mpu_get_and_modify(exynos_pcie, refcnt_ptr,
 						      true);
+			if (refcnt == REF_COUNT_UNDERFLOW) {
+				dev_err(dev,
+					"s2mpu refcount overflow addr=%pad, size=%zx\n",
+					&dma_addr, size);
+				ret = -ENOSPC;
+				break;
+			}
 			/*
 			 * Multiple concurrent TX and RX mappings can share a
 			 * single 4 KB granule under one refcount. Open with
@@ -205,20 +219,22 @@ static void s2mpu_update_refcnt(struct device *dev,
 						 align_addr, ALIGN_SIZE,
 						 DMA_BIDIRECTIONAL);
 				if (ret) {
+					(*refcnt_ptr)--;
 					dev_err(dev,
 						"s2mpu_open failed addr=%pad, size=%zx\n",
 						&dma_addr, size);
+					break;
 				}
 			}
+			mapped += ALIGN_SIZE;
 		} else {
 			refcnt = s2mpu_get_and_modify(exynos_pcie, refcnt_ptr,
 						      false);
 			if (refcnt == REF_COUNT_UNDERFLOW) {
-				dev_err(dev, "s2mpu error underflow in refcount\n");
-				spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
-				return;
-			}
-			if (refcnt == 0) {
+				dev_err(dev, "s2mpu error underflow in refcount addr=%pad\n",
+					&align_addr);
+				ret = -EINVAL;
+			} else if (refcnt == 0) {
 				ret = s2mpu_close(exynos_pcie->s2mpu,
 						  align_addr, ALIGN_SIZE,
 						  DMA_BIDIRECTIONAL);
@@ -233,7 +249,24 @@ static void s2mpu_update_refcnt(struct device *dev,
 		align_size -= ALIGN_SIZE;
 		refcnt_ptr++;
 	}
+
+	if (incr && ret && mapped) {
+		align_addr = orig_align;
+		refcnt_ptr = orig_refcnt_ptr;
+		while (mapped != 0) {
+			refcnt = s2mpu_get_and_modify(exynos_pcie, refcnt_ptr,
+						      false);
+			if (refcnt == 0)
+				s2mpu_close(exynos_pcie->s2mpu, align_addr,
+					    ALIGN_SIZE, DMA_BIDIRECTIONAL);
+			align_addr += ALIGN_SIZE;
+			mapped -= ALIGN_SIZE;
+			refcnt_ptr++;
+		}
+	}
 	spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
+
+	return ret;
 }
 #endif
 
@@ -250,13 +283,54 @@ static int get_ch_num(struct pci_dev *epdev)
 static void exynos_pcie_mem_copy_epdev(struct exynos_pcie *exynos_pcie)
 {
 	struct device *epdev = &exynos_pcie->ep_pci_dev->dev;
+	unsigned long flags;
 
-	dev_info(epdev,"COPY ep_dev to PCIe memory struct\n");
-	memcpy(&exynos_pcie->dup_ep_dev, epdev,
-			sizeof(exynos_pcie->dup_ep_dev));
+	dev_info(epdev, "sync ep_dev DMA properties\n");
+	spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
+	exynos_pcie->dup_dma_mask = epdev->dma_mask ?
+		*epdev->dma_mask : DMA_BIT_MASK(32);
+	exynos_pcie->dup_ep_dev.dma_mask = &exynos_pcie->dup_dma_mask;
+	exynos_pcie->dup_ep_dev.coherent_dma_mask = epdev->coherent_dma_mask;
+	exynos_pcie->dup_ep_dev.bus_dma_limit = epdev->bus_dma_limit;
+	exynos_pcie->dup_ep_dev.dma_range_map = epdev->dma_range_map;
 	exynos_pcie->dup_ep_dev.dma_ops = NULL;
+	dev_assign_dma_coherent(&exynos_pcie->dup_ep_dev,
+				dev_is_dma_coherent(epdev));
+	dev_assign_dma_skip_sync(&exynos_pcie->dup_ep_dev,
+				 dev_is_dma_coherent(epdev));
+	WRITE_ONCE(exynos_pcie->copy_dup_ep, 1);
+	spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
+}
 
-	return;
+static void exynos_pcie_sync_dup_ep_masks(struct exynos_pcie *exynos_pcie,
+					  struct device *dev)
+{
+	unsigned long flags;
+
+	if (unlikely(!READ_ONCE(exynos_pcie->copy_dup_ep))) {
+		spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
+		if (!exynos_pcie->copy_dup_ep) {
+			exynos_pcie->dup_dma_mask = dev->dma_mask ?
+				*dev->dma_mask : DMA_BIT_MASK(32);
+			exynos_pcie->dup_ep_dev.dma_mask = &exynos_pcie->dup_dma_mask;
+			exynos_pcie->dup_ep_dev.coherent_dma_mask = dev->coherent_dma_mask;
+			exynos_pcie->dup_ep_dev.bus_dma_limit = dev->bus_dma_limit;
+			exynos_pcie->dup_ep_dev.dma_range_map = dev->dma_range_map;
+			exynos_pcie->dup_ep_dev.dma_ops = NULL;
+			dev_assign_dma_coherent(&exynos_pcie->dup_ep_dev,
+						dev_is_dma_coherent(dev));
+			dev_assign_dma_skip_sync(&exynos_pcie->dup_ep_dev,
+						 dev_is_dma_coherent(dev));
+			WRITE_ONCE(exynos_pcie->copy_dup_ep, 1);
+		}
+		spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
+		return;
+	}
+
+	if (dev->dma_mask)
+		WRITE_ONCE(exynos_pcie->dup_dma_mask, READ_ONCE(*dev->dma_mask));
+	WRITE_ONCE(exynos_pcie->dup_ep_dev.coherent_dma_mask,
+		   READ_ONCE(dev->coherent_dma_mask));
 }
 
 static void *pcie_dma_alloc_attrs(struct device *dev, size_t size,
@@ -264,35 +338,37 @@ static void *pcie_dma_alloc_attrs(struct device *dev, size_t size,
 				  unsigned long attrs)
 {
 	void *cpu_addr;
-	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+	struct pci_dev *epdev;
 	int ch_num = 0;
 	struct exynos_pcie *exynos_pcie;
 	int ret = 0;
 
-	if (unlikely(dev == NULL)) {
+	if (unlikely(!dev)) {
 		pr_err("EP device is NULL!!!\n");
 		return NULL;
 	}
+	epdev = to_pci_dev_from_dev(dev);
 	ch_num = get_ch_num(epdev);
-
 	exynos_pcie = &g_pcie_rc[ch_num];
 
-	/* Some EP device need to copy EP device structure again. */
-	if (exynos_pcie->copy_dup_ep == 0) {
-		memcpy(&exynos_pcie->dup_ep_dev, dev,
-				sizeof(exynos_pcie->dup_ep_dev));
-		exynos_pcie->dup_ep_dev.dma_ops = NULL;
-		exynos_pcie->copy_dup_ep = 1;
-	}
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
 
 	cpu_addr = dma_alloc_attrs(&exynos_pcie->dup_ep_dev, size,
 				   dma_handle, flag, attrs);
+	if (!cpu_addr)
+		return NULL;
 
 	if (exynos_pcie->s2mpu) {
-		s2mpu_update_refcnt(dev, *dma_handle, size, true, DMA_BIDIRECTIONAL);
-	} else if (exynos_pcie->use_sysmmu && cpu_addr != NULL) {
+		ret = s2mpu_update_refcnt(exynos_pcie, dev, *dma_handle, size,
+					  true, DMA_BIDIRECTIONAL);
+		if (ret) {
+			dma_free_attrs(&exynos_pcie->dup_ep_dev, size,
+				       cpu_addr, *dma_handle, attrs);
+			return NULL;
+		}
+	} else if (exynos_pcie->use_sysmmu) {
 		ret = pcie_iommu_map(*dma_handle, *dma_handle, size,
-				DMA_BIDIRECTIONAL, pcie_ch_to_hsi(ch_num));
+				     DMA_BIDIRECTIONAL, pcie_ch_to_hsi(ch_num));
 		if (ret != 0) {
 			pr_err("Can't map PCIe SysMMU table!\n");
 			dma_free_attrs(&exynos_pcie->dup_ep_dev, size,
@@ -308,55 +384,66 @@ static void pcie_dma_free_attrs(struct device *dev, size_t size,
 				void *cpu_addr, dma_addr_t dma_addr,
 				unsigned long attrs)
 {
-	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+	struct pci_dev *epdev;
 	int ch_num = 0;
 	struct exynos_pcie *exynos_pcie;
 
-	if (unlikely(dev == NULL)) {
+	if (unlikely(!dev)) {
 		pr_err("EP device is NULL!!!\n");
 		return;
 	}
+	epdev = to_pci_dev_from_dev(dev);
 	ch_num = get_ch_num(epdev);
-
 	exynos_pcie = &g_pcie_rc[ch_num];
 
-	dma_free_attrs(&exynos_pcie->dup_ep_dev, size, cpu_addr, dma_addr, attrs);
+	/* Revoke device access before returning pages to the allocator. */
 	if (exynos_pcie->s2mpu)
-		s2mpu_update_refcnt(dev, dma_addr, size, false, DMA_BIDIRECTIONAL);
+		s2mpu_update_refcnt(exynos_pcie, dev, dma_addr, size, false,
+				    DMA_BIDIRECTIONAL);
 	else if (exynos_pcie->use_sysmmu)
 		pcie_iommu_unmap(dma_addr, size, pcie_ch_to_hsi(ch_num));
+
+	dma_free_attrs(&exynos_pcie->dup_ep_dev, size, cpu_addr, dma_addr, attrs);
 }
 
 static dma_addr_t pcie_dma_map_phys(struct device *dev, phys_addr_t phys,
 				    size_t size, enum dma_data_direction dir,
 				    unsigned long attrs)
 {
-	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+	struct pci_dev *epdev;
 	int ch_num = 0;
 	struct exynos_pcie *exynos_pcie;
 	dma_addr_t dma_addr;
 	int ret = 0;
 
-	if (unlikely(dev == NULL)) {
+	if (unlikely(!dev)) {
 		pr_err("EP device is NULL!!!\n");
 		return DMA_MAPPING_ERROR;
 	}
 	if (unlikely(attrs & DMA_ATTR_MMIO))
 		return DMA_MAPPING_ERROR;
 
+	epdev = to_pci_dev_from_dev(dev);
 	ch_num = get_ch_num(epdev);
-
 	exynos_pcie = &g_pcie_rc[ch_num];
+
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
 
 	dma_addr = dma_map_phys(&exynos_pcie->dup_ep_dev, phys, size, dir, attrs);
 	if (dma_mapping_error(&exynos_pcie->dup_ep_dev, dma_addr))
 		return DMA_MAPPING_ERROR;
 
 	if (exynos_pcie->s2mpu) {
-		s2mpu_update_refcnt(dev, dma_addr, size, true, dir);
+		ret = s2mpu_update_refcnt(exynos_pcie, dev, dma_addr, size,
+					  true, dir);
+		if (ret) {
+			dma_unmap_phys(&exynos_pcie->dup_ep_dev, dma_addr, size,
+				       dir, attrs);
+			return DMA_MAPPING_ERROR;
+		}
 	} else if (exynos_pcie->use_sysmmu) {
 		ret = pcie_iommu_map(dma_addr, dma_addr, size,
-				dir, pcie_ch_to_hsi(ch_num));
+				     dir, pcie_ch_to_hsi(ch_num));
 		if (ret != 0) {
 			pr_err("DMA map - Can't map PCIe SysMMU table!!!\n");
 			dma_unmap_phys(&exynos_pcie->dup_ep_dev, dma_addr, size, dir, attrs);
@@ -370,24 +457,197 @@ static void pcie_dma_unmap_phys(struct device *dev, dma_addr_t dma_addr,
 				size_t size, enum dma_data_direction dir,
 				unsigned long attrs)
 {
-	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+	struct pci_dev *epdev;
 	int ch_num = 0;
 	struct exynos_pcie *exynos_pcie;
 
-	if (unlikely(dev == NULL)) {
+	if (unlikely(!dev)) {
 		pr_err("EP device is NULL!!!\n");
 		return;
 	}
+	epdev = to_pci_dev_from_dev(dev);
 	ch_num = get_ch_num(epdev);
-
 	exynos_pcie = &g_pcie_rc[ch_num];
 
-	dma_unmap_phys(&exynos_pcie->dup_ep_dev, dma_addr, size, dir, attrs);
-
+	/* Close S2MPU/IOMMU window before unmapping caches or bouncing slots. */
 	if (exynos_pcie->s2mpu)
-		s2mpu_update_refcnt(dev, dma_addr, size, false, dir);
+		s2mpu_update_refcnt(exynos_pcie, dev, dma_addr, size, false,
+				    dir);
 	else if (exynos_pcie->use_sysmmu)
 		pcie_iommu_unmap(dma_addr, size, pcie_ch_to_hsi(ch_num));
+
+	dma_unmap_phys(&exynos_pcie->dup_ep_dev, dma_addr, size, dir, attrs);
+}
+
+static int pcie_dma_map_sg(struct device *dev, struct scatterlist *sg,
+			   int nents, enum dma_data_direction dir,
+			   unsigned long attrs)
+{
+	struct pci_dev *epdev;
+	int ch_num, ents, i, j, ret = 0;
+	struct exynos_pcie *exynos_pcie;
+	struct scatterlist *s;
+
+	if (unlikely(!dev))
+		return -EINVAL;
+
+	epdev = to_pci_dev_from_dev(dev);
+	ch_num = get_ch_num(epdev);
+	exynos_pcie = &g_pcie_rc[ch_num];
+
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+
+	ents = dma_map_sg_attrs(&exynos_pcie->dup_ep_dev, sg, nents, dir, attrs);
+	if (!ents)
+		return -EIO;
+
+	if (exynos_pcie->s2mpu) {
+		for_each_sg(sg, s, ents, i) {
+			ret = s2mpu_update_refcnt(exynos_pcie, dev,
+						  sg_dma_address(s),
+						  sg_dma_len(s), true, dir);
+			if (ret) {
+				for_each_sg(sg, s, i, j)
+					s2mpu_update_refcnt(exynos_pcie, dev,
+							    sg_dma_address(s),
+							    sg_dma_len(s),
+							    false, dir);
+				dma_unmap_sg_attrs(&exynos_pcie->dup_ep_dev,
+						   sg, nents, dir, attrs);
+				return ret;
+			}
+		}
+	} else if (exynos_pcie->use_sysmmu) {
+		for_each_sg(sg, s, ents, i) {
+			ret = pcie_iommu_map(sg_dma_address(s),
+					     sg_dma_address(s),
+					     sg_dma_len(s), dir,
+					     pcie_ch_to_hsi(ch_num));
+			if (ret) {
+				for_each_sg(sg, s, i, j)
+					pcie_iommu_unmap(sg_dma_address(s),
+							 sg_dma_len(s),
+							 pcie_ch_to_hsi(ch_num));
+				dma_unmap_sg_attrs(&exynos_pcie->dup_ep_dev,
+						   sg, nents, dir, attrs);
+				return ret;
+			}
+		}
+	}
+
+	return ents;
+}
+
+static void pcie_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
+			      int nents, enum dma_data_direction dir,
+			      unsigned long attrs)
+{
+	struct pci_dev *epdev;
+	int ch_num, i;
+	struct exynos_pcie *exynos_pcie;
+	struct scatterlist *s;
+
+	if (unlikely(!dev))
+		return;
+
+	epdev = to_pci_dev_from_dev(dev);
+	ch_num = get_ch_num(epdev);
+	exynos_pcie = &g_pcie_rc[ch_num];
+
+	if (exynos_pcie->s2mpu) {
+		for_each_sg(sg, s, nents, i) {
+			if (!sg_dma_len(s))
+				break;
+			s2mpu_update_refcnt(exynos_pcie, dev, sg_dma_address(s),
+					    sg_dma_len(s), false, dir);
+		}
+	} else if (exynos_pcie->use_sysmmu) {
+		for_each_sg(sg, s, nents, i) {
+			if (!sg_dma_len(s))
+				break;
+			pcie_iommu_unmap(sg_dma_address(s), sg_dma_len(s),
+					 pcie_ch_to_hsi(ch_num));
+		}
+	}
+
+	dma_unmap_sg_attrs(&exynos_pcie->dup_ep_dev, sg, nents, dir, attrs);
+}
+
+static void pcie_dma_sync_single_for_cpu(struct device *dev,
+					 dma_addr_t dma_handle, size_t size,
+					 enum dma_data_direction dir)
+{
+	struct exynos_pcie *exynos_pcie;
+
+	if (unlikely(!dev))
+		return;
+
+	exynos_pcie = &g_pcie_rc[get_ch_num(to_pci_dev_from_dev(dev))];
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+	dma_sync_single_for_cpu(&exynos_pcie->dup_ep_dev, dma_handle, size, dir);
+}
+
+static void pcie_dma_sync_single_for_device(struct device *dev,
+					    dma_addr_t dma_handle, size_t size,
+					    enum dma_data_direction dir)
+{
+	struct exynos_pcie *exynos_pcie;
+
+	if (unlikely(!dev))
+		return;
+
+	exynos_pcie = &g_pcie_rc[get_ch_num(to_pci_dev_from_dev(dev))];
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+	dma_sync_single_for_device(&exynos_pcie->dup_ep_dev, dma_handle, size, dir);
+}
+
+static void pcie_dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg,
+				     int nents, enum dma_data_direction dir)
+{
+	struct exynos_pcie *exynos_pcie;
+
+	if (unlikely(!dev))
+		return;
+
+	exynos_pcie = &g_pcie_rc[get_ch_num(to_pci_dev_from_dev(dev))];
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+	dma_sync_sg_for_cpu(&exynos_pcie->dup_ep_dev, sg, nents, dir);
+}
+
+static void pcie_dma_sync_sg_for_device(struct device *dev,
+					struct scatterlist *sg, int nents,
+					enum dma_data_direction dir)
+{
+	struct exynos_pcie *exynos_pcie;
+
+	if (unlikely(!dev))
+		return;
+
+	exynos_pcie = &g_pcie_rc[get_ch_num(to_pci_dev_from_dev(dev))];
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+	dma_sync_sg_for_device(&exynos_pcie->dup_ep_dev, sg, nents, dir);
+}
+
+static int pcie_dma_supported(struct device *dev, u64 mask)
+{
+	struct exynos_pcie *exynos_pcie;
+	unsigned long flags;
+	u64 orig_mask;
+	int err;
+
+	if (unlikely(!dev))
+		return 0;
+
+	exynos_pcie = &g_pcie_rc[get_ch_num(to_pci_dev_from_dev(dev))];
+	exynos_pcie_sync_dup_ep_masks(exynos_pcie, dev);
+
+	spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
+	orig_mask = exynos_pcie->dup_dma_mask;
+	err = dma_set_mask(&exynos_pcie->dup_ep_dev, mask);
+	exynos_pcie->dup_dma_mask = orig_mask;
+	spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
+
+	return err ? 0 : 1;
 }
 
 static const struct dma_map_ops pcie_dma_ops = {
@@ -397,14 +657,14 @@ static const struct dma_map_ops pcie_dma_ops = {
 	.get_sgtable = NULL,
 	.map_phys = pcie_dma_map_phys,
 	.unmap_phys = pcie_dma_unmap_phys,
-	.map_sg = NULL,
-	.unmap_sg = NULL,
-	.sync_single_for_cpu = NULL,
-	.sync_single_for_device = NULL,
-	.sync_sg_for_cpu = NULL,
-	.sync_sg_for_device = NULL,
+	.map_sg = pcie_dma_map_sg,
+	.unmap_sg = pcie_dma_unmap_sg,
+	.sync_single_for_cpu = pcie_dma_sync_single_for_cpu,
+	.sync_single_for_device = pcie_dma_sync_single_for_device,
+	.sync_sg_for_cpu = pcie_dma_sync_sg_for_cpu,
+	.sync_sg_for_device = pcie_dma_sync_sg_for_device,
 	.cache_sync = NULL,
-	.dma_supported = NULL,
+	.dma_supported = pcie_dma_supported,
 	.get_required_mask = NULL,
 	.max_mapping_size = NULL,
 	.get_merge_boundary = NULL,
@@ -4256,13 +4516,18 @@ int exynos_pcie_rc_poweron(int ch_num)
 			exynos_pcie->ep_pci_dev = exynos_pcie_get_pci_dev(&pci->pp);
 
 #if IS_ENABLED(CONFIG_GS_S2MPU) || IS_ENABLED(CONFIG_EXYNOS_PCIE_IOMMU)
-			exynos_pcie_mem_copy_epdev(exynos_pcie);
+			if (exynos_pcie->ep_pci_dev) {
+				exynos_pcie_mem_copy_epdev(exynos_pcie);
 
-			if (exynos_pcie->s2mpu || exynos_pcie->use_sysmmu) {
-				if (exynos_pcie->ep_device_type == EP_BCM_WIFI) {
-					set_dma_ops(&exynos_pcie->ep_pci_dev->dev, &pcie_dma_ops);
-					dev_info(dev, "Wifi DMA operations are changed\n");
+				if (exynos_pcie->s2mpu || exynos_pcie->use_sysmmu) {
+					if (exynos_pcie->ep_device_type == EP_BCM_WIFI) {
+						set_dma_ops(&exynos_pcie->ep_pci_dev->dev,
+							    &pcie_dma_ops);
+						dev_info(dev, "Wifi DMA operations are changed\n");
+					}
 				}
+			} else {
+				dev_err(dev, "Failed to find EP PCI device for DMA setup\n");
 			}
 #endif
 
@@ -5708,7 +5973,8 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
 	struct resource res;
 	struct phys_mem *pm;
 	phys_addr_t addr;
-	int ret;
+	int idx;
+	int ret = 0;
 
 	/* Parse the memory nodes in the device tree to determine which areas
 	 * the s2mpu should protect.
@@ -5717,45 +5983,46 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
 	INIT_LIST_HEAD(&exynos_pcie->phys_mem_list);
 
 	for_each_node_by_type(np, "memory") {
-		ret = of_address_to_resource(np, 0, &res);
-		if (ret)
-			continue;
-
-		if (list_empty(&exynos_pcie->phys_mem_list)) {
-			pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
-			if (!pm)
-				return -ENOMEM;
-
-			pm->start = res.start;
-			pm->size = resource_size(&res);
-			list_add(&pm->list, &exynos_pcie->phys_mem_list);
-		} else {
-			/* To simplify the code, assume that memory regions
-			 * in the device tree are sorted in the descending
-			 * order. If this is not the case, abort.
-			 */
-			pm = list_last_entry(&exynos_pcie->phys_mem_list,
-					     struct phys_mem, list);
-			if (res.end > pm->start) {
-				dev_err(dev, "s2mpu memory sort invalid end=%pa start=%pa\n",
-					&res.end, &pm->start);
-				dev_err(dev, "This driver expects all DRAM ranges i.e. device tree nodes with device_type=\"memory\" to be defined in descending order in the device tree. Please change your device tree accordingly.\n");
-				return -EINVAL;
-			}
-
-			/* If two memory regions are consecutive, merge them. */
-			if (pm->start - res.end == 1) {
-				pm->start = res.start;
-				pm->size += resource_size(&res);
-			} else {
+		for (idx = 0; of_address_to_resource(np, idx, &res) == 0; idx++) {
+			if (list_empty(&exynos_pcie->phys_mem_list)) {
 				pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
 				if (!pm)
 					return -ENOMEM;
 
 				pm->start = res.start;
 				pm->size = resource_size(&res);
-				list_add_tail(&pm->list,
-					      &exynos_pcie->phys_mem_list);
+				list_add(&pm->list, &exynos_pcie->phys_mem_list);
+			} else {
+				/*
+				 * To simplify the code, assume that memory
+				 * regions in the device tree are sorted in the
+				 * descending order. If this is not the case,
+				 * abort.
+				 */
+				pm = list_last_entry(&exynos_pcie->phys_mem_list,
+						     struct phys_mem, list);
+				if (res.end > pm->start) {
+					dev_err(dev, "s2mpu memory sort invalid end=%pa start=%pa\n",
+						&res.end, &pm->start);
+					dev_err(dev, "This driver expects all DRAM ranges i.e. device tree nodes with device_type=\"memory\" to be defined in descending order in the device tree. Please change your device tree accordingly.\n");
+					return -EINVAL;
+				}
+
+				/* If two memory regions are consecutive, merge them. */
+				if (pm->start - res.end == 1) {
+					pm->start = res.start;
+					pm->size += resource_size(&res);
+				} else {
+					pm = devm_kzalloc(dev, sizeof(*pm),
+							  GFP_KERNEL);
+					if (!pm)
+						return -ENOMEM;
+
+					pm->start = res.start;
+					pm->size = resource_size(&res);
+					list_add_tail(&pm->list,
+						      &exynos_pcie->phys_mem_list);
+				}
 			}
 		}
 	}
@@ -5768,7 +6035,7 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
 
 		/* Optimize s2mpu operation by setting up 1G page tables */
 		addr = pm->start;
-		while (addr <  pm->start + pm->size) {
+		while (addr < pm->start + pm->size) {
 			ret = s2mpu_close(exynos_pcie->s2mpu, addr, ALIGN_SIZE,
 					  DMA_BIDIRECTIONAL);
 			if (ret) {
@@ -5776,7 +6043,7 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
 					"probe s2mpu_close failed addr = 0x%pa\n",
 					&addr);
 			}
-			addr += SZ_1G;
+			addr = ALIGN_DOWN(addr, SZ_1G) + SZ_1G;
 		}
 	}
 
@@ -5904,6 +6171,13 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 	device_enable_async_suspend(&pdev->dev);
 
 	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+	device_initialize(&exynos_pcie->dup_ep_dev);
+	exynos_pcie->dup_ep_dev.init_name =
+		ch_num ? "exynos-pcie1-dma" : "exynos-pcie0-dma";
+	exynos_pcie->dup_dma_mask = DMA_BIT_MASK(36);
+	exynos_pcie->dup_ep_dev.dma_mask = &exynos_pcie->dup_dma_mask;
+	exynos_pcie->dup_ep_dev.coherent_dma_mask = DMA_BIT_MASK(36);
+	exynos_pcie->dup_ep_dev.dma_ops = NULL;
 	platform_set_drvdata(pdev, exynos_pcie);
 	power_stats_init(exynos_pcie);
 	link_duration_update(exynos_pcie, LINK_DURATION_INIT);

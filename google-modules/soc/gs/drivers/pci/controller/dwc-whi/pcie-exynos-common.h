@@ -361,6 +361,7 @@ struct exynos_pcie {
 	u32 btl_size;
 
 	struct device dup_ep_dev;
+	u64 dup_dma_mask;
 	int copy_dup_ep;
 
 	bool use_phy_isol_con;
