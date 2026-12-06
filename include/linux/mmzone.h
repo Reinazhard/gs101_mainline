@@ -1536,6 +1536,9 @@ typedef struct pglist_data {
 	struct mutex kswapd_lock;
 #endif
 	struct task_struct *kswapd;	/* Protected by kswapd_lock */
+	wait_queue_head_t kshrinkd_wait;
+	struct task_struct *kshrinkd;
+	atomic_t kshrinkd_priority;
 #ifdef CONFIG_SWAP
 #define KCOMPRESS_FIFO_SIZE 256
 	wait_queue_head_t kcompressd_wait;

@@ -6182,6 +6182,8 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	return inactive_lru_pages > pages_for_compaction;
 }
 
+static void wakeup_kshrinkd(pg_data_t *pgdat, int priority);
+
 static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
@@ -6190,6 +6192,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 	};
 	struct mem_cgroup_reclaim_cookie *partial = &reclaim;
 	struct mem_cgroup *memcg;
+	bool offload_slab;
 
 	/*
 	 * In most cases, direct reclaimers can do partial walks
@@ -6202,6 +6205,16 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 	 */
 	if (current_is_kswapd() || sc->memcg_full_walk)
 		partial = NULL;
+
+	/*
+	 * Offload slab shrinking from kswapd and low-urgency direct reclaim
+	 * to kshrinkd, while preserving synchronous slab reclaim for tight
+	 * direct reclaim and memcg-limited reclaim.
+	 */
+	offload_slab = root_reclaim(sc) &&
+		       (current == READ_ONCE(pgdat->kswapd) ||
+			sc->priority >= DEF_PRIORITY - 1) &&
+		       READ_ONCE(pgdat->kshrinkd);
 
 	memcg = mem_cgroup_iter(target_memcg, NULL, partial);
 	do {
@@ -6244,8 +6257,9 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-			    sc->priority);
+		if (!offload_slab)
+			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+				    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)
@@ -6259,6 +6273,9 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 			break;
 		}
 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, partial)));
+
+	if (offload_slab)
+		wakeup_kshrinkd(pgdat, sc->priority);
 }
 
 static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
@@ -7706,6 +7723,53 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 }
 #endif /* CONFIG_HIBERNATION */
 
+static void wakeup_kshrinkd(pg_data_t *pgdat, int priority)
+{
+	int cur = atomic_read(&pgdat->kshrinkd_priority);
+
+	priority = clamp(priority, 0, DEF_PRIORITY);
+	while (cur > priority) {
+		if (atomic_try_cmpxchg(&pgdat->kshrinkd_priority, &cur, priority))
+			break;
+	}
+
+	wake_up(&pgdat->kshrinkd_wait);
+}
+
+static int kshrinkd(void *p)
+{
+	pg_data_t *pgdat = p;
+
+	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	set_freezable();
+
+	while (1) {
+		struct mem_cgroup *memcg;
+		bool stop;
+		int pri;
+
+		wait_event_freezable(pgdat->kshrinkd_wait,
+				     (stop = kthread_should_stop()) ||
+				     atomic_read(&pgdat->kshrinkd_priority) <= DEF_PRIORITY);
+		if (unlikely(stop))
+			break;
+
+		pri = atomic_xchg(&pgdat->kshrinkd_priority, INT_MAX);
+		if (pri > DEF_PRIORITY)
+			continue;
+
+		memcg = mem_cgroup_iter(NULL, NULL, NULL);
+		do {
+			cond_resched();
+			shrink_slab(GFP_KERNEL, pgdat->node_id, memcg, pri);
+		} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
+	}
+
+	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+
+	return 0;
+}
+
 /*
  * This kswapd start function will be called by init and node-hot-add.
  */
@@ -7723,7 +7787,19 @@ void __meminit kswapd_run(int nid)
 			BUG_ON(system_state < SYSTEM_RUNNING);
 			pgdat->kswapd = NULL;
 		} else {
+			struct task_struct *kshrinkd_tsk;
+
 			wake_up_process(pgdat->kswapd);
+
+			kshrinkd_tsk = kthread_create_on_node(kshrinkd, pgdat, nid,
+							      "kshrinkd%d", nid);
+			if (IS_ERR(kshrinkd_tsk)) {
+				pr_err("Failed to start kshrinkd on node %d, ret=%pe\n",
+				       nid, kshrinkd_tsk);
+			} else {
+				WRITE_ONCE(pgdat->kshrinkd, kshrinkd_tsk);
+				wake_up_process(kshrinkd_tsk);
+			}
 #ifdef CONFIG_SWAP
 			if (kfifo_alloc(&pgdat->kcompress_fifo,
 					KCOMPRESS_FIFO_SIZE * sizeof(struct folio *),
@@ -7773,6 +7849,12 @@ void __meminit kswapd_stop(int nid)
 		kfifo_free(&pgdat->kcompress_fifo);
 	}
 #endif
+	if (pgdat->kshrinkd) {
+		struct task_struct *kshrinkd_tsk = pgdat->kshrinkd;
+
+		WRITE_ONCE(pgdat->kshrinkd, NULL);
+		kthread_stop(kshrinkd_tsk);
+	}
 	pgdat_kswapd_unlock(pgdat);
 }
 
