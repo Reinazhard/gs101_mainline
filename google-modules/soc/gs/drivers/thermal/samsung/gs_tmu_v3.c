@@ -1677,35 +1677,12 @@ EXPORT_SYMBOL(register_tpu_thermal_pause_cb);
 
 static int gs_pause_cpus(const struct cpumask *mask)
 {
-	struct cpumask offlined;
-	int cpu, ret;
-
-	cpumask_clear(&offlined);
-	for_each_cpu(cpu, mask) {
-		ret = remove_cpu(cpu);
-		if (ret < 0) {
-			for_each_cpu(cpu, &offlined)
-				add_cpu(cpu);
-			return ret;
-		}
-		if (ret == 0)
-			cpumask_set_cpu(cpu, &offlined);
-	}
-
-	return 0;
+	return sched_thermal_pause_cpus(mask);
 }
 
 static int gs_resume_cpus(const struct cpumask *mask)
 {
-	int cpu, ret;
-
-	for_each_cpu(cpu, mask) {
-		ret = add_cpu(cpu);
-		if (ret < 0)
-			return ret;
-	}
-
-	return 0;
+	return sched_thermal_resume_cpus(mask);
 }
 
 static void gs_throttle_pause(struct kthread_work *work)
@@ -1768,8 +1745,8 @@ static void gs_throttle_pause(struct kthread_work *work)
 	}
 
 	/*
-	 * Release data->lock across CPU hotplug and TPU suspend/resume to avoid
-	 * stalling gs_get_temp() and lock-order inversion with cpu_hotplug_lock.
+	 * Release data->lock across scheduler thermal pause and TPU
+	 * suspend/resume to avoid stalling gs_get_temp().
 	 * pause_work runs on the single-threaded per-TMU pause_worker, so
 	 * data->is_paused has no concurrent writers.
 	 */
