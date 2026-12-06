@@ -5957,6 +5957,13 @@ skip_sep_request_irq:
 		dev_dbg(&pdev->dev, "MSI is supported with 64-bit mask.\n");
 	}
 
+	/*
+	 * Modem and Wi-Fi endpoints are powered on asynchronously later by
+	 * cpif/bcmdhd via exynos_pcie_poweron(); skip the 1s link-wait poll
+	 * during initial host controller probe.
+	 */
+	pp->skip_link_wait_on_init = true;
+
 	ret = dw_pcie_host_init(pp);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to dw pcie host init\n");
