@@ -2779,7 +2779,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	if (swappiness == SWAPPINESS_ANON_ONLY)
 		return swappiness;
 
-	if (!sc->may_swap)
+	if (!swappiness || !sc->may_swap)
 		return 0;
 
 	if (!can_demote(pgdat->node_id, sc, memcg) &&
@@ -4672,10 +4672,8 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 	int gen = folio_lru_gen(folio);
 	int type = folio_is_file_lru(folio);
 	int zone = folio_zonenum(folio);
-	int delta = folio_nr_pages(folio);
-	int refs = folio_lru_refs(folio);
-	bool workingset = folio_test_workingset(folio);
-	int tier = lru_tier_from_refs(refs, workingset);
+	int refs, tier;
+	bool workingset;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 
 	VM_WARN_ON_ONCE_FOLIO(gen >= MAX_NR_GENS, folio);
@@ -4690,6 +4688,10 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 		return true;
 	}
 
+	refs = folio_lru_refs(folio);
+	workingset = folio_test_workingset(folio);
+	tier = lru_tier_from_refs(refs, workingset);
+
 	/* protected */
 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
 		gen = folio_inc_gen(lruvec, folio);
@@ -4700,7 +4702,8 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 			int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 
 			WRITE_ONCE(lrugen->protected[hist][type][tier],
-				   lrugen->protected[hist][type][tier] + delta);
+				   lrugen->protected[hist][type][tier] +
+				   folio_nr_pages(folio));
 		}
 		return true;
 	}
@@ -4863,11 +4866,18 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int type = get_type_to_scan(lruvec, swappiness);
 
 	for_each_evictable_type(i, swappiness) {
-		int scanned;
-		int tier = get_tier_idx(lruvec, type);
+		int scanned = 0;
 
-		scanned = scan_folios(nr_to_scan, lruvec, sc,
-				      type, tier, list, isolated);
+		/*
+		 * Skip the control loop when scan_folios() would bail out on
+		 * the MIN_NR_GENS check anyway.
+		 */
+		if (get_nr_gens(lruvec, type) > MIN_NR_GENS) {
+			int tier = get_tier_idx(lruvec, type);
+
+			scanned = scan_folios(nr_to_scan, lruvec, sc,
+					      type, tier, list, isolated);
+		}
 
 		total_scanned += scanned;
 		if (*isolated) {
