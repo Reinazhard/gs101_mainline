@@ -9,6 +9,7 @@
 #include <linux/export.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/poll.h>
 #include <linux/sched.h>
@@ -19,12 +20,13 @@
 #include <uapi/linux/sync_file.h>
 
 static const struct file_operations sync_file_fops;
+static struct kmem_cache *sync_file_cachep;
 
 static struct sync_file *sync_file_alloc(void)
 {
 	struct sync_file *sync_file;
 
-	sync_file = kzalloc_obj(*sync_file);
+	sync_file = kmem_cache_zalloc(sync_file_cachep, GFP_KERNEL);
 	if (!sync_file)
 		return NULL;
 
@@ -40,7 +42,7 @@ static struct sync_file *sync_file_alloc(void)
 	return sync_file;
 
 err:
-	kfree(sync_file);
+	kmem_cache_free(sync_file_cachep, sync_file);
 	return NULL;
 }
 
@@ -152,7 +154,7 @@ static int sync_file_release(struct inode *inode, struct file *file)
 	if (test_bit(POLL_ENABLED, &sync_file->flags))
 		dma_fence_remove_callback(sync_file->fence, &sync_file->cb);
 	dma_fence_put(sync_file->fence);
-	kfree(sync_file);
+	kmem_cache_free(sync_file_cachep, sync_file);
 
 	return 0;
 }
@@ -349,3 +351,11 @@ static const struct file_operations sync_file_fops = {
 	.unlocked_ioctl = sync_file_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
+
+static int __init sync_file_init(void)
+{
+	sync_file_cachep = KMEM_CACHE(sync_file,
+				      SLAB_HWCACHE_ALIGN | SLAB_PANIC);
+	return 0;
+}
+core_initcall(sync_file_init);
