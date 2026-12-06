@@ -724,7 +724,7 @@ static void acpm_irq_cb(unsigned int *cmd, unsigned int size)
 		acpm_gov_common.thermal_pressure.state = thermal_state;
 		spin_unlock(&acpm_gov_common.thermal_pressure.lock);
 
-		if (switch_on_work_needed)
+		if (switch_on_work_needed && READ_ONCE(acpm_gov_common.thermal_pressure.cb))
 			kthread_queue_work(&acpm_gov_common.thermal_pressure.worker,
 					   &acpm_gov_common.thermal_pressure.switch_on_work);
 
@@ -754,6 +754,8 @@ static void acpm_irq_cb(unsigned int *cmd, unsigned int size)
 
 static struct acpm_irq_callback cb = { .fn = acpm_irq_cb, .ipc_ch = -1, .ipc_ch_size = -1 };
 
+static void start_thermal_pressure_polling(int delay);
+
 void register_thermal_pressure_cb(thermal_pressure_cb cb)
 {
 	if (WARN_ON(!cb)) {
@@ -761,34 +763,42 @@ void register_thermal_pressure_cb(thermal_pressure_cb cb)
 		return;
 	}
 
-	if (WARN_ON(acpm_gov_common.thermal_pressure.cb)) {
+	if (WARN_ON(READ_ONCE(acpm_gov_common.thermal_pressure.cb))) {
 		pr_err("thermal_pressure_cb function is already set");
 		return;
 	}
 
-	acpm_gov_common.thermal_pressure.cb = cb;
+	WRITE_ONCE(acpm_gov_common.thermal_pressure.cb, cb);
+	if (acpm_gov_common.thermal_pressure.enabled)
+		start_thermal_pressure_polling(0);
 }
 EXPORT_SYMBOL(register_thermal_pressure_cb);
 
 static void start_thermal_pressure_polling(int delay)
 {
+	if (!READ_ONCE(acpm_gov_common.thermal_pressure.cb))
+		return;
+
 	kthread_mod_delayed_work(&acpm_gov_common.thermal_pressure.worker,
 				 &acpm_gov_common.thermal_pressure.polling_work, msecs_to_jiffies(delay));
 }
 
 static void thermal_pressure_work(bool apply_thermal_pressure, struct thermal_state state)
 {
+	thermal_pressure_cb cb = READ_ONCE(acpm_gov_common.thermal_pressure.cb);
 	int delay;
 	bool switched_on = state.switched_on & CPU_TZ_MASK;
 
-	if (apply_thermal_pressure && acpm_gov_common.thermal_pressure.cb) {
+	if (!cb)
+		return;
+
+	if (apply_thermal_pressure) {
 		struct gs_tmu_data *data;
 
 		list_for_each_entry (data, &dtm_dev_list, node) {
 			if ((data->pressure_index == -1) || cpumask_empty(&data->mapped_cpus))
 				continue;
-			acpm_gov_common.thermal_pressure.cb(&data->mapped_cpus,
-							    (int)state.therm_press[data->pressure_index]);
+			cb(&data->mapped_cpus, (int)state.therm_press[data->pressure_index]);
 		}
 	}
 
