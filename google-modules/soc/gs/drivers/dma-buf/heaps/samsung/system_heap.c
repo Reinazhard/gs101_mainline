@@ -44,9 +44,9 @@
  * page sizes for ARM devices could be 4K, 16K and 64K.
  */
 #if (PAGE_SIZE == SZ_4K)
-static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, HIGH_ORDER_GFP, HIGH_ORDER_GFP,
-			      HIGH_ORDER_GFP, HIGH_ORDER_GFP, LOW_ORDER_GFP};
-static const unsigned int orders[] = {9, 8, 4, 3, 2, 1, 0};
+static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, HIGH_ORDER_GFP,
+			      LOW_ORDER_GFP};
+static const unsigned int orders[] = {9, 8, 4, 0};
 #elif (PAGE_SIZE == SZ_16K)
 static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, HIGH_ORDER_GFP, HIGH_ORDER_GFP,
 			      LOW_ORDER_GFP};
