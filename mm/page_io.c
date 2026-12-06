@@ -228,7 +228,7 @@ static bool swap_sched_async_compress(struct folio *folio)
 	if (current != READ_ONCE(pgdat->kswapd))
 		return false;
 
-	if (!folio_test_anon(folio))
+	if (!folio_test_swapcache(folio))
 		return false;
 
 	sis = __swap_entry_to_info(folio->swap);
