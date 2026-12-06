@@ -248,7 +248,7 @@ static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
 					 bool for_device)
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
-	struct device *dev = dma_heap_get_dev(buffer->heap->dma_heap);
+	struct device *dev;
 	struct dma_iovm_map *iovm_map;
 	bool need_sync = false;
 	struct scatterlist *sg;
@@ -256,6 +256,8 @@ static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
 
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return;
+
+	dev = dma_heap_get_dev(buffer->heap->dma_heap);
 
 	mutex_lock(&buffer->lock);
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {

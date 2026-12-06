@@ -171,8 +171,18 @@ static struct dma_heap *samsung_dma_heap_create_helper(const char *name,
 	exp_info.priv = samsung_dma_heap;
 
 	heap = dma_heap_add(&exp_info);
-	if (IS_ERR(heap))
+	if (IS_ERR(heap)) {
 		kfree(samsung_dma_heap);
+		return heap;
+	}
+
+	/*
+	 * Buffers allocated from this heap dereference buffer->heap->dma_heap
+	 * in samsung_heap_sync_cpu_access() and heap_cache_flush(), so the
+	 * back-pointer must be valid. __samsung_heap_add() sets it the same
+	 * way for the platform heaps.
+	 */
+	samsung_dma_heap->dma_heap = heap;
 
 	return heap;
 }
