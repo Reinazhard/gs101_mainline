@@ -1016,8 +1016,14 @@ static void __init swap_readahead_setup(void)
 {
 	unsigned long megs = PAGES_TO_MB(totalram_pages());
 
-	/* Use a smaller cluster for small-memory machines */
-	if (megs < 16)
+	/*
+	 * ZRAM decompresses synchronously per page; multi-page swap-in
+	 * readahead wastes CPU on random anonymous faults during app resume.
+	 */
+	if (IS_ENABLED(CONFIG_ZRAM) || IS_ENABLED(CONFIG_ZRAM_GS))
+		page_cluster = 0;
+	else if (megs < 16)
+		/* Use a smaller cluster for small-memory machines */
 		page_cluster = 2;
 	else
 		page_cluster = 3;
