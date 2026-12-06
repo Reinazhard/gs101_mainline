@@ -7,6 +7,8 @@
 #define _TRACE_HOOK_SOUND_H
 #include <trace/hooks/vendor_hooks.h>
 
+struct usb_device;
+
 DECLARE_HOOK(android_vh_sound_usb_support_cpu_suspend,
 	TP_PROTO(struct usb_device *udev,
 		int direction,
