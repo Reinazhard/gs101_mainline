@@ -312,7 +312,7 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 				unsigned int offset, unsigned int len, unsigned long flag)
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
-	struct device *dev = dma_heap_get_dev(buffer->heap->dma_heap);
+	struct device *dev;
 	struct dma_iovm_map *iovm_map;
 	bool need_sync = false;
 	struct scatterlist *sg;
@@ -333,6 +333,8 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 
 	if (!need_sync)
 		return;
+
+	dev = dma_heap_get_dev(buffer->heap->dma_heap);
 
 	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
 		dma_addr_t dma_addr;
