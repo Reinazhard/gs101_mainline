@@ -3837,6 +3837,77 @@ void sched_set_cpus_cpd(const struct cpumask *cpus, bool cpd)
 	}
 }
 EXPORT_SYMBOL_GPL(sched_set_cpus_cpd);
+
+DEFINE_STATIC_KEY_FALSE(sched_thermal_pause_active);
+cpumask_t sched_thermal_paused_mask __read_mostly;
+static DEFINE_MUTEX(sched_thermal_pause_mutex);
+
+/**
+ * sched_thermal_pause_cpus - Avoid scheduling non-pinned tasks onto CPUs.
+ * @mask: Bitmask of CPUs to thermally pause.
+ *
+ * Lightweight thermal pause that steers runnable tasks away from @mask via
+ * scheduler placement and active load balancing instead of full CPU hotplug.
+ *
+ * Return: 0 on success, -EINVAL if pausing @mask would leave no online CPUs.
+ */
+int sched_thermal_pause_cpus(const struct cpumask *mask)
+{
+	cpumask_t new_mask, newly_paused;
+	int cpu;
+
+	guard(mutex)(&sched_thermal_pause_mutex);
+
+	cpumask_and(&newly_paused, mask, cpu_possible_mask);
+	cpumask_or(&new_mask, &sched_thermal_paused_mask, &newly_paused);
+
+	/* Never allow thermal pause to cover every online CPU. */
+	if (cpumask_subset(cpu_online_mask, &new_mask))
+		return -EINVAL;
+
+	cpumask_andnot(&newly_paused, &new_mask, &sched_thermal_paused_mask);
+	if (cpumask_empty(&newly_paused))
+		return 0;
+
+	cpumask_copy(&sched_thermal_paused_mask, &new_mask);
+	/* Publish the updated mask before flipping the static branch. */
+	smp_wmb();
+	if (!static_key_enabled(&sched_thermal_pause_active))
+		static_branch_enable(&sched_thermal_pause_active);
+
+	for_each_cpu(cpu, &newly_paused) {
+		if (cpu_online(cpu))
+			smp_send_reschedule(cpu);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sched_thermal_pause_cpus);
+
+/**
+ * sched_thermal_resume_cpus - Re-enable normal scheduling on paused CPUs.
+ * @mask: Bitmask of CPUs to thermally resume.
+ *
+ * Return: 0 on success.
+ */
+int sched_thermal_resume_cpus(const struct cpumask *mask)
+{
+	cpumask_t new_mask;
+
+	guard(mutex)(&sched_thermal_pause_mutex);
+
+	cpumask_andnot(&new_mask, &sched_thermal_paused_mask, mask);
+	if (cpumask_equal(&new_mask, &sched_thermal_paused_mask))
+		return 0;
+
+	cpumask_copy(&sched_thermal_paused_mask, &new_mask);
+	if (cpumask_empty(&sched_thermal_paused_mask) &&
+	    static_key_enabled(&sched_thermal_pause_active))
+		static_branch_disable(&sched_thermal_pause_active);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sched_thermal_resume_cpus);
 #endif
 
 static void __migrate_swap_task(struct task_struct *p, int cpu)

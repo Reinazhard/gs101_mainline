@@ -799,6 +799,20 @@ void sched_thermal_set_bg_uclamp_max(unsigned int uclamp_max);
 static inline void sched_thermal_set_bg_uclamp_max(unsigned int uclamp_max) { }
 #endif
 
+#ifdef CONFIG_SMP
+int sched_thermal_pause_cpus(const struct cpumask *mask);
+int sched_thermal_resume_cpus(const struct cpumask *mask);
+#else
+static inline int sched_thermal_pause_cpus(const struct cpumask *mask)
+{
+	return 0;
+}
+static inline int sched_thermal_resume_cpus(const struct cpumask *mask)
+{
+	return 0;
+}
+#endif
+
 union rcu_special {
 	struct {
 		u8			blocked;

@@ -9829,6 +9829,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	struct perf_domain *pd;
 	struct energy_env eenv;
 
+	bool avoid_paused = task_can_avoid_paused(p);
+
 	sync_entity_load_avg(&p->se);
 
 	pd = rcu_dereference_all(rd->pd);
@@ -9838,6 +9840,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	cpu = smp_processor_id();
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
+	    (!avoid_paused || !cpu_thermal_paused(cpu)) &&
 	    task_fits_cpu(p, cpu)) {
 		return cpu;
 	}
@@ -9855,7 +9858,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target = prev_cpu;
 
 	sync_entity_load_avg(&p->se);
-	if (!task_util_est(p) && p_util_min == 0)
+	if (!task_util_est(p) && p_util_min == 0 &&
+	    (!avoid_paused || !cpu_thermal_paused(prev_cpu)))
 		return target;
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
@@ -9888,6 +9892,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				continue;
 
 			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+				continue;
+
+			if (avoid_paused && cpu_thermal_paused(cpu))
 				continue;
 
 			util = cpu_util(cpu, p, cpu, 0);
@@ -10019,8 +10026,24 @@ int sched_eas_select_cpu(struct task_struct *p, int prev_cpu)
  *
  * Returns the target CPU number.
  */
+static int sched_pick_unpaused_cpu(struct task_struct *p)
+{
+	int cpu, fallback = -1;
+
+	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+		if (cpu_thermal_paused(cpu))
+			continue;
+		if (available_idle_cpu(cpu))
+			return cpu;
+		if (fallback < 0)
+			fallback = cpu;
+	}
+
+	return fallback;
+}
+
 static int
-select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+__select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 {
 	int sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
 	struct sched_domain *tmp, *sd = NULL;
@@ -10094,6 +10117,21 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		return select_idle_sibling(p, prev_cpu, new_cpu);
 
 	return new_cpu;
+}
+
+static int
+select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+{
+	int target = __select_task_rq_fair(p, prev_cpu, wake_flags);
+
+	if (cpu_thermal_paused(target) && task_can_avoid_paused(p)) {
+		int unpaused = sched_pick_unpaused_cpu(p);
+
+		if (unpaused >= 0)
+			return unpaused;
+	}
+
+	return target;
 }
 
 /*
@@ -11262,6 +11300,9 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 		return 0;
 
 	if (lb_throttled_hierarchy(p, env->dst_cpu))
+		return 0;
+
+	if (cpu_thermal_paused(env->dst_cpu) && task_can_avoid_paused(p))
 		return 0;
 
 	/*
@@ -13728,6 +13769,10 @@ static int need_active_balance(struct lb_env *env)
 
 	if (env->migration_type == migrate_misfit ||
 	    env->migration_type == migrate_llc_task)
+		return 1;
+
+	if (cpu_thermal_paused(env->src_cpu) && !cpu_thermal_paused(env->dst_cpu) &&
+	    env->src_rq->cfs.h_nr_runnable >= 1)
 		return 1;
 
 	return 0;

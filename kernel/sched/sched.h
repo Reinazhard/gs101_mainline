@@ -3711,12 +3711,40 @@ extern unsigned long cpu_util_cfs_boost(int cpu);
 extern int sched_eas_select_cpu(struct task_struct *p, int prev_cpu);
 extern void check_migrate_rt_task(struct rq *rq);
 extern cpumask_t sched_cpd_cpus;
+DECLARE_STATIC_KEY_FALSE(sched_thermal_pause_active);
+extern cpumask_t sched_thermal_paused_mask;
+
+static inline bool cpu_thermal_paused(int cpu)
+{
+	if (!static_branch_unlikely(&sched_thermal_pause_active))
+		return false;
+
+	return cpumask_test_cpu(cpu, &sched_thermal_paused_mask);
+}
+
+/* True if @p can run on at least one active non-paused CPU. */
+static inline bool task_can_avoid_paused(const struct task_struct *p)
+{
+	int cpu;
+
+	if (!static_branch_unlikely(&sched_thermal_pause_active))
+		return false;
+
+	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
+		if (!cpumask_test_cpu(cpu, &sched_thermal_paused_mask))
+			return true;
+	}
+
+	return false;
+}
 #else
 static inline int sched_eas_select_cpu(struct task_struct *p, int prev_cpu)
 {
 	return -1;
 }
 static inline void check_migrate_rt_task(struct rq *rq) { }
+static inline bool cpu_thermal_paused(int cpu) { return false; }
+static inline bool task_can_avoid_paused(const struct task_struct *p) { return false; }
 #endif
 
 static inline unsigned long cpu_util_rt(struct rq *rq)

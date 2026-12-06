@@ -164,6 +164,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync)
 	int this_cpu = raw_smp_processor_id();
 	unsigned long p_util, uc_min;
 	bool has_idle = false;
+	bool avoid_paused = task_can_avoid_paused(p);
 	int cidx = 0, cpu;
 
 	/*
@@ -190,6 +191,9 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync)
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
+
+		if (avoid_paused && cpu_thermal_paused(cpu))
+			continue;
 
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = arch_scale_cpu_capacity(cpu);

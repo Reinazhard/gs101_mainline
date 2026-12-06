@@ -1610,19 +1610,22 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	 * Respect the sync flag as long as the task can run on this CPU.
 	 */
 	if (should_honor_rt_sync(this_cpu_rq, p, sync) &&
-	    cpumask_test_cpu(this_cpu, p->cpus_ptr)) {
+	    cpumask_test_cpu(this_cpu, p->cpus_ptr) &&
+	    (!cpu_thermal_paused(this_cpu) || !task_can_avoid_paused(p))) {
 		cpu = this_cpu;
 		goto out_unlock;
 	}
 
-	if (test || !rt_task_fits_cpu(p, cpu)) {
+	if (test || !rt_task_fits_cpu(p, cpu) ||
+	    (cpu_thermal_paused(cpu) && task_can_avoid_paused(p))) {
 		int target = find_lowest_rq(p, p);
 
 		/*
 		 * Bail out if we were forcing a migration to find a better
 		 * fitting CPU but our search failed.
 		 */
-		if (!test && target != -1 && !rt_task_fits_cpu(p, target))
+		if (!test && target != -1 && !rt_task_fits_cpu(p, target) &&
+		    !cpu_thermal_paused(cpu))
 			goto out_unlock;
 
 		/*
@@ -1973,6 +1976,10 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 
 	if (!ret)
 		return -1; /* No targets found */
+
+	if (static_branch_unlikely(&sched_thermal_pause_active) &&
+	    !cpumask_subset(lowest_mask, &sched_thermal_paused_mask))
+		cpumask_andnot(lowest_mask, lowest_mask, &sched_thermal_paused_mask);
 
 	if (sched_asym_cpucap_active()) {
 		cpu = find_least_loaded_rt_cpu(sched_ctx, lowest_mask);
