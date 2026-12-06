@@ -26,6 +26,8 @@
 #include <linux/delayacct.h>
 #include <linux/zswap.h>
 #include <linux/swap_ops.h>
+#include <linux/freezer.h>
+#include <linux/kthread.h>
 #include "swap.h"
 #include "swap_table.h"
 
@@ -197,6 +199,62 @@ static void swap_zeromap_folio_clear(struct folio *folio)
 	swap_cluster_unlock(ci);
 }
 
+static void swap_writepage_prepare(struct folio *folio)
+{
+	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio), folio);
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	if (unlikely(folio_test_pmd_mappable(folio))) {
+		count_memcg_folio_events(folio, THP_SWPOUT, 1);
+		count_vm_event(THP_SWPOUT);
+	}
+#endif
+	count_mthp_stat(folio_order(folio), MTHP_STAT_SWPOUT);
+	count_memcg_folio_events(folio, PSWPOUT, folio_nr_pages(folio));
+	count_vm_events(PSWPOUT, folio_nr_pages(folio));
+
+	folio_start_writeback(folio);
+	folio_unlock(folio);
+}
+
+static bool swap_sched_async_compress(struct folio *folio)
+{
+	pg_data_t *pgdat = NODE_DATA(numa_node_id());
+	struct swap_info_struct *sis;
+
+	if (unlikely(!READ_ONCE(pgdat->kcompressd)))
+		return false;
+
+	if (current != READ_ONCE(pgdat->kswapd))
+		return false;
+
+	if (!folio_test_anon(folio))
+		return false;
+
+	sis = __swap_entry_to_info(folio->swap);
+	/* SWP_SYNCHRONOUS_IO is immutable while swap space is active. */
+	if (!(data_race(sis->flags) & SWP_SYNCHRONOUS_IO))
+		return false;
+
+	if (kfifo_avail(&pgdat->kcompress_fifo) < sizeof(folio))
+		return false;
+
+	/*
+	 * Mark writeback and unlock on kswapd before queuing so pageout() and
+	 * shrink_folio_list() see PG_writeback and never race with kcompressd
+	 * on the folio lock. Keep a reference across the FIFO handoff.
+	 */
+	swap_writepage_prepare(folio);
+	folio_get(folio);
+	if (kfifo_in(&pgdat->kcompress_fifo, &folio, sizeof(folio)) != sizeof(folio)) {
+		folio_put(folio);
+		return false;
+	}
+	wake_up(&pgdat->kcompressd_wait);
+
+	return true;
+}
+
 /*
  * We may have stale swap cache pages in memory: notice
  * them here and get rid of the unnecessary final write.
@@ -247,6 +305,9 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
 		return AOP_WRITEPAGE_ACTIVATE;
 	}
 	rcu_read_unlock();
+
+	if (swap_sched_async_compress(folio))
+		return 0;
 
 	__swap_writepage(ctx, folio);
 	return 0;
@@ -369,21 +430,40 @@ static void swap_add_folio(struct swap_io_ctx *ctx, struct folio *folio, int rw)
 
 void __swap_writepage(struct swap_io_ctx *ctx, struct folio *folio)
 {
-	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio), folio);
-
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	if (unlikely(folio_test_pmd_mappable(folio))) {
-		count_memcg_folio_events(folio, THP_SWPOUT, 1);
-		count_vm_event(THP_SWPOUT);
-	}
-#endif
-	count_mthp_stat(folio_order(folio), MTHP_STAT_SWPOUT);
-	count_memcg_folio_events(folio, PSWPOUT, folio_nr_pages(folio));
-	count_vm_events(PSWPOUT, folio_nr_pages(folio));
-
-	folio_start_writeback(folio);
-	folio_unlock(folio);
+	swap_writepage_prepare(folio);
 	swap_add_folio(ctx, folio, WRITE);
+}
+
+int kcompressd(void *p)
+{
+	pg_data_t *pgdat = p;
+	struct swap_io_ctx ctx = {};
+	struct folio *folio;
+
+	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	set_freezable();
+
+	while (1) {
+		bool stop;
+
+		wait_event_freezable(pgdat->kcompressd_wait,
+				     (stop = kthread_should_stop()) ||
+				     !kfifo_is_empty(&pgdat->kcompress_fifo));
+
+		while (kfifo_out(&pgdat->kcompress_fifo, &folio,
+				 sizeof(folio)) == sizeof(folio)) {
+			swap_add_folio(&ctx, folio, WRITE);
+			folio_put(folio);
+		}
+		swap_write_submit(&ctx);
+
+		if (unlikely(stop))
+			break;
+	}
+
+	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+
+	return 0;
 }
 
 /*

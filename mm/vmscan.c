@@ -7724,6 +7724,26 @@ void __meminit kswapd_run(int nid)
 			pgdat->kswapd = NULL;
 		} else {
 			wake_up_process(pgdat->kswapd);
+#ifdef CONFIG_SWAP
+			if (kfifo_alloc(&pgdat->kcompress_fifo,
+					KCOMPRESS_FIFO_SIZE * sizeof(struct folio *),
+					GFP_KERNEL)) {
+				pr_err("Failed to allocate kcompress_fifo on node %d\n", nid);
+			} else {
+				struct task_struct *kcompressd_tsk;
+
+				kcompressd_tsk = kthread_create_on_node(kcompressd, pgdat, nid,
+									"kcompressd%d", nid);
+				if (IS_ERR(kcompressd_tsk)) {
+					pr_err("Failed to start kcompressd on node %d, ret=%pe\n",
+					       nid, kcompressd_tsk);
+					kfifo_free(&pgdat->kcompress_fifo);
+				} else {
+					WRITE_ONCE(pgdat->kcompressd, kcompressd_tsk);
+					wake_up_process(kcompressd_tsk);
+				}
+			}
+#endif
 		}
 	}
 	pgdat_kswapd_unlock(pgdat);
@@ -7744,6 +7764,15 @@ void __meminit kswapd_stop(int nid)
 		kthread_stop(kswapd);
 		pgdat->kswapd = NULL;
 	}
+#ifdef CONFIG_SWAP
+	if (pgdat->kcompressd) {
+		struct task_struct *kcompressd_tsk = pgdat->kcompressd;
+
+		WRITE_ONCE(pgdat->kcompressd, NULL);
+		kthread_stop(kcompressd_tsk);
+		kfifo_free(&pgdat->kcompress_fifo);
+	}
+#endif
 	pgdat_kswapd_unlock(pgdat);
 }
 
