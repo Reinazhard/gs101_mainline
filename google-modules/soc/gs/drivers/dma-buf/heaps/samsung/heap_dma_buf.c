@@ -243,30 +243,57 @@ static void samsung_heap_unmap_dma_buf(struct dma_buf_attachment *a,
 	dma_put_iovm_map(a, direction);
 }
 
-static int samsung_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
-						 enum dma_data_direction direction)
+static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
+					 enum dma_data_direction direction,
+					 bool for_device)
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
+	struct device *dev = dma_heap_get_dev(buffer->heap->dma_heap);
 	struct dma_iovm_map *iovm_map;
-	bool synced = false;
+	bool need_sync = false;
+	struct scatterlist *sg;
+	int i;
 
 	if (dma_heap_skip_cache_ops(buffer->flags))
-		return 0;
+		return;
 
 	mutex_lock(&buffer->lock);
 	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
-			if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
-				dma_sync_sgtable_for_cpu(iovm_map->dev, &iovm_map->table,
+		if (!iovm_map->mapcnt || dev_is_dma_coherent(iovm_map->dev))
+			continue;
+
+		if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
+			if (for_device)
+				dma_sync_sgtable_for_device(iovm_map->dev,
+							    &iovm_map->table,
+							    direction);
+			else
+				dma_sync_sgtable_for_cpu(iovm_map->dev,
+							 &iovm_map->table,
 							 direction);
-			} else if (!synced) {
-				dma_sync_sgtable_for_cpu(iovm_map->dev, &iovm_map->table,
-							 direction);
-				synced = true;
-			}
+		} else {
+			need_sync = true;
 		}
 	}
 	mutex_unlock(&buffer->lock);
+
+	if (!need_sync)
+		return;
+
+	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
+		dma_addr_t dma_addr = phys_to_dma(dev, sg_phys(sg));
+
+		if (for_device)
+			dma_sync_single_for_device(dev, dma_addr, sg->length, direction);
+		else
+			dma_sync_single_for_cpu(dev, dma_addr, sg->length, direction);
+	}
+}
+
+static int samsung_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
+						 enum dma_data_direction direction)
+{
+	samsung_heap_sync_cpu_access(dmabuf, direction, false);
 
 	return 0;
 }
@@ -274,27 +301,7 @@ static int samsung_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 static int samsung_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 					       enum dma_data_direction direction)
 {
-	struct samsung_dma_buffer *buffer = dmabuf->priv;
-	struct dma_iovm_map *iovm_map;
-	bool synced = false;
-
-	if (dma_heap_skip_cache_ops(buffer->flags))
-		return 0;
-
-	mutex_lock(&buffer->lock);
-	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
-			if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
-				dma_sync_sgtable_for_device(iovm_map->dev, &iovm_map->table,
-							    direction);
-			} else if (!synced) {
-				dma_sync_sgtable_for_device(iovm_map->dev, &iovm_map->table,
-							    direction);
-				synced = true;
-			}
-		}
-	}
-	mutex_unlock(&buffer->lock);
+	samsung_heap_sync_cpu_access(dmabuf, direction, true);
 
 	return 0;
 }
