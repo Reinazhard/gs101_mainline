@@ -14,6 +14,7 @@
 #include <linux/idr.h>
 #include <linux/hashtable.h>
 #include <linux/xarray.h>
+#include <linux/mm_inline.h>
 
 #include "gcma_core.h"
 #include "gcma_vh.h"
