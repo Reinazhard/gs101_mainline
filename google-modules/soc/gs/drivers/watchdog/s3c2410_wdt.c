@@ -45,6 +45,8 @@
 #include <linux/rcupdate.h>
 #include <linux/pid.h>
 #include <linux/sched/task.h>
+#include <linux/sched/clock.h>
+
 #include <soc/google/etm2dram.h>
 
 #ifndef MAX
