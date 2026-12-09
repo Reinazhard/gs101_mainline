@@ -81,12 +81,11 @@ struct lwis_interrupt {
 	/* List of aggregate interrupt leaf nodes */
 	/* GUARDED_BY(lock) */
 	struct list_head leaf_nodes;
-	/* Store the combined IRQ mask value */
-	uint64_t mask_value;
+	/* Pending IRQ mask bits to set or clear in mask register */
+	uint64_t mask_set_bits;
+	uint64_t mask_clear_bits;
 	/* If IRQ mask value is updated */
 	bool has_mask_update;
-	/* Mask/Unmask the interrupt  */
-	bool is_set_reg_bit;
 };
 
 /*

@@ -41,12 +41,18 @@ static irqreturn_t lwis_interrupt_gpios_event_isr(int irq_number, void *data);
 
 static void combine_mask_value(struct lwis_interrupt *irq, int int_reg_bit, bool is_set)
 {
-	/* Unmask the interrupt */
-	if (is_set)
-		irq->mask_value |= BIT_ULL(int_reg_bit);
-	else
-		irq->mask_value &= ~BIT_ULL(int_reg_bit);
-	irq->is_set_reg_bit = is_set;
+	if (int_reg_bit < 0 || int_reg_bit >= 64) {
+		pr_err("Invalid IRQ register bit %d\n", int_reg_bit);
+		return;
+	}
+
+	if (is_set) {
+		irq->mask_set_bits |= BIT_ULL(int_reg_bit);
+		irq->mask_clear_bits &= ~BIT_ULL(int_reg_bit);
+	} else {
+		irq->mask_clear_bits |= BIT_ULL(int_reg_bit);
+		irq->mask_set_bits &= ~BIT_ULL(int_reg_bit);
+	}
 }
 
 struct lwis_interrupt_list *lwis_interrupt_list_alloc(struct lwis_device *lwis_dev, int count)
@@ -188,8 +194,8 @@ int lwis_interrupt_get(struct lwis_interrupt_list *list, int index,
 	spin_lock_irqsave(&list->irq[index].lock, flags);
 	list->irq[index].irq = irq;
 	list->irq[index].has_mask_update = false;
-	list->irq[index].is_set_reg_bit = false;
-	list->irq[index].mask_value = 0;
+	list->irq[index].mask_set_bits = 0;
+	list->irq[index].mask_clear_bits = 0;
 	spin_unlock_irqrestore(&list->irq[index].lock, flags);
 
 	ret = request_irq(irq, handler, IRQF_SHARED, list->irq[index].full_name, &list->irq[index]);
@@ -272,6 +278,11 @@ static int interrupt_set_mask(struct lwis_interrupt *irq, int int_reg_bit, bool 
 
 	if (!irq) {
 		pr_err("irq is NULL.\n");
+		return -EINVAL;
+	}
+
+	if (int_reg_bit < 0 || int_reg_bit >= 64) {
+		pr_err("Invalid IRQ register bit %d\n", int_reg_bit);
 		return -EINVAL;
 	}
 
@@ -369,14 +380,18 @@ static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_va
 #endif
 	unsigned long flags;
 	unsigned long client_flags;
-	bool disable_mask = false;
 
 	spin_lock_irqsave(&irq->lock, flags);
 	list_for_each(p, &irq->enabled_event_infos) {
 		event = list_entry(p, struct lwis_single_event_info, node_enabled);
 
+		if (event->int_reg_bit < 0 || event->int_reg_bit >= 64)
+			continue;
+
 		/* Check if this event needs to be emitted */
 		if ((source_value >> event->int_reg_bit) & 0x1) {
+			bool disable_mask = false;
+
 			lwis_device_event_emit(irq->lwis_dev, event->event_id, NULL, 0);
 			/* Check if this overflow event needs to combine event id + overflow flag */
 			if ((overflow_value >> event->int_reg_bit) & 0x1) {
@@ -767,10 +782,13 @@ static int interrupt_single_event_enable_locked(struct lwis_interrupt *irq,
 		return -EINVAL;
 	}
 
-	if (enabled)
-		list_add_tail(&event->node_enabled, &irq->enabled_event_infos);
-	else
-		list_del(&event->node_enabled);
+	if (enabled) {
+		if (list_empty(&event->node_enabled))
+			list_add_tail(&event->node_enabled, &irq->enabled_event_infos);
+	} else {
+		if (!list_empty(&event->node_enabled))
+			list_del_init(&event->node_enabled);
+	}
 
 	/* If mask_toggled is set, reverse the enable/disable logic. */
 	is_set = (!irq->mask_toggled) ? enabled : !enabled;
@@ -787,6 +805,9 @@ int lwis_interrupt_write_combined_mask_value(struct lwis_interrupt_list *list)
 	unsigned long flags;
 	uint64_t base_mask = 0;
 
+	if (!list)
+		return -EINVAL;
+
 	for (index = 0; index < list->count; ++index) {
 		spin_lock_irqsave(&list->irq[index].lock, flags);
 		/* GPIO HW interrupt doesn't support to set interrupt mask */
@@ -801,27 +822,32 @@ int lwis_interrupt_write_combined_mask_value(struct lwis_interrupt_list *list)
 				dev_err(list->lwis_dev->dev,
 					"Failed to read IRQ mask register(0x%llx): %d\n",
 					list->irq[index].irq_mask_reg, ret);
+				list->irq[index].mask_set_bits = 0;
+				list->irq[index].mask_clear_bits = 0;
 				list->irq[index].has_mask_update = false;
 				spin_unlock_irqrestore(&list->irq[index].lock, flags);
 				return ret;
 			}
-			/* Bitwise OR with base_mask if the interrupt is unmasked */
-			if (list->irq[index].is_set_reg_bit)
-				list->irq[index].mask_value |= base_mask;
+			base_mask |= list->irq[index].mask_set_bits;
+			base_mask &= ~list->irq[index].mask_clear_bits;
 
 			/* Write the mask register */
 			ret = lwis_device_single_register_write(
 				list->irq[index].lwis_dev, list->irq[index].irq_reg_bid,
-				list->irq[index].irq_mask_reg, list->irq[index].mask_value,
+				list->irq[index].irq_mask_reg, base_mask,
 				list->irq[index].irq_reg_access_size);
 			if (ret) {
 				dev_err(list->lwis_dev->dev,
 					"Failed to write IRQ mask register(0x%llx): %d\n",
 					list->irq[index].irq_mask_reg, ret);
+				list->irq[index].mask_set_bits = 0;
+				list->irq[index].mask_clear_bits = 0;
 				list->irq[index].has_mask_update = false;
 				spin_unlock_irqrestore(&list->irq[index].lock, flags);
 				return ret;
 			}
+			list->irq[index].mask_set_bits = 0;
+			list->irq[index].mask_clear_bits = 0;
 			list->irq[index].has_mask_update = false;
 		}
 		spin_unlock_irqrestore(&list->irq[index].lock, flags);
