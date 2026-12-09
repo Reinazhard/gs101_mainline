@@ -82,6 +82,10 @@ int lwis_buffer_alloc(struct lwis_client *lwis_client, struct lwis_alloc_buffer_
 		pr_err("Alloc: alloc_info and/or buffer is NULL\n");
 		return -EINVAL;
 	}
+	if (!alloc_info->size || PAGE_ALIGN(alloc_info->size) < alloc_info->size) {
+		pr_err("Alloc: invalid buffer size %zu\n", alloc_info->size);
+		return -EINVAL;
+	}
 
 	if (alloc_info->flags & LWIS_DMA_SYSTEM_CACHE_RESERVATION) {
 		if (lwis_client->lwis_dev->type == DEVICE_TYPE_SLC) {

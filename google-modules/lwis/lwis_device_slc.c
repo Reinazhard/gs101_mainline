@@ -26,8 +26,30 @@
 
 #define SIZE_TO_KB(x) ((x) / 1024)
 
+static int lwis_slc_pt_release(struct inode *inode, struct file *fp)
+{
+	struct slc_partition *slc_pt = fp->private_data;
+	struct lwis_slc_device *slc_dev;
+
+	if (!slc_pt || !slc_pt->slc_dev)
+		return 0;
+
+	slc_dev = slc_pt->slc_dev;
+	mutex_lock(&slc_dev->pt_lock);
+	if (slc_pt->partition_id != PT_PTID_INVALID && slc_pt->partition_handle &&
+	    slc_dev->partition_handle == slc_pt->partition_handle) {
+		pt_client_disable(slc_pt->partition_handle, slc_pt->id);
+		slc_pt->partition_id = PT_PTID_INVALID;
+		slc_pt->fd = -1;
+	}
+	mutex_unlock(&slc_dev->pt_lock);
+	put_device(slc_dev->base_dev.k_dev);
+	return 0;
+}
+
 static const struct file_operations pt_file_ops = {
 	.owner = THIS_MODULE,
+	.release = lwis_slc_pt_release,
 };
 
 static int lwis_slc_enable(struct lwis_device *lwis_dev);
@@ -47,18 +69,27 @@ static struct lwis_device_subclass_operations slc_vops = {
 static int lwis_slc_enable(struct lwis_device *lwis_dev)
 {
 #ifdef CONFIG_OF
-	struct device_node *node = lwis_dev->k_dev->of_node;
+	struct device_node *node;
 	int num_pt_id = 0, num_pt_size = 0, i = 0, ret = 0;
-	struct lwis_slc_device *slc_dev = (struct lwis_slc_device *)lwis_dev;
+	struct lwis_slc_device *slc_dev;
 	size_t pt_size_kb[MAX_NUM_PT] = {};
+	struct pt_handle *handle;
 
 	if (!lwis_dev) {
 		pr_err("LWIS device cannot be NULL\n");
 		return -ENODEV;
 	}
 
+	slc_dev = container_of(lwis_dev, struct lwis_slc_device, base_dev);
+	node = lwis_dev->k_dev->of_node;
+
 	num_pt_id = of_property_count_strings(node, "pt_id");
 	num_pt_size = of_property_count_u32_elems(node, "pt_size");
+	if (num_pt_id <= 0 || num_pt_size <= 0) {
+		dev_err(lwis_dev->dev, "Invalid SLC partition counts: names %d, sizes %d\n",
+			num_pt_id, num_pt_size);
+		return -EINVAL;
+	}
 	if (num_pt_id != num_pt_size) {
 		dev_err(lwis_dev->dev,
 			"Mismatch partition names and sizes: %d partition names VS %d partition sizes",
@@ -73,8 +104,15 @@ static int lwis_slc_enable(struct lwis_device *lwis_dev)
 	}
 
 	for (i = 0; i < num_pt_id; i++) {
+		u32 size_kb = 0;
+
+		ret = of_property_read_u32_index(node, "pt_size", i, &size_kb);
+		if (ret) {
+			dev_err(lwis_dev->dev, "Failed to read pt_size[%d] (%d)\n", i, ret);
+			return ret;
+		}
+		pt_size_kb[i] = size_kb;
 		/* Make sure pt_size are in ascending order, since it's required by the allocation logic. */
-		of_property_read_u32_index(node, "pt_size", i, (u32 *)&pt_size_kb[i]);
 		if (i > 0 && pt_size_kb[i] < pt_size_kb[i - 1]) {
 			dev_err(lwis_dev->dev, "SLC partition sizes are not in ascending order!");
 			return -EINVAL;
@@ -82,13 +120,15 @@ static int lwis_slc_enable(struct lwis_device *lwis_dev)
 	}
 
 	/* Initialize SLC partitions and get a handle */
-	slc_dev->partition_handle = pt_client_register(node, NULL, NULL);
-	if (IS_ERR_OR_NULL(slc_dev->partition_handle)) {
-		ret = PTR_ERR(slc_dev->partition_handle);
+	handle = pt_client_register(node, NULL, NULL);
+	if (IS_ERR_OR_NULL(handle)) {
+		ret = handle ? PTR_ERR(handle) : -ENODEV;
 		dev_err(lwis_dev->dev, "Failed to register PT client (%d)\n", ret);
-		slc_dev->partition_handle = NULL;
 		return ret;
 	}
+
+	mutex_lock(&slc_dev->pt_lock);
+	slc_dev->partition_handle = handle;
 	slc_dev->num_pt = num_pt_id;
 	for (i = 0; i < slc_dev->num_pt; i++) {
 		slc_dev->pt[i].id = i;
@@ -96,7 +136,9 @@ static int lwis_slc_enable(struct lwis_device *lwis_dev)
 		slc_dev->pt[i].fd = -1;
 		slc_dev->pt[i].partition_id = PT_PTID_INVALID;
 		slc_dev->pt[i].partition_handle = slc_dev->partition_handle;
+		slc_dev->pt[i].slc_dev = slc_dev;
 	}
+	mutex_unlock(&slc_dev->pt_lock);
 	return 0;
 #else /* CONFIG_OF not defined */
 	return -ENOENT;
@@ -105,7 +147,8 @@ static int lwis_slc_enable(struct lwis_device *lwis_dev)
 
 static int lwis_slc_disable(struct lwis_device *lwis_dev)
 {
-	struct lwis_slc_device *slc_dev = (struct lwis_slc_device *)lwis_dev;
+	struct lwis_slc_device *slc_dev;
+	struct pt_handle *handle;
 	int i = 0;
 
 	if (!lwis_dev) {
@@ -113,7 +156,11 @@ static int lwis_slc_disable(struct lwis_device *lwis_dev)
 		return -ENODEV;
 	}
 
+	slc_dev = container_of(lwis_dev, struct lwis_slc_device, base_dev);
+
+	mutex_lock(&slc_dev->pt_lock);
 	if (!slc_dev->partition_handle) {
+		mutex_unlock(&slc_dev->pt_lock);
 		dev_err(slc_dev->base_dev.dev, "Partition handle is NULL\n");
 		return -ENODEV;
 	}
@@ -125,35 +172,47 @@ static int lwis_slc_disable(struct lwis_device *lwis_dev)
 			slc_dev->pt[i].partition_id = PT_PTID_INVALID;
 			slc_dev->pt[i].fd = -1;
 		}
+		slc_dev->pt[i].partition_handle = NULL;
 	}
-	pt_client_unregister(slc_dev->partition_handle);
+	handle = slc_dev->partition_handle;
+	slc_dev->partition_handle = NULL;
+	slc_dev->num_pt = 0;
+	mutex_unlock(&slc_dev->pt_lock);
+
+	pt_client_unregister(handle);
 	return 0;
 }
 
 int lwis_slc_buffer_alloc(struct lwis_device *lwis_dev, struct lwis_alloc_buffer_info *alloc_info)
 {
-	struct lwis_slc_device *slc_dev = (struct lwis_slc_device *)lwis_dev;
-	int i = 0, fd_or_err = -1;
+	struct lwis_slc_device *slc_dev;
+	int i = 0, fd, ret = -EINVAL;
 	ptid_t partition_id = PT_PTID_INVALID;
+	struct file *file;
 
 	if (!lwis_dev) {
 		pr_err("LWIS device cannot be NULL\n");
 		return -ENODEV;
 	}
 
+	slc_dev = container_of(lwis_dev, struct lwis_slc_device, base_dev);
+
 	if (!alloc_info) {
 		dev_err(slc_dev->base_dev.dev, "Buffer alloc info is NULL\n");
 		return -EINVAL;
 	}
 
+	mutex_lock(&slc_dev->pt_lock);
 	if (!slc_dev->partition_handle) {
 		dev_err(slc_dev->base_dev.dev, "Partition handle is NULL\n");
-		return -ENODEV;
+		ret = -ENODEV;
+		goto out_unlock;
 	}
 
 	if (slc_dev->num_pt <= 0) {
 		dev_err(slc_dev->base_dev.dev, "No valid partitions is found in SLC\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out_unlock;
 	}
 
 	for (i = 0; i < slc_dev->num_pt; i++) {
@@ -161,30 +220,45 @@ int lwis_slc_buffer_alloc(struct lwis_device *lwis_dev, struct lwis_alloc_buffer
 		    slc_dev->pt[i].size_kb >= SIZE_TO_KB(alloc_info->size)) {
 			partition_id =
 				pt_client_enable(slc_dev->partition_handle, slc_dev->pt[i].id);
-			if (partition_id != PT_PTID_INVALID) {
-				fd_or_err = anon_inode_getfd("slc_pt_file", &pt_file_ops,
-							     &slc_dev->pt[i], O_CLOEXEC);
-				if (fd_or_err < 0) {
-					dev_err(lwis_dev->dev,
-						"Failed to create a new file instance for the partition\n");
-					return fd_or_err;
-				}
-				slc_dev->pt[i].fd = fd_or_err;
-				slc_dev->pt[i].partition_id = partition_id;
-				alloc_info->dma_fd = fd_or_err;
-				alloc_info->partition_id = slc_dev->pt[i].partition_id;
-
-				if (slc_dev->pt[i].size_kb > SIZE_TO_KB(alloc_info->size)) {
-					dev_warn(
-						lwis_dev->dev,
-						"Size of SLC Partition is more than what was requested\n");
-				}
-				return 0;
+			if (partition_id == PT_PTID_INVALID) {
+				dev_err(lwis_dev->dev, "Failed to enable partition id %d\n",
+					slc_dev->pt[i].id);
+				ret = -EPROTO;
+				goto out_unlock;
 			}
 
-			dev_err(lwis_dev->dev, "Failed to enable partition id %d\n",
-				slc_dev->pt[i].id);
-			return -EPROTO;
+			fd = get_unused_fd_flags(O_CLOEXEC);
+			if (fd < 0) {
+				pt_client_disable(slc_dev->partition_handle, slc_dev->pt[i].id);
+				ret = fd;
+				goto out_unlock;
+			}
+
+			file = anon_inode_getfile("slc_pt_file", &pt_file_ops, &slc_dev->pt[i],
+						  O_CLOEXEC);
+			if (IS_ERR(file)) {
+				put_unused_fd(fd);
+				pt_client_disable(slc_dev->partition_handle, slc_dev->pt[i].id);
+				dev_err(lwis_dev->dev,
+					"Failed to create a new file instance for the partition\n");
+				ret = PTR_ERR(file);
+				goto out_unlock;
+			}
+
+			get_device(slc_dev->base_dev.k_dev);
+			slc_dev->pt[i].fd = fd;
+			slc_dev->pt[i].partition_id = partition_id;
+			alloc_info->dma_fd = fd;
+			alloc_info->partition_id = slc_dev->pt[i].partition_id;
+
+			if (slc_dev->pt[i].size_kb > SIZE_TO_KB(alloc_info->size)) {
+				dev_warn(
+					lwis_dev->dev,
+					"Size of SLC Partition is more than what was requested\n");
+			}
+			fd_install(fd, file);
+			mutex_unlock(&slc_dev->pt_lock);
+			return 0;
 		}
 	}
 	dev_err(lwis_dev->dev,
@@ -195,18 +269,24 @@ int lwis_slc_buffer_alloc(struct lwis_device *lwis_dev, struct lwis_alloc_buffer
 			slc_dev->pt[i].size_kb,
 			(slc_dev->pt[i].partition_id == PT_PTID_INVALID) ? "NOT in use" : "in use");
 	}
-	return -EINVAL;
+out_unlock:
+	mutex_unlock(&slc_dev->pt_lock);
+	return ret;
 }
 
 int lwis_slc_buffer_free(struct lwis_device *lwis_dev, int fd)
 {
+	struct lwis_slc_device *slc_dev;
 	struct file *fp;
 	struct slc_partition *slc_pt;
+	int ret = 0;
 
 	if (!lwis_dev) {
 		pr_err("LWIS device cannot be NULL\n");
 		return -ENODEV;
 	}
+
+	slc_dev = container_of(lwis_dev, struct lwis_slc_device, base_dev);
 
 	fp = fget(fd);
 	if (fp == NULL)
@@ -219,22 +299,31 @@ int lwis_slc_buffer_free(struct lwis_device *lwis_dev, int fd)
 	}
 
 	slc_pt = (struct slc_partition *)fp->private_data;
-
-	if (slc_pt->fd != fd) {
-		dev_warn(lwis_dev->dev, "Stale SLC buffer free for fd %d with ptid %d\n", fd,
-			 slc_pt->partition_id);
+	if (!slc_pt || slc_pt->slc_dev != slc_dev) {
+		dev_err(lwis_dev->dev, "SLC partition does not belong to %s\n", lwis_dev->name);
 		fput(fp);
 		return -EINVAL;
 	}
 
-	if (slc_pt->partition_id != PT_PTID_INVALID && slc_pt->partition_handle) {
+	mutex_lock(&slc_dev->pt_lock);
+	if (slc_pt->fd != fd) {
+		dev_warn(lwis_dev->dev, "Stale SLC buffer free for fd %d with ptid %d\n", fd,
+			 slc_pt->partition_id);
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	if (slc_pt->partition_id != PT_PTID_INVALID && slc_pt->partition_handle &&
+	    slc_dev->partition_handle == slc_pt->partition_handle) {
 		pt_client_disable(slc_pt->partition_handle, slc_pt->id);
 		slc_pt->partition_id = PT_PTID_INVALID;
 		slc_pt->fd = -1;
 	}
+out_unlock:
+	mutex_unlock(&slc_dev->pt_lock);
 	fput(fp);
 
-	return 0;
+	return ret;
 }
 
 static int lwis_slc_device_probe(struct platform_device *plat_dev)
@@ -248,6 +337,7 @@ static int lwis_slc_device_probe(struct platform_device *plat_dev)
 	if (!slc_dev)
 		return -ENOMEM;
 
+	mutex_init(&slc_dev->pt_lock);
 	slc_dev->base_dev.type = DEVICE_TYPE_SLC;
 	slc_dev->base_dev.vops = slc_vops;
 	slc_dev->base_dev.plat_dev = plat_dev;

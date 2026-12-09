@@ -7,10 +7,13 @@
 #ifndef LWIS_DEVICE_SLC_H_
 #define LWIS_DEVICE_SLC_H_
 
-#include "lwis_device.h"
+#include <linux/mutex.h>
 #include <soc/google/pt.h>
+#include "lwis_device.h"
 
 #define MAX_NUM_PT 16
+
+struct lwis_slc_device;
 
 struct slc_partition {
 	int id;
@@ -18,6 +21,7 @@ struct slc_partition {
 	int fd;
 	ptid_t partition_id;
 	struct pt_handle *partition_handle;
+	struct lwis_slc_device *slc_dev;
 };
 
 /*
@@ -26,6 +30,7 @@ struct slc_partition {
  */
 struct lwis_slc_device {
 	struct lwis_device base_dev;
+	struct mutex pt_lock;
 	int num_pt;
 	struct slc_partition pt[MAX_NUM_PT];
 	struct pt_handle *partition_handle;
