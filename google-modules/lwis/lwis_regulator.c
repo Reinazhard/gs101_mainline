@@ -50,7 +50,7 @@ int lwis_regulator_get(struct lwis_regulator_list *list, char *name, int voltage
 	int i;
 	int index = -1;
 
-	if (!list || !dev)
+	if (!list || !dev || !name)
 		return -EINVAL;
 
 	/* Look for empty slot and duplicate entries */
@@ -72,7 +72,7 @@ int lwis_regulator_get(struct lwis_regulator_list *list, char *name, int voltage
 	/* Make sure regulator exists */
 	reg = devm_regulator_get(dev, name);
 	if (IS_ERR_OR_NULL(reg))
-		return PTR_ERR(reg);
+		return reg ? PTR_ERR(reg) : -ENODEV;
 
 	list->reg[index].reg = reg;
 	strscpy(list->reg[index].name, name, LWIS_MAX_NAME_STRING_LEN);
@@ -97,15 +97,15 @@ int lwis_regulator_put_by_idx(struct lwis_regulator_list *list, int index)
 
 int lwis_regulator_put_by_name(struct lwis_regulator_list *list, char *name)
 {
-	if (!list)
+	if (!list || !name)
 		return -EINVAL;
 
 	/* Find entry by name */
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->reg[i].name, name)) {
-			if (IS_ERR_OR_NULL(list->reg[i].reg))
-				return -EINVAL;
+		if (IS_ERR_OR_NULL(list->reg[i].reg))
+			continue;
 
+		if (!strcmp(list->reg[i].name, name)) {
 			devm_regulator_put(list->reg[i].reg);
 			memset(list->reg + i, 0, sizeof(struct lwis_regulator));
 			return 0;
@@ -123,8 +123,10 @@ int lwis_regulator_put_all(struct lwis_regulator_list *list)
 	if (!list)
 		return -EINVAL;
 
-	for (int i = 0; i < list->count; ++i)
-		ret = lwis_regulator_put_by_idx(list, i);
+	for (int i = 0; i < list->count; ++i) {
+		if (!IS_ERR_OR_NULL(list->reg[i].reg))
+			ret = lwis_regulator_put_by_idx(list, i);
+	}
 
 	return ret;
 }
@@ -134,7 +136,7 @@ int lwis_regulator_enable_by_idx(struct lwis_regulator_list *list, int index)
 	int ret = 0;
 	struct lwis_regulator *lwis_reg;
 
-	if (!list)
+	if (!list || index < 0 || index >= list->count || IS_ERR_OR_NULL(list->reg[index].reg))
 		return -EINVAL;
 
 	lwis_reg = &list->reg[index];
@@ -152,11 +154,11 @@ int lwis_regulator_enable_by_idx(struct lwis_regulator_list *list, int index)
 
 int lwis_regulator_enable_by_name(struct lwis_regulator_list *list, char *name)
 {
-	if (!list)
+	if (!list || !name)
 		return -EINVAL;
 
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->reg[i].name, name))
+		if (!IS_ERR_OR_NULL(list->reg[i].reg) && !strcmp(list->reg[i].name, name))
 			return lwis_regulator_enable_by_idx(list, i);
 	}
 
@@ -170,10 +172,20 @@ int lwis_regulator_enable_all(struct lwis_regulator_list *list)
 	int i;
 	int ret;
 
+	if (!list)
+		return -EINVAL;
+
 	for (i = 0; i < list->count; ++i) {
+		if (IS_ERR_OR_NULL(list->reg[i].reg))
+			continue;
+
 		ret = lwis_regulator_enable_by_idx(list, i);
 		if (ret) {
 			pr_err("Error enabling regulator %s\n", list->reg[i].name);
+			while (--i >= 0) {
+				if (!IS_ERR_OR_NULL(list->reg[i].reg))
+					regulator_disable(list->reg[i].reg);
+			}
 			return ret;
 		}
 	}
@@ -183,7 +195,7 @@ int lwis_regulator_enable_all(struct lwis_regulator_list *list)
 
 int lwis_regulator_disable_by_idx(struct lwis_regulator_list *list, int index)
 {
-	if (!list)
+	if (!list || index < 0 || index >= list->count || IS_ERR_OR_NULL(list->reg[index].reg))
 		return -EINVAL;
 
 	return regulator_disable(list->reg[index].reg);
@@ -191,11 +203,11 @@ int lwis_regulator_disable_by_idx(struct lwis_regulator_list *list, int index)
 
 int lwis_regulator_disable_by_name(struct lwis_regulator_list *list, char *name)
 {
-	if (!list)
+	if (!list || !name)
 		return -EINVAL;
 
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->reg[i].name, name))
+		if (!IS_ERR_OR_NULL(list->reg[i].reg) && !strcmp(list->reg[i].name, name))
 			return regulator_disable(list->reg[i].reg);
 	}
 
@@ -208,20 +220,30 @@ int lwis_regulator_disable_all(struct lwis_regulator_list *list)
 {
 	int i;
 	int ret;
+	int err = 0;
+
+	if (!list)
+		return -EINVAL;
 
 	for (i = 0; i < list->count; ++i) {
+		if (IS_ERR_OR_NULL(list->reg[i].reg))
+			continue;
+
 		ret = lwis_regulator_disable_by_idx(list, i);
 		if (ret) {
 			pr_err("Error disabling regulator %s\n", list->reg[i].name);
-			return ret;
+			err = ret;
 		}
 	}
 
-	return 0;
+	return err;
 }
 
 void lwis_regulator_print(struct lwis_regulator_list *list)
 {
+	if (!list)
+		return;
+
 	for (int i = 0; i < list->count; ++i)
 		pr_info("%s: reg: %s voltage: %d\n", __func__, list->reg[i].name,
 			list->reg[i].voltage);

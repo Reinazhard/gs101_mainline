@@ -50,15 +50,15 @@ int lwis_clock_get(struct lwis_clock_list *list, char *name, struct device *dev,
 	int i;
 	int index = -1;
 
-	if (!dev || !list)
+	if (!dev || !list || !name)
 		return -EINVAL;
 
 	/* Look for empty slot and duplicate entries */
 	for (i = 0; i < list->count; ++i) {
 		if (list->clk[i].clk == NULL) {
-			index = i;
-			break;
-		} else if (!strcmp(list->clk[i].name, name)) {
+			if (index < 0)
+				index = i;
+		} else if (list->clk[i].name && !strcmp(list->clk[i].name, name)) {
 			pr_info("Clock %s already allocated\n", name);
 			return i;
 		}
@@ -74,7 +74,7 @@ int lwis_clock_get(struct lwis_clock_list *list, char *name, struct device *dev,
 	clk = devm_clk_get(dev, name);
 	if (IS_ERR_OR_NULL(clk)) {
 		pr_err("Clock %s not found\n", name);
-		return PTR_ERR(clk);
+		return clk ? PTR_ERR(clk) : -ENODEV;
 	}
 
 	list->clk[index].clk = clk;
@@ -100,12 +100,12 @@ int lwis_clock_put_by_idx(struct lwis_clock_list *list, int index, struct device
 
 int lwis_clock_put_by_name(struct lwis_clock_list *list, char *name, struct device *dev)
 {
-	if (!dev || !list)
+	if (!dev || !list || !name)
 		return -EINVAL;
 
 	/* Find entry by name */
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->clk[i].name, name)) {
+		if (list->clk[i].name && !strcmp(list->clk[i].name, name)) {
 			if (IS_ERR_OR_NULL(list->clk[i].clk))
 				return -EINVAL;
 
@@ -123,26 +123,31 @@ int lwis_clock_enable_by_idx(struct lwis_clock_list *list, int index)
 {
 	int ret = 0;
 
-	if (!list || index < 0 || index >= list->count)
+	if (!list || index < 0 || index >= list->count || IS_ERR_OR_NULL(list->clk[index].clk))
 		return -EINVAL;
 
 	ret = clk_prepare_enable(list->clk[index].clk);
 	if (ret)
 		return ret;
 
-	if (list->clk[index].rate > 0)
+	if (list->clk[index].rate > 0) {
 		ret = clk_set_rate(list->clk[index].clk, list->clk[index].rate);
+		if (ret) {
+			clk_disable_unprepare(list->clk[index].clk);
+			return ret;
+		}
+	}
 
-	return ret;
+	return 0;
 }
 
 int lwis_clock_enable_by_name(struct lwis_clock_list *list, char *name)
 {
-	if (!list)
+	if (!list || !name)
 		return -EINVAL;
 
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->clk[i].name, name))
+		if (list->clk[i].name && !strcmp(list->clk[i].name, name))
 			return lwis_clock_enable_by_idx(list, i);
 	}
 
@@ -152,15 +157,23 @@ int lwis_clock_enable_by_name(struct lwis_clock_list *list, char *name)
 
 int lwis_clock_enable_all(struct lwis_clock_list *list)
 {
+	int i;
 	int ret;
 
 	if (!list)
 		return -EINVAL;
 
-	for (int i = 0; i < list->count; ++i) {
+	for (i = 0; i < list->count; ++i) {
+		if (IS_ERR_OR_NULL(list->clk[i].clk))
+			continue;
+
 		ret = lwis_clock_enable_by_idx(list, i);
 		if (ret) {
 			pr_err("Error enabling clock %s\n", list->clk[i].name);
+			while (--i >= 0) {
+				if (!IS_ERR_OR_NULL(list->clk[i].clk))
+					clk_disable_unprepare(list->clk[i].clk);
+			}
 			return ret;
 		}
 	}
@@ -170,7 +183,7 @@ int lwis_clock_enable_all(struct lwis_clock_list *list)
 
 void lwis_clock_disable_by_idx(struct lwis_clock_list *list, int index)
 {
-	if (!list || index < 0 || index >= list->count)
+	if (!list || index < 0 || index >= list->count || IS_ERR_OR_NULL(list->clk[index].clk))
 		return;
 
 	clk_disable_unprepare(list->clk[index].clk);
@@ -178,11 +191,11 @@ void lwis_clock_disable_by_idx(struct lwis_clock_list *list, int index)
 
 void lwis_clock_disable_by_name(struct lwis_clock_list *list, char *name)
 {
-	if (!list)
+	if (!list || !name)
 		return;
 
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->clk[i].name, name)) {
+		if (list->clk[i].name && !strcmp(list->clk[i].name, name)) {
 			lwis_clock_disable_by_idx(list, i);
 			return;
 		}
@@ -196,12 +209,18 @@ void lwis_clock_disable_all(struct lwis_clock_list *list)
 	if (!list)
 		return;
 
-	for (int i = 0; i < list->count; ++i)
-		lwis_clock_disable_by_idx(list, i);
+	for (int i = 0; i < list->count; ++i) {
+		if (!IS_ERR_OR_NULL(list->clk[i].clk))
+			lwis_clock_disable_by_idx(list, i);
+	}
 }
 
 void lwis_clock_print(struct lwis_clock_list *list)
 {
+	if (!list)
+		return;
+
 	for (int i = 0; i < list->count; ++i)
-		pr_info("%s: %s: rate: %d\n", __func__, list->clk[i].name, list->clk[i].rate);
+		pr_info("%s: %s: rate: %d\n", __func__, list->clk[i].name ?: "<empty>",
+			list->clk[i].rate);
 }
