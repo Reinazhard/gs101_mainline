@@ -33,9 +33,9 @@ int lwis_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_qos_setting_v3
 
 /*
  *  lwis_dpm_read_clock: read current IP core clock for given lwis device.
- *  The unit is hz.
+ *  The unit is hz, or negative errno on failure.
  */
-uint32_t lwis_dpm_read_clock(struct lwis_device *lwis_dev);
+int64_t lwis_dpm_read_clock(struct lwis_device *lwis_dev);
 
 int lwis_dpm_device_init(void);
 int lwis_dpm_device_deinit(void);

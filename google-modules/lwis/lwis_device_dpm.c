@@ -41,11 +41,13 @@ int lwis_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_qos_setting_v3
 		return -ENOENT;
 	}
 
+	mutex_lock(&target_dev->interclient_lock);
 	/* b/190270885 : We see some ramdump issues due to dpm qos updates
 	 * when device is disabled. We might disallow to update qos on this case.
 	 */
 	if (target_dev->enabled == 0 && target_dev->type != DEVICE_TYPE_DPM) {
 		dev_warn(target_dev->dev, "%s disabled, no need to update qos\n", target_dev->name);
+		mutex_unlock(&target_dev->interclient_lock);
 		return -EPERM;
 	}
 
@@ -59,6 +61,7 @@ int lwis_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_qos_setting_v3
 			qos_setting->clock_family);
 		ret = -EINVAL;
 	}
+	mutex_unlock(&target_dev->interclient_lock);
 
 	return ret;
 }
@@ -195,14 +198,17 @@ int lwis_dpm_device_deinit(void)
 	return 0;
 }
 
-uint32_t lwis_dpm_read_clock(struct lwis_device *lwis_dev)
+int64_t lwis_dpm_read_clock(struct lwis_device *lwis_dev)
 {
-	uint32_t clock = 0;
-
-	if (!lwis_dev->clocks) {
+	if (!lwis_dev->clocks || lwis_dev->clocks->count <= 0) {
 		dev_err(lwis_dev->dev, "%s clock not defined", lwis_dev->name);
 		return -ENODEV;
 	}
-	clock = clk_get_rate(lwis_dev->clocks->clk[0].clk);
-	return clock;
+
+	if (IS_ERR_OR_NULL(lwis_dev->clocks->clk[0].clk)) {
+		dev_err(lwis_dev->dev, "%s clock handle invalid", lwis_dev->name);
+		return -EINVAL;
+	}
+
+	return (int64_t)clk_get_rate(lwis_dev->clocks->clk[0].clk);
 }

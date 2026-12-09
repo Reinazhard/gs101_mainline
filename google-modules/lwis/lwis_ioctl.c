@@ -1774,7 +1774,6 @@ static int cmd_dpm_qos_update(struct lwis_device *lwis_dev, struct lwis_cmd_pkt 
 		goto exit;
 	}
 
-	mutex_lock(&lwis_dev->interclient_lock);
 	for (i = 0; i < k_msg.reqs.num_settings; i++) {
 		struct lwis_qos_setting_v3 k_qos_setting_v3;
 
@@ -1785,12 +1784,10 @@ static int cmd_dpm_qos_update(struct lwis_device *lwis_dev, struct lwis_cmd_pkt 
 		if (ret) {
 			dev_err(lwis_dev->dev, "Failed to apply qos setting, ret: %d\n", ret);
 			kfree(k_qos_settings);
-			goto exit_locked;
+			goto exit;
 		}
 	}
 	kfree(k_qos_settings);
-exit_locked:
-	mutex_unlock(&lwis_dev->interclient_lock);
 exit:
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
@@ -1936,15 +1933,20 @@ static int cmd_dpm_get_clock(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *
 		goto err_exit;
 	}
 
+	mutex_lock(&target_device->interclient_lock);
 	if (target_device->enabled == 0 && target_device->type != DEVICE_TYPE_DPM) {
+		mutex_unlock(&target_device->interclient_lock);
 		dev_warn(target_device->dev, "%s disabled, can't get clk\n", target_device->name);
 		ret = -EPERM;
 		goto err_exit;
 	}
 
-	mutex_lock(&target_device->interclient_lock);
-	current_setting.setting.frequency_hz = (int64_t)lwis_dpm_read_clock(target_device);
+	current_setting.setting.frequency_hz = lwis_dpm_read_clock(target_device);
 	mutex_unlock(&target_device->interclient_lock);
+	if (current_setting.setting.frequency_hz < 0) {
+		ret = (int)current_setting.setting.frequency_hz;
+		goto err_exit;
+	}
 	current_setting.header.ret_code = 0;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)&current_setting, sizeof(current_setting));
 
