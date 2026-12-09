@@ -282,8 +282,13 @@ static int lwis_release(struct inode *node, struct file *fp)
 
 	dev_info(lwis_dev->dev, "Closing instance %d\n", iminor(node));
 
-	mutex_lock(&lwis_dev->interclient_lock);
+	/*
+	 * Run cleanup_client() before taking interclient_lock because it
+	 * follows the driver lock order (lwis_client->lock -> interclient_lock).
+	 */
 	release_client(lwis_client);
+
+	mutex_lock(&lwis_dev->interclient_lock);
 	/* Release power if client closed without power down called */
 	if (is_client_enabled && lwis_dev->enabled > 0) {
 		lwis_dev->enabled--;
