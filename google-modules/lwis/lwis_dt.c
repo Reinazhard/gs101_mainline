@@ -45,8 +45,10 @@ static int parse_gpios(struct lwis_device *lwis_dev, char *name, bool *is_presen
 
 	list = lwis_gpio_list_get(dev, name);
 	if (IS_ERR_OR_NULL(list)) {
-		pr_err("Error parsing GPIO list %s (%ld)\n", name, PTR_ERR(list));
-		return PTR_ERR(list);
+		int ret = list ? PTR_ERR(list) : -ENODEV;
+
+		pr_err("Error parsing GPIO list %s (%d)\n", name, ret);
+		return ret;
 	}
 
 	/* The GPIO pins are valid, release the list as we do not need to hold
@@ -98,8 +100,9 @@ static int parse_irq_gpios(struct lwis_device *lwis_dev)
 
 	gpios = lwis_gpio_list_get(dev, "irq");
 	if (IS_ERR_OR_NULL(gpios)) {
-		pr_err("Error parsing irq GPIO list (%ld)\n", PTR_ERR(gpios));
-		return PTR_ERR(gpios);
+		ret = gpios ? PTR_ERR(gpios) : -ENODEV;
+		pr_err("Error parsing irq GPIO list (%d)\n", ret);
+		return ret;
 	}
 	lwis_dev->irq_gpios_info.gpios = gpios;
 
@@ -137,8 +140,8 @@ static int parse_irq_gpios(struct lwis_device *lwis_dev)
 							 irq_gpios_types, type_count, type_count);
 
 	if (type_count != count) {
-		pr_err("Error getting irq-gpios-types: %d\n", type_count);
-		ret = type_count;
+		pr_err("Count of irq-gpios-types (%d) != count (%d)\n", type_count, count);
+		ret = type_count < 0 ? type_count : -EINVAL;
 		goto error_parse_irq_gpios;
 	}
 
@@ -151,8 +154,8 @@ static int parse_irq_gpios(struct lwis_device *lwis_dev)
 	event_count = of_property_read_variable_u64_array(
 		dev_node, "irq-gpios-events", irq_gpios_events, event_count, event_count);
 	if (event_count != count) {
-		pr_err("Error getting irq-gpios-events: %d\n", event_count);
-		ret = event_count;
+		pr_err("Count of irq-gpios-events (%d) != count (%d)\n", event_count, count);
+		ret = event_count < 0 ? event_count : -EINVAL;
 		goto error_parse_irq_gpios;
 	}
 
@@ -172,8 +175,8 @@ static int parse_irq_gpios(struct lwis_device *lwis_dev)
 		irq = gpiod_to_irq(gpios->desc[i]);
 		if (irq < 0) {
 			pr_err("gpio to irq failed (%d)\n", irq);
-			lwis_interrupt_list_free(lwis_dev->irq_gpios_info.irq_list);
-			return irq;
+			ret = irq;
+			goto error_parse_irq_gpios;
 		}
 		name = irq_gpios_names + i * LWIS_MAX_NAME_STRING_LEN;
 		lwis_interrupt_get_gpio_irq(lwis_dev->irq_gpios_info.irq_list, i, name, irq,
@@ -247,7 +250,7 @@ static int parse_regulators(struct lwis_device *lwis_dev)
 	lwis_dev->regulators = lwis_regulator_list_alloc(count);
 	if (IS_ERR_OR_NULL(lwis_dev->regulators)) {
 		pr_err("Cannot allocate regulator list\n");
-		ret = PTR_ERR(lwis_dev->regulators);
+		ret = lwis_dev->regulators ? PTR_ERR(lwis_dev->regulators) : -ENOMEM;
 		lwis_dev->regulators = NULL;
 		return ret;
 	}
@@ -255,8 +258,17 @@ static int parse_regulators(struct lwis_device *lwis_dev)
 	/* Parse regulator list and acquire the regulator pointers */
 	for (i = 0; i < count; ++i) {
 		dev_node_reg = of_parse_phandle(dev_node, "regulators", i);
-		of_property_read_string(dev_node_reg, "regulator-name", &name);
+		if (!dev_node_reg) {
+			pr_err("Cannot find regulator phandle[%d]\n", i);
+			ret = -EINVAL;
+			goto error_parse_reg;
+		}
+		ret = of_property_read_string(dev_node_reg, "regulator-name", &name);
 		of_node_put(dev_node_reg);
+		if (ret) {
+			pr_err("Cannot read regulator-name[%d]: %d\n", i, ret);
+			goto error_parse_reg;
+		}
 		voltage = 0;
 		if (i < voltage_count)
 			of_property_read_u32_index(dev_node, "regulator-voltages", i, &voltage);
@@ -308,14 +320,18 @@ static int parse_clocks(struct lwis_device *lwis_dev)
 	lwis_dev->clocks = lwis_clock_list_alloc(count);
 	if (IS_ERR_OR_NULL(lwis_dev->clocks)) {
 		pr_err("Cannot allocate clocks list\n");
-		ret = PTR_ERR(lwis_dev->clocks);
+		ret = lwis_dev->clocks ? PTR_ERR(lwis_dev->clocks) : -ENOMEM;
 		lwis_dev->clocks = NULL;
 		return ret;
 	}
 
 	/* Parse and acquire clock pointers and frequencies, if applicable */
 	for (i = 0; i < count; ++i) {
-		of_property_read_string_index(dev_node, "clock-names", i, &name);
+		ret = of_property_read_string_index(dev_node, "clock-names", i, &name);
+		if (ret) {
+			pr_err("Cannot read clock-names[%d]: %d\n", i, ret);
+			goto error_parse_clk;
+		}
 		/* It is allowed to omit clock rates for some of the clocks */
 		ret = of_property_read_u32_index(dev_node, "clock-rates", i, &rate);
 		rate = (ret == 0) ? rate : 0;
@@ -334,10 +350,19 @@ static int parse_clocks(struct lwis_device *lwis_dev)
 	/* Parse the BTS block names */
 	bts_count = of_property_count_strings(dev_node, "bts-block-names");
 	if (bts_count > 0) {
+		if (bts_count > MAX_BTS_BLOCK_NUM) {
+			pr_warn("Clamping bts-block-names count from %d to %d\n", bts_count,
+				MAX_BTS_BLOCK_NUM);
+			bts_count = MAX_BTS_BLOCK_NUM;
+		}
 		lwis_dev->bts_block_num = bts_count;
 		for (i = 0; i < bts_count; ++i) {
-			of_property_read_string_index(dev_node, "bts-block-names", i, &name);
-			lwis_dev->bts_block_names[i] = (const char *)name;
+			ret = of_property_read_string_index(dev_node, "bts-block-names", i, &name);
+			if (ret) {
+				pr_err("Cannot read bts-block-names[%d]: %d\n", i, ret);
+				goto error_parse_clk;
+			}
+			lwis_dev->bts_block_names[i] = name;
 		}
 	} else {
 		lwis_dev->bts_block_num = 1;
@@ -387,14 +412,14 @@ static int parse_pinctrls(struct lwis_device *lwis_dev, char *expected_state)
 	pc = devm_pinctrl_get(dev);
 	if (IS_ERR_OR_NULL(pc)) {
 		pr_err("Cannot allocate pinctrl\n");
-		return PTR_ERR(pc);
+		return pc ? PTR_ERR(pc) : -ENODEV;
 	}
 
 	pinctrl_state = pinctrl_lookup_state(pc, expected_state);
 	if (IS_ERR_OR_NULL(pinctrl_state)) {
 		pr_err("Cannot find pinctrl state %s\n", expected_state);
 		devm_pinctrl_put(pc);
-		return PTR_ERR(pinctrl_state);
+		return pinctrl_state ? PTR_ERR(pinctrl_state) : -ENODEV;
 	}
 
 	/* Indicate if the pinctrl shared with other devices */
@@ -453,7 +478,7 @@ static int parse_critical_irq_events(struct device_node *event_info, u64 **irq_e
 
 	*irq_events = kmalloc(sizeof(u64) * critical_irq_events_num, GFP_KERNEL);
 	if (*irq_events == NULL)
-		return 0;
+		return -ENOMEM;
 
 	for (i = 0; i < critical_irq_events_num; ++i) {
 		ret = of_property_read_u64_index(event_info, "critical-irq-events", i,
@@ -462,9 +487,9 @@ static int parse_critical_irq_events(struct device_node *event_info, u64 **irq_e
 			pr_err("Error adding critical irq events[%d]\n", i);
 			kfree(*irq_events);
 			*irq_events = NULL;
-			return 0;
+			return ret;
 		}
-		*irq_events[i] = critical_irq_events;
+		(*irq_events)[i] = critical_irq_events;
 	}
 
 	return critical_irq_events_num;
@@ -502,11 +527,15 @@ static int parse_interrupts_event_info(struct lwis_interrupt_list *list, int ind
 							     irq_events_num, irq_events_num);
 	if (irq_events_num != int_reg_bits_num) {
 		pr_err("Error getting irq-events: %d\n", irq_events_num);
-		ret = irq_events_num;
+		ret = irq_events_num < 0 ? irq_events_num : -EINVAL;
 		goto event_info_exit;
 	}
 
 	critical_events_num = parse_critical_irq_events(event_info, &critical_events);
+	if (critical_events_num < 0) {
+		ret = critical_events_num;
+		goto event_info_exit;
+	}
 
 	ret = lwis_interrupt_set_event_info(list, index, (int64_t *)irq_events, irq_events_num,
 					    int_reg_bits, int_reg_bits_num,
@@ -526,6 +555,9 @@ event_info_exit:
 static int find_irq_index_by_name(struct lwis_interrupt_list *list, const char *irq_name)
 {
 	int i;
+
+	if (!irq_name)
+		return -EINVAL;
 
 	for (i = 0; i < list->count; ++i) {
 		if (strncmp(irq_name, list->irq[i].name, IRQ_FULL_NAME_LENGTH - 1) == 0)
@@ -557,11 +589,16 @@ static int parse_interrupt_leaf_nodes(struct lwis_interrupt_list *list, int inde
 
 	i = 0;
 	of_for_each_phandle(&it, ret, leaf_info, "irq-leaf-nodes", 0, 0) {
-		struct device_node *irq_group_node = of_node_get(it.node);
+		struct device_node *irq_group_node = it.node;
 		int leaf_interrupts_count;
 		const char *leaf_interrupt_name;
 		int32_t *leaf_indexes = NULL;
 		int j = 0;
+
+		if (i >= int_reg_bits_num) {
+			ret = -EINVAL;
+			goto leaf_error;
+		}
 
 		leaf_interrupts_count =
 			of_property_count_strings(irq_group_node, "leaf-interrupt-names");
@@ -583,8 +620,14 @@ static int parse_interrupt_leaf_nodes(struct lwis_interrupt_list *list, int inde
 		}
 
 		for (j = 0; j < leaf_interrupts_count; ++j) {
-			of_property_read_string_index(irq_group_node, "leaf-interrupt-names", j,
-						      &leaf_interrupt_name);
+			ret = of_property_read_string_index(irq_group_node,
+							    "leaf-interrupt-names", j,
+							    &leaf_interrupt_name);
+			if (ret) {
+				pr_err("Cannot read leaf-interrupt-names[%d]: %d\n", j, ret);
+				kfree(leaf_indexes);
+				goto leaf_error;
+			}
 			leaf_indexes[j] = find_irq_index_by_name(list, leaf_interrupt_name);
 			if (leaf_indexes[j] < 0) {
 				ret = leaf_indexes[j];
@@ -607,6 +650,7 @@ static int parse_interrupt_leaf_nodes(struct lwis_interrupt_list *list, int inde
 	kfree(int_reg_bits);
 	return 0;
 leaf_error:
+	of_node_put(it.node);
 	lwis_interrupt_free_leaves(&list->irq[index]);
 	kfree(int_reg_bits);
 	return ret;
@@ -629,10 +673,13 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 	dev_node = lwis_dev->k_dev->of_node;
 
 	/* Test device type DEVICE_TYPE_TEST used for test, platform independent. */
-	if (lwis_dev->type == DEVICE_TYPE_TEST)
+	if (lwis_dev->type == DEVICE_TYPE_TEST) {
 		count = TEST_DEVICE_IRQ_CNT;
-	else
+	} else {
+		if (!plat_dev)
+			return -ENODEV;
 		count = platform_irq_count(plat_dev);
+	}
 
 	/* No interrupts found, just return */
 	if (count <= 0) {
@@ -647,13 +694,17 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 		else
 			pr_err("Failed to allocate IRQ list\n");
 
-		ret = PTR_ERR(lwis_dev->irqs);
+		ret = lwis_dev->irqs ? PTR_ERR(lwis_dev->irqs) : -ENOMEM;
 		lwis_dev->irqs = NULL;
 		return ret;
 	}
 
 	for (i = 0; i < count; ++i) {
-		of_property_read_string_index(dev_node, "interrupt-names", i, &name);
+		ret = of_property_read_string_index(dev_node, "interrupt-names", i, &name);
+		if (ret) {
+			pr_err("Cannot read interrupt-names[%d]: %d\n", i, ret);
+			goto error_get_irq;
+		}
 		ret = lwis_interrupt_init(lwis_dev->irqs, i, (char *)name);
 		if (ret) {
 			pr_err("Cannot initialize irq %s\n", name);
@@ -695,6 +746,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 
 		if (irq_reg_bid_count <= 0) {
 			pr_err("Error getting reg-names from dt: %d\n", irq_reg_bid_count);
+			ret = irq_reg_bid_count < 0 ? irq_reg_bid_count : -EINVAL;
 			goto error_event_infos;
 		}
 		for (j = 0; j < irq_reg_bid_count; j++) {
@@ -712,6 +764,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 		}
 		if (irq_reg_bid < 0) {
 			pr_err("Could not find a reg bid for %s\n", irq_reg_space);
+			ret = -EINVAL;
 			goto error_event_infos;
 		}
 
@@ -753,6 +806,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 				irq_type = FAKEEVENT_INTERRUPT;
 			} else {
 				pr_err("Invalid irq-type from dt: %s\n", irq_type_str);
+				ret = -EINVAL;
 				goto error_event_infos;
 			}
 		}
@@ -766,7 +820,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 		if (irq_type == AGGREGATE_INTERRUPT || irq_type == REGULAR_INTERRUPT) {
 			ret = lwis_interrupt_get(lwis_dev->irqs, i, plat_dev);
 			if (ret) {
-				pr_err("Cannot set irq %s\n", name);
+				pr_err("Cannot set irq %s\n", lwis_dev->irqs->irq[i].name);
 				goto error_event_infos;
 			}
 		} else if (irq_type == FAKEEVENT_INTERRUPT) {
@@ -780,7 +834,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 		/* Parse event info */
 		ret = parse_interrupts_event_info(lwis_dev->irqs, i, event_info);
 		if (ret) {
-			pr_err("Cannot set event info %s\n", name);
+			pr_err("Cannot set event info %s\n", lwis_dev->irqs->irq[i].name);
 			goto error_event_infos;
 		}
 
@@ -802,6 +856,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 
 	return 0;
 error_event_infos:
+	of_node_put(it.node);
 	/* TODO(yromanenko): lwis_interrupt_put */
 error_get_irq:
 	lwis_interrupt_list_free(lwis_dev->irqs);
@@ -832,13 +887,17 @@ static int parse_phys(struct lwis_device *lwis_dev)
 	lwis_dev->phys = lwis_phy_list_alloc(count);
 	if (IS_ERR_OR_NULL(lwis_dev->phys)) {
 		pr_err("Failed to allocate PHY list\n");
-		ret = PTR_ERR(lwis_dev->phys);
+		ret = lwis_dev->phys ? PTR_ERR(lwis_dev->phys) : -ENOMEM;
 		lwis_dev->phys = NULL;
 		return ret;
 	}
 
 	for (i = 0; i < count; ++i) {
-		of_property_read_string_index(dev_node, "phy-names", i, &name);
+		ret = of_property_read_string_index(dev_node, "phy-names", i, &name);
+		if (ret) {
+			pr_err("Cannot read phy-names[%d]: %d\n", i, ret);
+			goto error_parse_phy;
+		}
 		ret = lwis_phy_get(lwis_dev->phys, (char *)name, dev);
 		if (ret < 0) {
 			pr_err("Error adding PHY[%d]\n", i);
@@ -931,7 +990,7 @@ static int parse_power_seqs(struct lwis_device *lwis_dev, const char *seq_name,
 	*list = lwis_dev_power_seq_list_alloc(power_seq_count);
 	if (IS_ERR_OR_NULL(*list)) {
 		pr_err("Failed to allocate power sequence list\n");
-		ret = PTR_ERR(*list);
+		ret = *list ? PTR_ERR(*list) : -ENOMEM;
 		*list = NULL;
 		return ret;
 	}
@@ -974,7 +1033,8 @@ static int parse_power_seqs(struct lwis_device *lwis_dev, const char *seq_name,
 		lwis_dev->regulators = lwis_regulator_list_alloc(type_regulator_count);
 		if (IS_ERR_OR_NULL(lwis_dev->regulators)) {
 			pr_err("Failed to allocate regulator list\n");
-			ret = PTR_ERR(lwis_dev->regulators);
+			ret = lwis_dev->regulators ? PTR_ERR(lwis_dev->regulators) : -ENOMEM;
+			lwis_dev->regulators = NULL;
 			goto error_parse_power_seqs;
 		}
 
@@ -1039,6 +1099,7 @@ static int parse_unified_power_seqs(struct lwis_device *lwis_dev)
 	ret = parse_power_seqs(lwis_dev, "power-up", &lwis_dev->power_up_sequence, dev_node_seq);
 	if (ret) {
 		pr_err("Error parsing power-up-seqs\n");
+		of_node_put(dev_node_seq);
 		return ret;
 	}
 
@@ -1046,6 +1107,7 @@ static int parse_unified_power_seqs(struct lwis_device *lwis_dev)
 			       dev_node_seq);
 	if (ret) {
 		pr_err("Error parsing power-down-seqs\n");
+		of_node_put(dev_node_seq);
 		return ret;
 	}
 
@@ -1367,20 +1429,25 @@ int lwis_i2c_device_parse_dt(struct lwis_i2c_device *i2c_dev)
 	ret = of_property_read_u32(dev_node, "i2c-addr", (u32 *)&i2c_dev->address);
 	if (ret) {
 		dev_err(i2c_dev->base_dev.dev, "Failed to read i2c-addr\n");
-		return ret;
+		goto err_put_adapter;
 	}
 
 	ret = parse_i2c_lock_group_id(i2c_dev);
 	if (ret) {
 		dev_err(i2c_dev->base_dev.dev, "Error parsing i2c lock group id\n");
-		return ret;
+		goto err_put_adapter;
 	}
 
 	ret = parse_i2c_device_priority(i2c_dev);
 	if (ret)
-		return ret;
+		goto err_put_adapter;
 
 	return 0;
+
+err_put_adapter:
+	i2c_put_adapter(i2c_dev->adapter);
+	i2c_dev->adapter = NULL;
+	return ret;
 }
 
 int lwis_spi_device_parse_dt(struct lwis_spi_device *spi_dev)
@@ -1399,6 +1466,8 @@ int lwis_ioreg_device_parse_dt(struct lwis_ioreg_device *ioreg_dev)
 
 	dev_node = ioreg_dev->base_dev.k_dev->of_node;
 	reg_tuple_size = of_n_addr_cells(dev_node) + of_n_size_cells(dev_node);
+	if (reg_tuple_size <= 0)
+		return -EINVAL;
 
 	blocks = of_property_count_elems_of_size(dev_node, "reg", reg_tuple_size * sizeof(u32));
 	if (blocks <= 0) {
@@ -1413,7 +1482,11 @@ int lwis_ioreg_device_parse_dt(struct lwis_ioreg_device *ioreg_dev)
 	}
 
 	for (i = 0; i < blocks; ++i) {
-		of_property_read_string_index(dev_node, "reg-names", i, &name);
+		ret = of_property_read_string_index(dev_node, "reg-names", i, &name);
+		if (ret) {
+			dev_err(ioreg_dev->base_dev.dev, "Cannot read reg-names[%d]: %d\n", i, ret);
+			goto error_ioreg;
+		}
 		ret = lwis_ioreg_get(ioreg_dev, i, (char *)name);
 		if (ret) {
 			dev_err(ioreg_dev->base_dev.dev, "Cannot set ioreg info for %s\n", name);
