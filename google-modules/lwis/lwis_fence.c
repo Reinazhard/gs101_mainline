@@ -60,14 +60,14 @@ static ssize_t lwis_fence_read_status_legacy(struct file *fp, char __user *user_
 {
 	int status = 0;
 	struct lwis_fence *lwis_fence = fp->private_data;
-	int max_len, read_len;
 
 	if (!lwis_fence)
 		return -EFAULT;
 
-	max_len = sizeof(status) - *offset;
-	if (len > max_len)
-		len = max_len;
+	if (*offset < 0 || *offset >= sizeof(status))
+		return 0;
+
+	len = min_t(size_t, len, sizeof(status) - *offset);
 
 	if (WARN_ON(!lwis_fence->legacy_lwis_fence)) {
 		dev_err(lwis_fence->lwis_top_dev->dev,
@@ -75,9 +75,10 @@ static ssize_t lwis_fence_read_status_legacy(struct file *fp, char __user *user_
 		return -EBADFD;
 	}
 	status = dma_to_lwis_fence_status(dma_fence_get_status(&lwis_fence->dma_fence));
-	read_len = len - copy_to_user((void __user *)user_buffer, (void *)&status + *offset, len);
+	if (copy_to_user((void __user *)user_buffer, (const char *)&status + *offset, len))
+		return -EFAULT;
 
-	return read_len;
+	return len;
 }
 
 /*
