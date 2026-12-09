@@ -112,8 +112,6 @@ struct lwis_pending_transaction_id {
 	 * freeing when the transactions is being freed.
 	 */
 	struct list_head node;
-	/* Make sure not to remove the callback from the fence if it is being triggered. */
-	bool triggered;
 	/* Transaction id to be looked up during triggering. */
 	int64_t id;
 };

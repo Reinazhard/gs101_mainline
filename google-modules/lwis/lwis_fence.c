@@ -456,9 +456,6 @@ static void fence_signal_transaction_cb(struct dma_fence *dma_fence, struct dma_
 	struct lwis_pending_transaction_id *pending_transaction =
 		container_of(cb, struct lwis_pending_transaction_id, fence_cb);
 
-	/* Lets avoid removing this callback from the `dma_fence` down the trigger path. */
-	pending_transaction->triggered = true;
-
 	lwis_transaction_fence_trigger(pending_transaction->owner, dma_fence,
 				       pending_transaction->id);
 }
@@ -484,7 +481,6 @@ static int trigger_fence_add_transaction(int fence_fd, struct lwis_client *clien
 	pending_transaction_id->id = transaction->info.id;
 	pending_transaction_id->fence = fence;
 	pending_transaction_id->owner = client;
-	pending_transaction_id->triggered = false;
 
 	ret = dma_fence_add_callback(fence, &pending_transaction_id->fence_cb,
 				     fence_signal_transaction_cb);

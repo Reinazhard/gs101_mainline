@@ -137,16 +137,21 @@ static void deferred_fence_release_work(struct irq_work *work)
 	LIST_HEAD(local);
 	unsigned long flags;
 
-	spin_lock_irqsave(&deferred_fence_release_lock, flags);
-	list_splice_init(&deferred_fence_release, &local);
-	spin_unlock_irqrestore(&deferred_fence_release_lock, flags);
+	for (;;) {
+		spin_lock_irqsave(&deferred_fence_release_lock, flags);
+		if (list_empty(&deferred_fence_release)) {
+			spin_unlock_irqrestore(&deferred_fence_release_lock, flags);
+			break;
+		}
+		list_splice_init(&deferred_fence_release, &local);
+		spin_unlock_irqrestore(&deferred_fence_release_lock, flags);
 
-	list_for_each_entry_safe(pend_id, pend_id_tmp, &local, node) {
-		list_del(&pend_id->node);
-		if (!pend_id->triggered)
+		list_for_each_entry_safe(pend_id, pend_id_tmp, &local, node) {
+			list_del(&pend_id->node);
 			dma_fence_remove_callback(pend_id->fence, &pend_id->fence_cb);
-		dma_fence_put(pend_id->fence);
-		kfree(pend_id);
+			dma_fence_put(pend_id->fence);
+			kfree(pend_id);
+		}
 	}
 }
 
@@ -828,6 +833,8 @@ int lwis_transaction_client_flush(struct lwis_client *client)
 	 */
 	cancel_all_transactions_in_queue_locked(client, &client->transaction_process_queue);
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+
+	irq_work_sync(&deferred_fence_release_irq_work);
 
 	return 0;
 }
