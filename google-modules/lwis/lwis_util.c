@@ -7,6 +7,9 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME "-util: " fmt
 
+#include <linux/kthread.h>
+#include <linux/sched.h>
+#include <linux/sched/prio.h>
 #include <linux/slab.h>
 #include <linux/byteorder/generic.h>
 #include <uapi/linux/sched/types.h>
@@ -110,19 +113,20 @@ const char *trigger_condition_node_operator_to_string(int32_t type)
 
 int lwis_create_kthread_workers(struct lwis_device *lwis_dev)
 {
-	char t_name[LWIS_MAX_NAME_STRING_LEN];
-
 	if (!lwis_dev)
 		return -ENODEV;
 
-	scnprintf(t_name, LWIS_MAX_NAME_STRING_LEN, "lwis_t_%s", lwis_dev->name);
-
 	kthread_init_worker(&lwis_dev->transaction_worker);
-	lwis_dev->transaction_worker_thread =
-		kthread_run(kthread_worker_fn, &lwis_dev->transaction_worker, "lwis_t_%s", t_name);
+	lwis_dev->transaction_worker_thread = kthread_run(
+		kthread_worker_fn, &lwis_dev->transaction_worker, "lwis_t_%s", lwis_dev->name);
 	if (IS_ERR_OR_NULL(lwis_dev->transaction_worker_thread)) {
-		dev_err(lwis_dev->dev, "transaction kthread_run failed\n");
-		return -EINVAL;
+		int ret = lwis_dev->transaction_worker_thread ?
+				  PTR_ERR(lwis_dev->transaction_worker_thread) :
+				  -ENOMEM;
+
+		lwis_dev->transaction_worker_thread = NULL;
+		dev_err(lwis_dev->dev, "transaction kthread_run failed (%d)\n", ret);
+		return ret;
 	}
 
 	return 0;
@@ -133,6 +137,9 @@ int lwis_set_kthread_priority(struct lwis_device *lwis_dev, struct task_struct *
 	int policy;
 	struct sched_param param;
 	int ret;
+
+	if (!lwis_dev || !task)
+		return -EINVAL;
 
 	if (priority >= MAX_PRIO) {
 		dev_err(lwis_dev->dev, "transaction_thread_priority(%d) >= Max(%d)", priority,
@@ -145,15 +152,14 @@ int lwis_set_kthread_priority(struct lwis_device *lwis_dev, struct task_struct *
 	} else {
 		policy = SCHED_NORMAL;
 		param.sched_priority = 0;
-		task->prio = priority;
-		task->static_prio = priority;
-		task->normal_prio = priority;
 	}
 	ret = sched_setscheduler_nocheck(task, policy, &param);
 	if (ret) {
 		dev_err(lwis_dev->dev, "Failed to set kthread priority (%d)", ret);
 		return ret;
 	}
+	if (policy == SCHED_NORMAL)
+		set_user_nice(task, PRIO_TO_NICE(priority));
 
 	return 0;
 }
@@ -165,6 +171,9 @@ bool lwis_check_device_type(struct lwis_device *lwis_dev, int32_t type)
 
 void lwis_value_to_be_buf(uint64_t value, uint8_t *buf, int buf_size)
 {
+	if (!buf)
+		return;
+
 	if (buf_size == 1) {
 		buf[0] = value;
 	} else if (buf_size == 2) {
@@ -182,6 +191,9 @@ void lwis_value_to_be_buf(uint64_t value, uint8_t *buf, int buf_size)
 
 uint64_t lwis_be_buf_to_value(uint8_t *buf, int buf_size)
 {
+	if (!buf)
+		return 0;
+
 	if (buf_size == 1)
 		return buf[0];
 
