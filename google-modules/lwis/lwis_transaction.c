@@ -641,18 +641,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 	 * arrive with the node never queued.
 	 */
 	list_del_init(&transaction->process_queue_node);
-
-	if (info->trigger_event_counter == LWIS_EVENT_COUNTER_EVERY_TIME) {
-		/*
-		 * Only clean the transaction struct for this iteration. The
-		 * I/O entries are not being freed.
-		 */
-		kfree(transaction->resp);
-		*lwis_tx = NULL;
-		lwis_transaction_free_obj(transaction);
-	} else {
-		lwis_transaction_free(lwis_dev, lwis_tx);
-	}
+	lwis_transaction_free(lwis_dev, lwis_tx);
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 
 	return ret;
@@ -1400,7 +1389,9 @@ new_repeating_transaction_iteration(struct lwis_client *client,
 				   transaction->resp->results_size_bytes,
 			   GFP_ATOMIC);
 	if (!resp_buf) {
-		kfree(new_instance);
+		if (new_instance->bundle)
+			atomic_dec(&new_instance->bundle->refcount);
+		lwis_transaction_free_obj(new_instance);
 		return NULL;
 	}
 	memcpy(resp_buf, transaction->resp, sizeof(struct lwis_transaction_response_header));
