@@ -92,7 +92,7 @@ static void populate_cmd_v6_info_from_transaction(void *_cmd,
 }
 
 struct cmd_transaction_submit_ops transaction_cmd_v6_ops = {
-	.cmd_size = sizeof(struct lwis_cmd_transaction_info),
+	.cmd_size = sizeof(struct lwis_cmd_transaction_info_v6),
 	.populate_transaction_info_from_cmd = populate_transaction_info_from_cmd_v6,
 	.populate_cmd_info_from_transaction = populate_cmd_v6_info_from_transaction,
 };
@@ -176,7 +176,7 @@ static void populate_cmd_v5_info_from_transaction(void *_cmd,
 }
 
 struct cmd_transaction_submit_ops transaction_cmd_v5_ops = {
-	.cmd_size = sizeof(struct lwis_cmd_transaction_info),
+	.cmd_size = sizeof(struct lwis_cmd_transaction_info_v5),
 	.populate_transaction_info_from_cmd = populate_transaction_info_from_cmd_v5,
 	.populate_cmd_info_from_transaction = populate_cmd_v5_info_from_transaction,
 };
