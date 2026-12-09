@@ -9,8 +9,8 @@
 #include "lwis_commands.h"
 #include <linux/build_bug.h>
 
-static void populate_transaction_info_from_cmd_v6(void *_cmd,
-						  struct lwis_transaction *k_transaction)
+static int populate_transaction_info_from_cmd_v6(void *_cmd,
+						 struct lwis_transaction *k_transaction)
 {
 	struct lwis_cmd_transaction_info_v6 *cmd = _cmd;
 
@@ -48,6 +48,8 @@ static void populate_transaction_info_from_cmd_v6(void *_cmd,
 	k_transaction->info.id = cmd->info.id;
 	k_transaction->info.current_trigger_event_counter = cmd->info.current_trigger_event_counter;
 	k_transaction->info.submission_timestamp_ns = cmd->info.submission_timestamp_ns;
+
+	return 0;
 }
 
 static void populate_cmd_v6_info_from_transaction(void *_cmd,
@@ -97,8 +99,8 @@ struct cmd_transaction_submit_ops transaction_cmd_v6_ops = {
 	.populate_cmd_info_from_transaction = populate_cmd_v6_info_from_transaction,
 };
 
-static void populate_transaction_info_from_cmd_v5(void *_cmd,
-						  struct lwis_transaction *k_transaction)
+static int populate_transaction_info_from_cmd_v5(void *_cmd,
+						 struct lwis_transaction *k_transaction)
 {
 	struct lwis_cmd_transaction_info_v5 *cmd = _cmd;
 
@@ -134,6 +136,8 @@ static void populate_transaction_info_from_cmd_v5(void *_cmd,
 	k_transaction->info.id = cmd->info.id;
 	k_transaction->info.current_trigger_event_counter = cmd->info.current_trigger_event_counter;
 	k_transaction->info.submission_timestamp_ns = cmd->info.submission_timestamp_ns;
+
+	return 0;
 }
 
 static void populate_cmd_v5_info_from_transaction(void *_cmd,
@@ -181,11 +185,14 @@ struct cmd_transaction_submit_ops transaction_cmd_v5_ops = {
 	.populate_cmd_info_from_transaction = populate_cmd_v5_info_from_transaction,
 };
 
-static void populate_transaction_info_from_cmd_v4(void *_cmd,
-						  struct lwis_transaction *k_transaction)
+static int populate_transaction_info_from_cmd_v4(void *_cmd,
+						 struct lwis_transaction *k_transaction)
 {
 	struct lwis_cmd_transaction_info_v4 *k_info_v4 = _cmd;
-	int i;
+	size_t i;
+
+	if (k_info_v4->info.trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM)
+		return -EINVAL;
 
 	k_transaction->info.trigger_event_id = k_info_v4->info.trigger_event_id;
 	k_transaction->info.trigger_event_counter = k_info_v4->info.trigger_event_counter;
@@ -235,6 +242,8 @@ static void populate_transaction_info_from_cmd_v4(void *_cmd,
 	       sizeof(k_transaction->info.nested_transaction_ids));
 
 	k_transaction->info.num_completion_fences = 0;
+
+	return 0;
 }
 
 static void populate_cmd_v4_info_from_transaction(void *_cmd,
@@ -243,7 +252,7 @@ static void populate_cmd_v4_info_from_transaction(void *_cmd,
 	struct lwis_cmd_transaction_info_v4 *k_info_v4 = _cmd;
 	struct lwis_transaction_info_v4 *info_v4 = &k_info_v4->info;
 	struct lwis_transaction_info *info = &k_transaction->info;
-	int i;
+	size_t i;
 
 	info_v4->trigger_event_id = info->trigger_event_id;
 	info_v4->trigger_event_counter = info->trigger_event_counter;

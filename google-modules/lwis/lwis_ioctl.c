@@ -1397,7 +1397,11 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 		goto err_free_cmd;
 	}
 
-	ops->populate_transaction_info_from_cmd(cmd, k_transaction);
+	ret = ops->populate_transaction_info_from_cmd(cmd, k_transaction);
+	if (ret) {
+		kfree(k_transaction);
+		goto err_free_cmd;
+	}
 
 	if (k_transaction->info.trigger_condition.num_nodes < 0) {
 		dev_err(lwis_dev->dev, "Invalid trigger condition node count %lu\n",
@@ -1493,11 +1497,12 @@ err_exit:
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
 
-static void populate_transaction_info_from_cmd(void *_cmd, struct lwis_transaction *k_transaction)
+static int populate_transaction_info_from_cmd(void *_cmd, struct lwis_transaction *k_transaction)
 {
 	struct lwis_cmd_transaction_info *cmd = _cmd;
 
 	k_transaction->info = cmd->info;
+	return 0;
 }
 
 static void populate_cmd_info_from_transaction(void *_cmd, struct lwis_transaction *k_transaction,
