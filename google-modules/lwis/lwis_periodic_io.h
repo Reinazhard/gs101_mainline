@@ -38,6 +38,8 @@ struct lwis_periodic_io {
 	bool active;
 	/* The node in the timer periodic io list */
 	struct list_head timer_list_node;
+	/* The node in the periodic io process queue */
+	struct list_head process_queue_node;
 	/* Completion barrier to mark if io processing is ongoing */
 	struct completion io_done;
 	/* A flag to indicate whether the periodic io has more than one writes.
@@ -45,20 +47,6 @@ struct lwis_periodic_io {
 	 * during cancellation
 	 */
 	bool contains_multiple_writes;
-};
-
-/* This is a proxy of the Periodic IO. A proxy of the actual periodic io will be
- * created and inserted into the periodic io process queue. When it is their
- * turn to be processed, it redirect the processing to the info and resp in the
- * real periodic io.
- */
-struct lwis_periodic_io_proxy {
-	/* The real periodic io in the timer periodic io list which this process
-	 * queue proxy node is for
-	 */
-	struct lwis_periodic_io *periodic_io;
-	/* The node in the periodic io process queue */
-	struct list_head process_queue_node;
 };
 
 /* An entry in the lwis client timer list. It also manages a list of Periodic

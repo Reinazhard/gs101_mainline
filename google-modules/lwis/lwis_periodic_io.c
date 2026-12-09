@@ -30,9 +30,9 @@ static enum hrtimer_restart periodic_io_timer_func(struct hrtimer *timer)
 	struct list_head *it_period, *it_period_tmp;
 	struct lwis_periodic_io_list *periodic_io_list;
 	struct lwis_periodic_io *periodic_io;
-	struct lwis_periodic_io_proxy *periodic_io_proxy;
 	struct lwis_client *client;
 	bool active_periodic_io_present = false;
+	bool need_wake = false;
 
 	periodic_io_list = container_of(timer, struct lwis_periodic_io_list, hr_timer);
 	client = periodic_io_list->client;
@@ -42,21 +42,16 @@ static enum hrtimer_restart periodic_io_timer_func(struct hrtimer *timer)
 	list_for_each_safe(it_period, it_period_tmp, &periodic_io_list->list) {
 		periodic_io = list_entry(it_period, struct lwis_periodic_io, timer_list_node);
 		if (periodic_io->active) {
-			periodic_io_proxy = kmalloc_obj(*periodic_io_proxy, GFP_ATOMIC);
-			if (!periodic_io_proxy) {
-				/* Non-fatal, skip this period */
-				dev_warn(client->lwis_dev->dev,
-					 "Cannot allocate new periodic io proxy.\n");
-			} else {
-				periodic_io_proxy->periodic_io = periodic_io;
-				list_add_tail(&periodic_io_proxy->process_queue_node,
+			active_periodic_io_present = true;
+			if (list_empty(&periodic_io->process_queue_node)) {
+				list_add_tail(&periodic_io->process_queue_node,
 					      &client->periodic_io_process_queue);
-				active_periodic_io_present = true;
+				need_wake = true;
 			}
 		}
 	}
 
-	if (active_periodic_io_present)
+	if (need_wake)
 		lwis_queue_device_worker(client);
 
 	if (!active_periodic_io_present) {
@@ -157,15 +152,13 @@ static void push_periodic_io_error_event_locked(struct lwis_periodic_io *periodi
 	lwis_pending_event_push(pending_events, info->emit_error_event_id, &resp, sizeof(resp));
 }
 
-static int process_io_entries(struct lwis_client *client,
-			      struct lwis_periodic_io_proxy *periodic_io_proxy,
+static int process_io_entries(struct lwis_client *client, struct lwis_periodic_io *periodic_io,
 			      struct list_head *pending_events)
 {
 	int i;
 	int ret = 0;
 	struct lwis_io_entry *entry = NULL;
 	struct lwis_device *lwis_dev = client->lwis_dev;
-	struct lwis_periodic_io *periodic_io = periodic_io_proxy->periodic_io;
 	struct lwis_periodic_io_info *info = &periodic_io->info;
 	struct lwis_periodic_io_response_header *resp = periodic_io->resp;
 	size_t resp_size;
@@ -335,18 +328,15 @@ void lwis_process_periodic_io_in_queue(struct lwis_client *client)
 	int error_code;
 	unsigned long flags;
 	struct lwis_periodic_io *periodic_io;
-	struct lwis_periodic_io_proxy *periodic_io_proxy;
 	struct list_head pending_events;
 
 	INIT_LIST_HEAD(&pending_events);
 
 	spin_lock_irqsave(&client->periodic_io_lock, flags);
 	while (!list_empty(&client->periodic_io_process_queue)) {
-		periodic_io_proxy = list_first_entry(&client->periodic_io_process_queue,
-						     struct lwis_periodic_io_proxy,
-						     process_queue_node);
-		periodic_io = periodic_io_proxy->periodic_io;
-		list_del(&periodic_io_proxy->process_queue_node);
+		periodic_io = list_first_entry(&client->periodic_io_process_queue,
+					       struct lwis_periodic_io, process_queue_node);
+		list_del_init(&periodic_io->process_queue_node);
 		/* Error indicates the cancellation of the periodic io */
 		if (periodic_io->resp->error_code || !periodic_io->active) {
 			error_code = periodic_io->resp->error_code ? periodic_io->resp->error_code :
@@ -355,10 +345,9 @@ void lwis_process_periodic_io_in_queue(struct lwis_client *client)
 							    &pending_events);
 		} else {
 			spin_unlock_irqrestore(&client->periodic_io_lock, flags);
-			process_io_entries(client, periodic_io_proxy, &pending_events);
+			process_io_entries(client, periodic_io, &pending_events);
 			spin_lock_irqsave(&client->periodic_io_lock, flags);
 		}
-		kfree(periodic_io_proxy);
 	}
 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 	lwis_pending_events_emit(client->lwis_dev, &pending_events);
@@ -534,6 +523,7 @@ int lwis_periodic_io_submit(struct lwis_client *client, struct lwis_periodic_io 
 		return ret;
 
 	/* Initialize but mark io as complete as it is not run yet  */
+	INIT_LIST_HEAD(&periodic_io->process_queue_node);
 	init_completion(&periodic_io->io_done);
 	complete_all(&periodic_io->io_done);
 	spin_lock_irqsave(&client->periodic_io_lock, flags);
@@ -553,7 +543,6 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 	unsigned long flags;
 
 	struct lwis_periodic_io *periodic_cleanup_io;
-	struct lwis_periodic_io_proxy *periodic_cleanup_io_proxy;
 	struct list_head *it_cleanup_period, *it_cleanup_period_tmp;
 	LIST_HEAD(free_list);
 
@@ -579,15 +568,10 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 	/* Cleanup any stale entries remaining after the flush */
 	list_for_each_safe(it_cleanup_period, it_cleanup_period_tmp,
 			   &client->periodic_io_process_queue) {
-		periodic_cleanup_io_proxy = list_entry(
-			it_cleanup_period, struct lwis_periodic_io_proxy, process_queue_node);
-		if (periodic_cleanup_io_proxy) {
-			periodic_cleanup_io = periodic_cleanup_io_proxy->periodic_io;
-			list_del(&periodic_cleanup_io_proxy->process_queue_node);
-			if (periodic_cleanup_io)
-				periodic_cleanup_io->active = false;
-			kfree(periodic_cleanup_io_proxy);
-		}
+		periodic_cleanup_io =
+			list_entry(it_cleanup_period, struct lwis_periodic_io, process_queue_node);
+		list_del_init(&periodic_cleanup_io->process_queue_node);
+		periodic_cleanup_io->active = false;
 	}
 
 	/* Release the periodic io list of from all timers */
