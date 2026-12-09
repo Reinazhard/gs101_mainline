@@ -16,6 +16,7 @@
 #include "lwis_allocator.h"
 #include "lwis_device.h"
 #include "lwis_event.h"
+#include "lwis_io_buffer.h"
 #include "lwis_io_entry.h"
 #include "lwis_ioreg.h"
 #include "lwis_transaction.h"
@@ -480,6 +481,9 @@ void lwis_periodic_io_free(struct lwis_device *lwis_dev, struct lwis_periodic_io
 		    periodic_io->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
 			lwis_allocator_free(lwis_dev, periodic_io->info.io_entries[i].rw_batch.buf);
 			periodic_io->info.io_entries[i].rw_batch.buf = NULL;
+		} else if (periodic_io->info.io_entries[i].type ==
+			   LWIS_IO_ENTRY_WRITE_TO_BUFFER) {
+			lwis_io_buffer_unmap(&periodic_io->info.io_entries[i]);
 		}
 	}
 	lwis_allocator_free(lwis_dev, periodic_io->info.io_entries);

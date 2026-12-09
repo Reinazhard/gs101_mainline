@@ -1923,6 +1923,7 @@ static void __exit lwis_driver_exit(void)
 	lwis_top_device_deinit();
 
 	/* Unregister base lwis device */
+	lwis_transaction_flush_deferred_free();
 	lwis_unregister_base_device();
 }
 

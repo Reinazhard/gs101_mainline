@@ -15,9 +15,11 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/irq_work.h>
+#include <linux/llist.h>
 #include <linux/mm.h>
 #include <linux/preempt.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/dma-fence.h>
 #include <linux/err.h>
 
@@ -158,9 +160,55 @@ static void deferred_fence_release_work(struct irq_work *work)
 
 static DEFINE_IRQ_WORK(deferred_fence_release_irq_work, deferred_fence_release_work);
 
-void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction **lwis_tx)
+static LLIST_HEAD(deferred_tx_free_list);
+
+static void transaction_free_resources_unlocked(struct lwis_device *lwis_dev,
+						struct lwis_transaction *transaction)
 {
 	int i;
+	struct lwis_io_bundle *bundle = transaction->bundle;
+
+	for (i = 0; i < transaction->info.num_io_entries; ++i) {
+		if (transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH ||
+		    transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
+			lwis_allocator_free(lwis_dev,
+					    transaction->info.io_entries[i].rw_batch.buf);
+			transaction->info.io_entries[i].rw_batch.buf = NULL;
+		} else if (transaction->info.io_entries[i].type ==
+			   LWIS_IO_ENTRY_WRITE_TO_BUFFER) {
+			lwis_io_buffer_unmap(&transaction->info.io_entries[i]);
+		}
+	}
+	lwis_allocator_free(lwis_dev, transaction->info.io_entries);
+	if (bundle)
+		lwis_allocator_free(lwis_dev, bundle);
+
+	transaction->bundle = NULL;
+	transaction->info.io_entries = NULL;
+	transaction->starting_read_buf = NULL;
+	kfree(transaction->resp);
+	kfree(transaction);
+}
+
+static void deferred_tx_free_work_fn(struct work_struct *work)
+{
+	struct llist_node *nodes = llist_del_all(&deferred_tx_free_list);
+	struct lwis_transaction *tx, *tmp;
+
+	llist_for_each_entry_safe(tx, tmp, nodes, deferred_free_node)
+		transaction_free_resources_unlocked(tx->deferred_free_dev, tx);
+}
+
+static DECLARE_WORK(deferred_tx_free_work, deferred_tx_free_work_fn);
+
+void lwis_transaction_flush_deferred_free(void)
+{
+	irq_work_sync(&deferred_fence_release_irq_work);
+	flush_work(&deferred_tx_free_work);
+}
+
+void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction **lwis_tx)
+{
 	unsigned long flags;
 	struct lwis_fence_pending_signal *pending_fence;
 	struct list_head *it_fence, *it_fence_tmp;
@@ -197,36 +245,30 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
 	}
 
 	if (bundle) {
-		if (atomic_dec_and_test(&bundle->refcount)) {
+		if (atomic_dec_and_test(&bundle->refcount))
 			free_resources = true;
-		}
 	} else {
 		free_resources = true;
 	}
 
-	if (free_resources) {
-		for (i = 0; i < transaction->info.num_io_entries; ++i) {
-			if (transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH ||
-			    transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
-				lwis_allocator_free(lwis_dev,
-						    transaction->info.io_entries[i].rw_batch.buf);
-				transaction->info.io_entries[i].rw_batch.buf = NULL;
-			} else if (transaction->info.io_entries[i].type ==
-				   LWIS_IO_ENTRY_WRITE_TO_BUFFER)
-				lwis_io_buffer_unmap(&transaction->info.io_entries[i]);
-		}
-		lwis_allocator_free(lwis_dev, transaction->info.io_entries);
-		if (bundle)
-			lwis_allocator_free(lwis_dev, bundle);
+	*lwis_tx = NULL;
+	if (!free_resources) {
+		transaction->bundle = NULL;
+		transaction->info.io_entries = NULL;
+		transaction->starting_read_buf = NULL;
+		kfree(transaction->resp);
+		kfree(transaction);
+		return;
 	}
 
-	transaction->bundle = NULL;
-	transaction->info.io_entries = NULL;
-	transaction->starting_read_buf = NULL;
+	if (in_interrupt() || in_atomic() || irqs_disabled()) {
+		transaction->deferred_free_dev = lwis_dev;
+		llist_add(&transaction->deferred_free_node, &deferred_tx_free_list);
+		schedule_work(&deferred_tx_free_work);
+		return;
+	}
 
-	kfree(transaction->resp);
-	*lwis_tx = NULL;
-	kfree(transaction);
+	transaction_free_resources_unlocked(lwis_dev, transaction);
 }
 
 static int process_transaction(struct lwis_client *client, struct lwis_transaction **lwis_tx,
@@ -839,7 +881,7 @@ int lwis_transaction_client_flush(struct lwis_client *client)
 	cancel_all_transactions_in_queue_locked(client, &client->transaction_process_queue);
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 
-	irq_work_sync(&deferred_fence_release_irq_work);
+	lwis_transaction_flush_deferred_free();
 
 	return 0;
 }
@@ -1348,11 +1390,12 @@ static bool should_process_in_event_context(struct lwis_client *client,
 		if (info->minimum_trigger_delay_ns > 0)
 			return false;
 
-		/* IO entry poll/wait cannot be executed in IRQ context */
+		/* IO entry poll/wait/buffer write cannot be executed in IRQ context */
 		for (i = 0; i < info->num_io_entries; ++i) {
 			if (info->io_entries[i].type == LWIS_IO_ENTRY_POLL ||
 			    info->io_entries[i].type == LWIS_IO_ENTRY_POLL_SHORT ||
-			    info->io_entries[i].type == LWIS_IO_ENTRY_WAIT)
+			    info->io_entries[i].type == LWIS_IO_ENTRY_WAIT ||
+			    info->io_entries[i].type == LWIS_IO_ENTRY_WRITE_TO_BUFFER)
 				return false;
 		}
 	}

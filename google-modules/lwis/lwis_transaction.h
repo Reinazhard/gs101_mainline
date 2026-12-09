@@ -77,6 +77,8 @@ struct lwis_transaction {
 	int64_t delayed_execution_timestamp;
 	/* Bundle to share IO entries across repeating iterations */
 	struct lwis_io_bundle *bundle;
+	struct llist_node deferred_free_node;
+	struct lwis_device *deferred_free_dev;
 };
 
 /*
@@ -131,6 +133,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 int lwis_transaction_cancel(struct lwis_client *client, int64_t id);
 
 void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction **ptransaction);
+void lwis_transaction_flush_deferred_free(void);
 
 /*
  * Expects lwis_client->transaction_lock to be acquired before calling
