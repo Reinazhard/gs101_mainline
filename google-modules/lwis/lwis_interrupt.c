@@ -367,9 +367,19 @@ static int interrupt_read_and_clear_src_reg(struct lwis_interrupt *irq, uint64_t
 	return 0;
 }
 
+#define LWIS_IRQ_EVENT_SNAPSHOT_MAX 64
+
+struct lwis_irq_event_snapshot {
+	int64_t event_id;
+	u8 int_reg_bit;
+	bool is_critical;
+	bool overflow;
+};
+
 static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_value,
 				  uint64_t overflow_value)
 {
+	struct lwis_irq_event_snapshot snapshots[LWIS_IRQ_EVENT_SNAPSHOT_MAX];
 	struct lwis_client_event_state *event_state;
 	struct lwis_single_event_info *event;
 	struct list_head *p;
@@ -380,6 +390,8 @@ static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_va
 #endif
 	unsigned long flags;
 	unsigned long client_flags;
+	size_t count = 0;
+	size_t i;
 
 	spin_lock_irqsave(&irq->lock, flags);
 	list_for_each(p, &irq->enabled_event_infos) {
@@ -390,51 +402,21 @@ static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_va
 
 		/* Check if this event needs to be emitted */
 		if ((source_value >> event->int_reg_bit) & 0x1) {
-			bool disable_mask = false;
-
-			lwis_device_event_emit(irq->lwis_dev, event->event_id, NULL, 0);
-			/* Check if this overflow event needs to combine event id + overflow flag */
-			if ((overflow_value >> event->int_reg_bit) & 0x1) {
-				lwis_device_event_emit(
-					irq->lwis_dev,
-					event->event_id | LWIS_OVERFLOW_IRQ_EVENT_FLAG, NULL, 0);
+			if (count >= ARRAY_SIZE(snapshots)) {
+				dev_warn_ratelimited(irq->lwis_dev->dev,
+						     "IRQ(%s) snapshot limit reached\n",
+						     irq->name);
+				break;
 			}
+			snapshots[count].event_id = event->event_id;
+			snapshots[count].int_reg_bit = event->int_reg_bit;
+			snapshots[count].is_critical = event->is_critical;
+			snapshots[count].overflow =
+				(overflow_value >> event->int_reg_bit) & 0x1;
+			count++;
 
 			/* Clear this interrupt */
 			reset_value |= (1ULL << event->int_reg_bit);
-
-			/* If considered critical, print the event */
-			if (event->is_critical) {
-				dev_err_ratelimited(irq->lwis_dev->dev,
-						    "Caught critical IRQ(%s) event(0x%llx)\n",
-						    irq->name, event->event_id);
-			}
-
-			rcu_read_lock();
-			list_for_each_entry_rcu(lwis_client, &irq->lwis_dev->clients, node) {
-				spin_lock_irqsave(&lwis_client->event_lock, client_flags);
-				hash_for_each_possible(lwis_client->event_states, event_state, node,
-						       event->event_id) {
-					if (event_state->event_control.event_id ==
-						    event->event_id &&
-					    event_state->event_control.flags &
-						    LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE) {
-						disable_mask = true;
-						break;
-					}
-				}
-				spin_unlock_irqrestore(&lwis_client->event_lock, client_flags);
-				if (disable_mask)
-					break;
-			}
-			rcu_read_unlock();
-
-			if (disable_mask) {
-				dev_info_ratelimited(irq->lwis_dev->dev,
-						     "IRQ(%s) event(0x%llx) enabled once\n",
-						     irq->name, event->event_id);
-				interrupt_set_mask(irq, event->int_reg_bit, false);
-			}
 		}
 
 		/* All enabled and triggered interrupts are handled */
@@ -442,6 +424,51 @@ static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_va
 			break;
 	}
 	spin_unlock_irqrestore(&irq->lock, flags);
+
+	for (i = 0; i < count; ++i) {
+		bool disable_mask = false;
+
+		lwis_device_event_emit(irq->lwis_dev, snapshots[i].event_id, NULL, 0);
+		if (snapshots[i].overflow) {
+			lwis_device_event_emit(
+				irq->lwis_dev,
+				snapshots[i].event_id | LWIS_OVERFLOW_IRQ_EVENT_FLAG, NULL, 0);
+		}
+
+		if (snapshots[i].is_critical) {
+			dev_err_ratelimited(irq->lwis_dev->dev,
+					    "Caught critical IRQ(%s) event(0x%llx)\n",
+					    irq->name, snapshots[i].event_id);
+		}
+
+		rcu_read_lock();
+		list_for_each_entry_rcu(lwis_client, &irq->lwis_dev->clients, node) {
+			spin_lock_irqsave(&lwis_client->event_lock, client_flags);
+			hash_for_each_possible(lwis_client->event_states, event_state, node,
+					       snapshots[i].event_id) {
+				if (event_state->event_control.event_id ==
+					    snapshots[i].event_id &&
+				    event_state->event_control.flags &
+					    LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE) {
+					disable_mask = true;
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&lwis_client->event_lock, client_flags);
+			if (disable_mask)
+				break;
+		}
+		rcu_read_unlock();
+
+		if (disable_mask && irq->irq_type != GPIO_HW_INTERRUPT && irq->irq_mask_reg) {
+			dev_info_ratelimited(irq->lwis_dev->dev,
+					     "IRQ(%s) event(0x%llx) enabled once\n",
+					     irq->name, snapshots[i].event_id);
+			spin_lock_irqsave(&irq->lock, flags);
+			interrupt_set_mask(irq, snapshots[i].int_reg_bit, false);
+			spin_unlock_irqrestore(&irq->lock, flags);
+		}
+	}
 
 #ifdef LWIS_INTERRUPT_DEBUG
 	/* Make sure the number of interrupts triggered matches the number of
@@ -510,9 +537,14 @@ static int lwis_interrupt_handle_aggregation(struct lwis_interrupt *irq, uint64_
 
 	list_for_each(p, &irq->leaf_nodes) {
 		leaf = list_entry(p, struct lwis_interrupt_leaf_node, node);
+		if (leaf->int_reg_bit >= 64)
+			continue;
 		/* Check if this leaf has signal */
 		if ((source_value >> leaf->int_reg_bit) & 0x1) {
 			for (i = 0; i < leaf->count; ++i) {
+				unsigned long leaf_flags;
+				bool has_enabled;
+
 				leaf_irq_index = leaf->leaf_irq_indexes[i];
 				if (leaf_irq_index < 0 || leaf_irq_index >= lwis_dev->irqs->count) {
 					dev_err(lwis_dev->dev,
@@ -530,7 +562,10 @@ static int lwis_interrupt_handle_aggregation(struct lwis_interrupt *irq, uint64_
 				}
 
 				/* Call the leaf-level handler if there's any event enabled */
-				if (!list_empty(&leaf_irq->enabled_event_infos))
+				spin_lock_irqsave(&leaf_irq->lock, leaf_flags);
+				has_enabled = !list_empty(&leaf_irq->enabled_event_infos);
+				spin_unlock_irqrestore(&leaf_irq->lock, leaf_flags);
+				if (has_enabled)
 					lwis_interrupt_regular_isr(leaf_irq->irq, leaf_irq);
 			}
 			/* Clear this leaf */
@@ -573,18 +608,28 @@ error:
 
 static irqreturn_t lwis_interrupt_gpios_event_isr(int irq_number, void *data)
 {
+	int64_t event_ids[LWIS_IRQ_EVENT_SNAPSHOT_MAX];
 	unsigned long flags;
 	struct lwis_interrupt *irq = (struct lwis_interrupt *)data;
 	struct lwis_single_event_info *event;
 	struct list_head *p;
+	size_t count = 0;
+	size_t i;
 
 	spin_lock_irqsave(&irq->lock, flags);
 	list_for_each(p, &irq->enabled_event_infos) {
+		if (count >= ARRAY_SIZE(event_ids)) {
+			dev_warn_ratelimited(irq->lwis_dev->dev,
+					     "GPIO IRQ(%s) snapshot limit reached\n", irq->name);
+			break;
+		}
 		event = list_entry(p, struct lwis_single_event_info, node_enabled);
-		/* Emit the event */
-		lwis_device_event_emit(irq->lwis_dev, event->event_id, NULL, 0);
+		event_ids[count++] = event->event_id;
 	}
 	spin_unlock_irqrestore(&irq->lock, flags);
+
+	for (i = 0; i < count; ++i)
+		lwis_device_event_emit(irq->lwis_dev, event_ids[i], NULL, 0);
 
 	return IRQ_HANDLED;
 }
