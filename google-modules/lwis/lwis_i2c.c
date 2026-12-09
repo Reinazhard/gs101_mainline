@@ -53,7 +53,7 @@ static int perform_read_transfer(struct i2c_client *client, struct i2c_msg *msg,
 	ret = i2c_transfer(client->adapter, msg, num_msg);
 	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
 				 msg[0].len + msg[1].len + num_msg * I2C_TARGET_ADDR_BYTES);
-	return (ret == num_msg) ? 0 : ret;
+	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
 
 static int perform_write_transfer(struct i2c_client *client, struct i2c_msg *msg, uint64_t offset,
@@ -75,12 +75,12 @@ static int perform_write_transfer(struct i2c_client *client, struct i2c_msg *msg
 	ret = i2c_transfer(client->adapter, msg, num_msg);
 	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
 				 msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
-	return (ret == num_msg) ? 0 : ret;
+	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
 
 static int perform_write_batch_transfer(struct i2c_client *client, struct i2c_msg *msg,
 					uint64_t offset, int offset_size_bytes,
-					int value_size_bytes, uint8_t *value_buf,
+					size_t value_size_bytes, const uint8_t *value_buf,
 					struct lwis_device *lwis_dev)
 {
 	int ret = 0;
@@ -99,7 +99,7 @@ static int perform_write_batch_transfer(struct i2c_client *client, struct i2c_ms
 	ret = i2c_transfer(client->adapter, msg, num_msg);
 	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
 				 msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
-	return (ret == num_msg) ? 0 : ret;
+	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
 
 int lwis_i2c_set_state(struct lwis_i2c_device *i2c, const char *state_str)
@@ -117,8 +117,10 @@ int lwis_i2c_set_state(struct lwis_i2c_device *i2c, const char *state_str)
 
 	state = pinctrl_lookup_state(i2c->state_pinctrl, state_str);
 	if (IS_ERR_OR_NULL(state)) {
-		dev_err(i2c->base_dev.dev, "State %s not found (%ld)\n", state_str, PTR_ERR(state));
-		return PTR_ERR(state);
+		long err = state ? PTR_ERR(state) : -ENODEV;
+
+		dev_err(i2c->base_dev.dev, "State %s not found (%ld)\n", state_str, err);
+		return err;
 	}
 
 	ret = pinctrl_select_state(i2c->state_pinctrl, state);
@@ -133,8 +135,8 @@ int lwis_i2c_set_state(struct lwis_i2c_device *i2c, const char *state_str)
 static int i2c_read(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t *value)
 {
 	int ret = 0;
-	u8 *wbuf;
-	u8 *rbuf;
+	u8 wbuf[MAX_OFFSET_BITS / BITS_PER_BYTE];
+	u8 rbuf[MAX_DATA_BITS / BITS_PER_BYTE] = {};
 	struct i2c_client *client;
 	struct i2c_msg msg[2];
 	unsigned int offset_bits;
@@ -162,16 +164,6 @@ static int i2c_read(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t *valu
 		return -EINVAL;
 	}
 
-	wbuf = kmalloc(offset_bytes, GFP_KERNEL);
-	if (!wbuf)
-		return -ENOMEM;
-
-	rbuf = kmalloc(value_bytes, GFP_KERNEL);
-	if (!rbuf) {
-		ret = -ENOMEM;
-		goto error_rbuf_alloc;
-	}
-
 	msg[0].addr = client->addr;
 	msg[0].flags = 0;
 	msg[0].len = offset_bytes;
@@ -183,34 +175,26 @@ static int i2c_read(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t *valu
 	msg[1].buf = rbuf;
 
 	ret = perform_read_transfer(client, msg, offset, offset_bytes, &i2c->base_dev);
-
 	if (ret) {
 		dev_err(i2c->base_dev.dev, "I2C Read failed: Offset 0x%llx (%d)\n", offset, ret);
-		goto error_transfer;
+		return ret;
 	}
 
 	*value = lwis_be_buf_to_value(rbuf, value_bytes);
-
-error_transfer:
-	kfree(rbuf);
-error_rbuf_alloc:
-	kfree(wbuf);
-
-	return ret;
+	return 0;
 }
 
 static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t value)
 {
 	int ret;
-	u8 buf_onstack[SZ_8] __aligned(sizeof(long));
-	u8 *buf;
+	u8 buf[(MAX_OFFSET_BITS + MAX_DATA_BITS) / BITS_PER_BYTE];
 	struct i2c_client *client;
 	struct i2c_msg msg;
 	unsigned int offset_bits;
 	unsigned int value_bits;
 	unsigned int offset_bytes;
 	unsigned int value_bytes;
-	int msg_bytes;
+	unsigned int msg_bytes;
 
 	if (!i2c || !i2c->client) {
 		pr_err("Cannot find i2c instance\n");
@@ -238,14 +222,6 @@ static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t valu
 	}
 
 	msg_bytes = offset_bytes + value_bytes;
-	if (msg_bytes <= sizeof(buf_onstack)) {
-		buf = buf_onstack;
-	} else {
-		buf = kmalloc(msg_bytes, GFP_KERNEL);
-		if (!buf)
-			return -ENOMEM;
-	}
-
 	msg.addr = client->addr;
 	msg.flags = 0;
 	msg.buf = buf;
@@ -259,17 +235,14 @@ static int i2c_write(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t valu
 			offset, value, ret);
 	}
 
-	if (buf != buf_onstack)
-		kfree(buf);
-
 	return ret;
 }
 
 static int i2c_read_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, uint8_t *read_buf,
-			  int read_buf_size)
+			  size_t read_buf_size)
 {
 	int ret = 0;
-	uint8_t *wbuf;
+	u8 wbuf[MAX_OFFSET_BITS / BITS_PER_BYTE];
 	struct i2c_client *client;
 	struct i2c_msg msg[2];
 	unsigned int offset_bits;
@@ -288,9 +261,10 @@ static int i2c_read_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, ui
 		return -EINVAL;
 	}
 
-	wbuf = kmalloc(offset_bytes, GFP_KERNEL);
-	if (!wbuf)
-		return -ENOMEM;
+	if (!read_buf || read_buf_size == 0 || read_buf_size > U16_MAX) {
+		dev_err(i2c->base_dev.dev, "Invalid read batch size %zu\n", read_buf_size);
+		return -EINVAL;
+	}
 
 	msg[0].addr = client->addr;
 	msg[0].flags = 0;
@@ -309,20 +283,20 @@ static int i2c_read_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, ui
 			start_offset, ret);
 	}
 
-	kfree(wbuf);
 	return ret;
 }
 
-static int i2c_write_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, uint8_t *write_buf,
-			   int write_buf_size)
+static int i2c_write_batch(struct lwis_i2c_device *i2c, uint64_t start_offset,
+			   const uint8_t *write_buf, size_t write_buf_size)
 {
 	int ret;
-	uint8_t *buf;
+	u8 stack_buf[SZ_64];
+	u8 *buf;
 	struct i2c_client *client;
 	struct i2c_msg msg;
 	unsigned int offset_bits;
 	unsigned int offset_bytes;
-	int msg_bytes;
+	size_t msg_bytes;
 
 	if (!i2c || !i2c->client) {
 		pr_err("Cannot find i2c instance\n");
@@ -342,10 +316,19 @@ static int i2c_write_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, u
 		return -EINVAL;
 	}
 
+	if (!write_buf || write_buf_size == 0 || write_buf_size > U16_MAX - offset_bytes) {
+		dev_err(i2c->base_dev.dev, "Invalid write batch size %zu\n", write_buf_size);
+		return -EINVAL;
+	}
+
 	msg_bytes = offset_bytes + write_buf_size;
-	buf = kmalloc(msg_bytes, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	if (msg_bytes <= sizeof(stack_buf)) {
+		buf = stack_buf;
+	} else {
+		buf = kmalloc(msg_bytes, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+	}
 
 	msg.addr = client->addr;
 	msg.flags = 0;
@@ -360,7 +343,8 @@ static int i2c_write_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, u
 			start_offset, ret);
 	}
 
-	kfree(buf);
+	if (buf != stack_buf)
+		kfree(buf);
 
 	return ret;
 }
@@ -369,6 +353,9 @@ int lwis_i2c_io_entry_rw(struct lwis_i2c_device *i2c, struct lwis_io_entry *entr
 {
 	int ret;
 	uint64_t reg_value;
+
+	if (!i2c)
+		return -ENODEV;
 
 	if (!entry) {
 		dev_err(i2c->base_dev.dev, "IO entry is NULL.\n");
