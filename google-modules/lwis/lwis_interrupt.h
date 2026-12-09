@@ -38,6 +38,8 @@ struct lwis_interrupt_leaf_node {
 
 struct lwis_interrupt {
 	int irq;
+	/* True if request_irq() succeeded for this entry */
+	bool irq_registered;
 	/* IRQ name */
 	char name[IRQ_FULL_NAME_LENGTH];
 	/* Full name consists of both device and irq name */

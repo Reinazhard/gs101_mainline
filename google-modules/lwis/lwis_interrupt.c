@@ -57,11 +57,11 @@ struct lwis_interrupt_list *lwis_interrupt_list_alloc(struct lwis_device *lwis_d
 	if (count <= 0)
 		return ERR_PTR(-EINVAL);
 
-	list = kmalloc(sizeof(struct lwis_interrupt_list), GFP_KERNEL);
+	list = kzalloc_obj(*list, GFP_KERNEL);
 	if (!list)
 		return ERR_PTR(-ENOMEM);
 
-	list->irq = kmalloc_array(count, sizeof(struct lwis_interrupt), GFP_KERNEL);
+	list->irq = kcalloc(count, sizeof(*list->irq), GFP_KERNEL);
 	if (!list->irq) {
 		kfree(list);
 		return ERR_PTR(-ENOMEM);
@@ -70,10 +70,30 @@ struct lwis_interrupt_list *lwis_interrupt_list_alloc(struct lwis_device *lwis_d
 	list->count = count;
 	list->lwis_dev = lwis_dev;
 
-	for (int i = 0; i < count; i++)
+	for (int i = 0; i < count; i++) {
 		spin_lock_init(&list->irq[i].lock);
+		hash_init(list->irq[i].event_infos);
+		INIT_LIST_HEAD(&list->irq[i].enabled_event_infos);
+		INIT_LIST_HEAD(&list->irq[i].leaf_nodes);
+	}
 
 	return list;
+}
+
+static void lwis_interrupt_free_events(struct lwis_interrupt *irq)
+{
+	struct lwis_single_event_info *event;
+	struct hlist_node *tmp;
+	int bkt;
+
+	if (!irq)
+		return;
+
+	hash_for_each_safe(irq->event_infos, bkt, tmp, event, node) {
+		list_del_init(&event->node_enabled);
+		hash_del(&event->node);
+		kfree(event);
+	}
 }
 
 void lwis_interrupt_free_leaves(struct lwis_interrupt *irq)
@@ -108,13 +128,24 @@ void lwis_interrupt_list_free(struct lwis_interrupt_list *list)
 	}
 
 	for (i = 0; i < list->count; ++i) {
+		/*
+		 * Free the Linux IRQ outside irq->lock because free_irq() waits
+		 * for any in-flight ISR on synchronize_irq(), which takes the
+		 * same lock.
+		 */
+		if (list->irq[i].irq_registered) {
+			irq_set_affinity_and_hint(list->irq[i].irq, NULL);
+			free_irq(list->irq[i].irq, &list->irq[i]);
+			list->irq[i].irq_registered = false;
+			list->irq[i].irq = 0;
+		}
 		spin_lock_irqsave(&list->irq[i].lock, flags);
 		lwis_interrupt_free_leaves(&list->irq[i]);
-		irq_set_affinity_and_hint(list->irq[i].irq, NULL);
-		free_irq(list->irq[i].irq, &list->irq[i]);
+		lwis_interrupt_free_events(&list->irq[i]);
 		spin_unlock_irqrestore(&list->irq[i].lock, flags);
 	}
 	kfree(list->irq);
+	kfree(list);
 }
 
 int lwis_interrupt_init(struct lwis_interrupt_list *list, int index, char *name)
@@ -122,8 +153,6 @@ int lwis_interrupt_init(struct lwis_interrupt_list *list, int index, char *name)
 	if (!list || index < 0 || index >= list->count)
 		return -EINVAL;
 
-	/* Initialize the spinlock */
-	spin_lock_init(&list->irq[index].lock);
 	strscpy(list->irq[index].name, name, IRQ_FULL_NAME_LENGTH);
 	snprintf(list->irq[index].full_name, IRQ_FULL_NAME_LENGTH, "lwis-%s:%s",
 		 list->lwis_dev->name, name);
@@ -138,28 +167,22 @@ int lwis_interrupt_get(struct lwis_interrupt_list *list, int index,
 	int irq;
 	int ret = 0;
 	unsigned long flags;
+	irq_handler_t handler;
+
+	if (!list || index < 0 || index >= list->count)
+		return -EINVAL;
+
+	if (list->irq[index].irq_type == AGGREGATE_INTERRUPT)
+		handler = lwis_interrupt_aggregate_isr;
+	else if (list->irq[index].irq_type == REGULAR_INTERRUPT)
+		handler = lwis_interrupt_regular_isr;
+	else
+		return -EINVAL;
 
 	irq = platform_get_irq(plat_dev, index);
 	if (irq <= 0) {
 		pr_err("Error retrieving interrupt %s at %d\n", list->irq[index].full_name, index);
 		return -EINVAL;
-	}
-
-	if (list->irq[index].irq_type == AGGREGATE_INTERRUPT) {
-		ret = request_irq(irq, lwis_interrupt_aggregate_isr, IRQF_SHARED,
-				  list->irq[index].full_name, &list->irq[index]);
-	} else if (list->irq[index].irq_type == REGULAR_INTERRUPT) {
-		ret = request_irq(irq, lwis_interrupt_regular_isr, IRQF_SHARED,
-				  list->irq[index].full_name, &list->irq[index]);
-	}
-	if (ret) {
-		dev_err(list->lwis_dev->dev, "Failed to request IRQ %d\n", irq);
-		return ret;
-	}
-
-	if (lwis_plaform_set_default_irq_affinity(irq) != 0) {
-		dev_warn(list->lwis_dev->dev, "Interrupt %s cannot set affinity.\n",
-			 list->irq[index].full_name);
 	}
 
 	spin_lock_irqsave(&list->irq[index].lock, flags);
@@ -168,6 +191,21 @@ int lwis_interrupt_get(struct lwis_interrupt_list *list, int index,
 	list->irq[index].is_set_reg_bit = false;
 	list->irq[index].mask_value = 0;
 	spin_unlock_irqrestore(&list->irq[index].lock, flags);
+
+	ret = request_irq(irq, handler, IRQF_SHARED, list->irq[index].full_name, &list->irq[index]);
+	if (ret) {
+		dev_err(list->lwis_dev->dev, "Failed to request IRQ %d\n", irq);
+		spin_lock_irqsave(&list->irq[index].lock, flags);
+		list->irq[index].irq = 0;
+		spin_unlock_irqrestore(&list->irq[index].lock, flags);
+		return ret;
+	}
+	list->irq[index].irq_registered = true;
+
+	if (lwis_plaform_set_default_irq_affinity(irq) != 0) {
+		dev_warn(list->lwis_dev->dev, "Interrupt %s cannot set affinity.\n",
+			 list->irq[index].full_name);
+	}
 
 	return 0;
 }
@@ -180,8 +218,6 @@ int lwis_interrupt_get_gpio_irq(struct lwis_interrupt_list *list, int index, cha
 	if (!list || index < 0 || index >= list->count || gpio_irq <= 0)
 		return -EINVAL;
 
-	/* Initialize the spinlock */
-	spin_lock_init(&list->irq[index].lock);
 	list->irq[index].irq = gpio_irq;
 	strscpy(list->irq[index].name, name, IRQ_FULL_NAME_LENGTH);
 	snprintf(list->irq[index].full_name, IRQ_FULL_NAME_LENGTH, "lwis-%s:%s",
@@ -196,8 +232,10 @@ int lwis_interrupt_get_gpio_irq(struct lwis_interrupt_list *list, int index, cha
 			  &list->irq[index]);
 	if (ret) {
 		dev_err(list->lwis_dev->dev, "Failed to request GPIO IRQ\n");
+		list->irq[index].irq = 0;
 		return ret;
 	}
+	list->irq[index].irq_registered = true;
 
 	if (lwis_plaform_set_default_irq_affinity(list->irq[index].irq) != 0) {
 		dev_warn(list->lwis_dev->dev, "Interrupt %s cannot set affinity.\n",
@@ -544,6 +582,9 @@ void lwis_interrupt_set_basic_info(struct lwis_interrupt_list *list, int index,
 {
 	unsigned long flags;
 
+	if (!list || index < 0 || index >= list->count)
+		return;
+
 	/* Protect the structure */
 	spin_lock_irqsave(&list->irq[index].lock, flags);
 	/* Set the fields */
@@ -555,12 +596,6 @@ void lwis_interrupt_set_basic_info(struct lwis_interrupt_list *list, int index,
 	list->irq[index].mask_toggled = mask_toggled;
 	list->irq[index].irq_reg_access_size = irq_reg_access_size;
 	list->irq[index].irq_type = irq_type;
-	/* Empty hash table for event infos */
-	hash_init(list->irq[index].event_infos);
-	/* Initialize an empty list for enabled events */
-	INIT_LIST_HEAD(&list->irq[index].enabled_event_infos);
-	/* Initialize an empty list for leaf nodes */
-	INIT_LIST_HEAD(&list->irq[index].leaf_nodes);
 	spin_unlock_irqrestore(&list->irq[index].lock, flags);
 }
 
@@ -573,6 +608,9 @@ int lwis_interrupt_set_event_info(struct lwis_interrupt_list *list, int index, i
 	unsigned long flags;
 	bool is_critical = false;
 
+	if (!list || index < 0 || index >= list->count)
+		return -EINVAL;
+
 	if (int_reg_bits_num != irq_events_num) {
 		pr_err("reg bits num != irq event num.\n");
 		return -EINVAL;
@@ -580,8 +618,8 @@ int lwis_interrupt_set_event_info(struct lwis_interrupt_list *list, int index, i
 
 	/* Build the hash table of events we can emit */
 	for (i = 0; i < irq_events_num; i++) {
-		struct lwis_single_event_info *new_event =
-			kzalloc(sizeof(struct lwis_single_event_info), GFP_KERNEL);
+		struct lwis_single_event_info *new_event = kzalloc_obj(*new_event, GFP_KERNEL);
+
 		if (!new_event)
 			return -ENOMEM;
 
@@ -599,9 +637,16 @@ int lwis_interrupt_set_event_info(struct lwis_interrupt_list *list, int index, i
 		/* Grab the device state outside of the spinlock */
 		new_event->state =
 			lwis_device_event_state_find_or_create(list->lwis_dev, irq_events[i]);
+		if (IS_ERR_OR_NULL(new_event->state)) {
+			int err = new_event->state ? PTR_ERR(new_event->state) : -ENOMEM;
+
+			kfree(new_event);
+			return err;
+		}
 		new_event->event_id = irq_events[i];
 		new_event->int_reg_bit = int_reg_bits[i];
 		new_event->is_critical = is_critical;
+		INIT_LIST_HEAD(&new_event->node_enabled);
 
 		spin_lock_irqsave(&list->irq[index].lock, flags);
 		/* Check for duplicate events */
@@ -636,8 +681,11 @@ int lwis_interrupt_add_leaf(struct lwis_interrupt_list *list, int index, uint32_
 	struct lwis_interrupt_leaf_node *new_leaf_node;
 	unsigned long flags;
 
-	new_leaf_node = kmalloc(sizeof(struct lwis_interrupt_leaf_node), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(new_leaf_node))
+	if (!list || index < 0 || index >= list->count)
+		return -EINVAL;
+
+	new_leaf_node = kmalloc_obj(*new_leaf_node, GFP_KERNEL);
+	if (!new_leaf_node)
 		return -ENOMEM;
 
 	new_leaf_node->int_reg_bit = int_reg_bit;
@@ -655,17 +703,12 @@ int lwis_interrupt_set_gpios_event_info(struct lwis_interrupt_list *list, int in
 	unsigned long flags;
 	struct lwis_single_event_info *new_event;
 
-	/* Protect the structure */
-	spin_lock_irqsave(&list->irq[index].lock, flags);
-	/* Empty hash table for event infos */
-	hash_init(list->irq[index].event_infos);
-	/* Initialize an empty list for enabled events */
-	INIT_LIST_HEAD(&list->irq[index].enabled_event_infos);
-	spin_unlock_irqrestore(&list->irq[index].lock, flags);
+	if (!list || index < 0 || index >= list->count)
+		return -EINVAL;
 
 	/* Build the hash table of events we can emit */
 
-	new_event = kzalloc(sizeof(struct lwis_single_event_info), GFP_KERNEL);
+	new_event = kzalloc_obj(*new_event, GFP_KERNEL);
 	if (!new_event)
 		return -ENOMEM;
 
@@ -673,7 +716,14 @@ int lwis_interrupt_set_gpios_event_info(struct lwis_interrupt_list *list, int in
 	irq_event |= (int64_t)(list->lwis_dev->id & 0xFFFF) << 32;
 	/* Grab the device state outside of the spinlock */
 	new_event->state = lwis_device_event_state_find_or_create(list->lwis_dev, irq_event);
+	if (IS_ERR_OR_NULL(new_event->state)) {
+		int err = new_event->state ? PTR_ERR(new_event->state) : -ENOMEM;
+
+		kfree(new_event);
+		return err;
+	}
 	new_event->event_id = irq_event;
+	INIT_LIST_HEAD(&new_event->node_enabled);
 
 	spin_lock_irqsave(&list->irq[index].lock, flags);
 	/* Check for duplicate events */
