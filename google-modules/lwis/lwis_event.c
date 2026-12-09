@@ -450,40 +450,60 @@ int lwis_client_event_control_set(struct lwis_client *lwis_client,
 		return -ENOENT;
 	}
 	old_flags = state->event_control.flags;
+	if (old_flags == new_flags) {
+		spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+
+	ret = check_event_control_flags(lwis_client, control->event_id, old_flags, new_flags);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&lwis_client->event_lock, flags);
+	state = client_event_state_find_locked(lwis_client, control->event_id);
+	if (IS_ERR_OR_NULL(state)) {
+		spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+		return -ENOENT;
+	}
 	state->event_control.flags = new_flags;
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
 
-	if (old_flags != new_flags) {
-		ret = check_event_control_flags(lwis_client, control->event_id, old_flags,
-						new_flags);
-		if (ret)
-			return ret;
+	ret = lwis_device_event_flags_updated(lwis_client->lwis_dev, control->event_id, old_flags,
+					      new_flags);
+	if (ret) {
+		dev_err(lwis_client->lwis_dev->dev, "Updating device flags failed: %d\n", ret);
+		goto err_restore_flags;
+	}
 
-		ret = lwis_device_event_flags_updated(lwis_client->lwis_dev, control->event_id,
-						      old_flags, new_flags);
-		if (ret) {
-			dev_err(lwis_client->lwis_dev->dev, "Updating device flags failed: %d\n",
-				ret);
-			return ret;
-		}
-
-		if (EVENT_OWNER_DEVICE_ID(control->event_id) != lwis_client->lwis_dev->id) {
-			if (new_flags != 0) {
-				ret = client_event_subscribe(lwis_client, control->event_id);
-				if (ret) {
-					dev_err(lwis_client->lwis_dev->dev,
-						"Subscribe event failed: %d\n", ret);
-				}
-			} else {
-				ret = client_event_unsubscribe(lwis_client, control->event_id);
-				if (ret) {
-					dev_err(lwis_client->lwis_dev->dev,
-						"UnSubscribe event failed: %d\n", ret);
-				}
+	if (EVENT_OWNER_DEVICE_ID(control->event_id) != lwis_client->lwis_dev->id) {
+		if (new_flags != 0) {
+			ret = client_event_subscribe(lwis_client, control->event_id);
+			if (ret) {
+				dev_err(lwis_client->lwis_dev->dev,
+					"Subscribe event failed: %d\n", ret);
+				lwis_device_event_flags_updated(lwis_client->lwis_dev,
+								control->event_id, new_flags,
+								old_flags);
+				goto err_restore_flags;
+			}
+		} else {
+			ret = client_event_unsubscribe(lwis_client, control->event_id);
+			if (ret) {
+				dev_err(lwis_client->lwis_dev->dev,
+					"UnSubscribe event failed: %d\n", ret);
 			}
 		}
 	}
 
+	return ret;
+
+err_restore_flags:
+	spin_lock_irqsave(&lwis_client->event_lock, flags);
+	state = client_event_state_find_locked(lwis_client, control->event_id);
+	if (!IS_ERR_OR_NULL(state))
+		state->event_control.flags = old_flags;
+	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
 	return ret;
 }
 
@@ -775,6 +795,7 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 	struct lwis_device_event_state *state;
 	int ret = 0;
 	bool call_enable_cb = false, event_enabled = false;
+	bool old_irq_enabled, new_irq_enabled;
 	/* Flags for irqsave */
 	unsigned long flags;
 	/* Find our state */
@@ -782,26 +803,27 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 	/* Could not find or create one */
 	if (IS_ERR_OR_NULL(state)) {
 		dev_err(lwis_dev->dev, "Could not find or create device event state\n");
-		return PTR_ERR(state);
+		return state ? PTR_ERR(state) : -ENOMEM;
 	}
+
+	old_irq_enabled = !!(old_flags & (LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE |
+					  LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE));
+	new_irq_enabled = !!(new_flags & (LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE |
+					  LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE));
+
 	/* Disable IRQs and lock the lock */
 	spin_lock_irqsave(&lwis_dev->lock, flags);
 	/* Are we turning on the event? */
-	if ((!(old_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE) ||
-	     !(old_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE)) &&
-	    ((new_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE) ||
-	     (new_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE))) {
+	if (!old_irq_enabled && new_irq_enabled) {
 		state->enable_counter++;
 		event_enabled = true;
 		call_enable_cb = (state->enable_counter == 1);
-
-	} else if (((old_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE) ||
-		    (old_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE)) &&
-		   (!(new_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE) ||
-		    !(new_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE))) {
-		state->enable_counter--;
-		event_enabled = false;
-		call_enable_cb = (state->enable_counter == 0);
+	} else if (old_irq_enabled && !new_irq_enabled) {
+		if (state->enable_counter > 0) {
+			state->enable_counter--;
+			event_enabled = false;
+			call_enable_cb = (state->enable_counter == 0);
+		}
 	}
 	/* Restore the lock */
 	spin_unlock_irqrestore(&lwis_dev->lock, flags);
@@ -812,6 +834,15 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 		if (ret) {
 			dev_err(lwis_dev->dev, "Failed to %s event: 0x%llx (err:%d)\n",
 				event_enabled ? "enable" : "disable", event_id, ret);
+			spin_lock_irqsave(&lwis_dev->lock, flags);
+			state = device_event_state_find_locked(lwis_dev, event_id);
+			if (state) {
+				if (event_enabled && state->enable_counter > 0)
+					state->enable_counter--;
+				else if (!event_enabled)
+					state->enable_counter++;
+			}
+			spin_unlock_irqrestore(&lwis_dev->lock, flags);
 			return ret;
 		}
 

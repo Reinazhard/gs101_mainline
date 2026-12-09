@@ -177,7 +177,9 @@ static void cleanup_client(struct lwis_client *lwis_client)
 {
 	mutex_lock(&lwis_client->lock);
 	/* Clear event states for this client */
+	mutex_lock(&lwis_client->lwis_dev->interclient_lock);
 	lwis_client_event_states_clear(lwis_client);
+	mutex_unlock(&lwis_client->lwis_dev->interclient_lock);
 
 	/* Clear the event queues */
 	lwis_client_event_queue_clear(lwis_client);

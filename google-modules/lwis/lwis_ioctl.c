@@ -1240,16 +1240,19 @@ static int cmd_event_control_set(struct lwis_client *lwis_client, struct lwis_cm
 		goto exit;
 	}
 
+	mutex_lock(&lwis_client->lock);
+	mutex_lock(&lwis_dev->interclient_lock);
 	for (i = 0; i < k_msg.list.num_event_controls; i++) {
 		ret = lwis_client_event_control_set(lwis_client, &k_event_controls[i]);
 		if (ret) {
 			dev_err(lwis_dev->dev, "Failed to apply event control 0x%llx\n",
 				k_event_controls[i].event_id);
-			goto exit;
+			if (i > 0 && lwis_dev->irqs)
+				lwis_interrupt_write_combined_mask_value(lwis_dev->irqs);
+			goto exit_locked;
 		}
 	}
 
-	mutex_lock(&lwis_dev->interclient_lock);
 	if (lwis_dev->irqs) {
 		ret = lwis_interrupt_write_combined_mask_value(lwis_dev->irqs);
 		if (ret) {
@@ -1259,6 +1262,7 @@ static int cmd_event_control_set(struct lwis_client *lwis_client, struct lwis_cm
 	}
 exit_locked:
 	mutex_unlock(&lwis_dev->interclient_lock);
+	mutex_unlock(&lwis_client->lock);
 exit:
 	kfree(k_event_controls);
 	header->ret_code = ret;
