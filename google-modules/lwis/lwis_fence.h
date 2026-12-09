@@ -14,8 +14,6 @@
 
 #include "lwis_device.h"
 
-#define LWIS_CLIENTS_HASH_BITS 8
-
 extern bool lwis_fence_debug;
 #define lwis_debug_info(fmt, ...)                                                                  \
 	({                                                                                         \
@@ -131,4 +129,4 @@ void lwis_pending_fences_move_all(struct lwis_device *lwis_device,
 				  struct lwis_transaction *transaction,
 				  struct list_head *pending_fences, int error_code);
 
-#endif /* LWIS_IOCTL_H_ */
+#endif /* LWIS_FENCE_H_ */

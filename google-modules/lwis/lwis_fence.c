@@ -215,9 +215,12 @@ static void lwis_dma_fence_release(struct dma_fence *fence)
 {
 	struct lwis_fence *lwis_fence = container_of(fence, struct lwis_fence, dma_fence);
 
-	lwis_debug_dev_info(lwis_fence->lwis_top_dev->dev, "Releasing lwis_fence %p", lwis_fence);
+	BUILD_BUG_ON(offsetof(struct lwis_fence, dma_fence) != 0);
+	if (lwis_fence->lwis_top_dev)
+		lwis_debug_dev_info(lwis_fence->lwis_top_dev->dev, "Releasing lwis_fence %p",
+				    lwis_fence);
 
-	kfree(lwis_fence);
+	dma_fence_free(fence);
 }
 
 static struct dma_fence_ops lwis_fence_dma_fence_ops = {
@@ -233,16 +236,18 @@ static struct lwis_fence *fence_create(struct lwis_device *lwis_dev)
 	struct lwis_fence *new_fence;
 
 	/* Allocate a new instance of lwis_fence struct */
-	new_fence = kmalloc(sizeof(struct lwis_fence), GFP_KERNEL);
+	new_fence = kzalloc(sizeof(struct lwis_fence), GFP_KERNEL);
 	if (!new_fence)
 		return ERR_PTR(-ENOMEM);
+
+	spin_lock_init(&new_fence->lock);
+	init_waitqueue_head(&new_fence->status_wait_queue);
+	new_fence->lwis_top_dev = lwis_dev->top_dev;
 
 	/* Init DMA fence */
 	dma_fence_init64(&new_fence->dma_fence, &lwis_fence_dma_fence_ops, &new_fence->lock,
 			 dma_fence_context_alloc(1), atomic64_inc_return(&dma_fence_sequence));
 
-	new_fence->lwis_top_dev = lwis_dev->top_dev;
-	spin_lock_init(&new_fence->lock);
 	return new_fence;
 }
 
@@ -255,7 +260,7 @@ static const struct file_operations fence_file_ops = {
 struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
 {
 	struct lwis_fence *new_fence;
-	struct sync_file *sync_file;
+	struct sync_file *sync_file = NULL;
 	int fd, signal_fd;
 	int ret;
 
@@ -267,6 +272,8 @@ struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
 			.signal_fd = -1,
 		};
 	}
+
+	new_fence->legacy_lwis_fence = false;
 
 	/* Open DMA fence fd for the new fence */
 	ret = get_unused_fd_flags(O_CLOEXEC);
@@ -283,14 +290,13 @@ struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
 	/* Open LWIS fd for the new fence */
 	ret = anon_inode_getfd("lwis_fence_file", &fence_file_ops, new_fence, O_RDWR | O_CLOEXEC);
 	if (ret < 0)
-		goto error_put_fd;
+		goto error_put_sync_file;
 
 	signal_fd = ret;
 
 	/* We install the sync_file only after we know there won't be errors. */
 	fd_install(fd, sync_file->file);
 
-	new_fence->legacy_lwis_fence = false;
 	lwis_debug_dev_info(lwis_dev->dev, "new lwis_fence=%p created fd=%d signal_fd=%d",
 			    new_fence, fd, signal_fd);
 	return (struct lwis_fence_fds){
@@ -299,10 +305,12 @@ struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
 		.signal_fd = signal_fd,
 	};
 
+error_put_sync_file:
+	fput(sync_file->file);
 error_put_fd:
 	put_unused_fd(fd);
 error:
-	kfree(new_fence);
+	dma_fence_put(&new_fence->dma_fence);
 	dev_err(lwis_dev->dev, "Failed to create a new file instance for lwis_fence\n");
 	return (struct lwis_fence_fds){
 		.error = ret,
@@ -333,11 +341,13 @@ struct lwis_fence_fds lwis_fence_legacy_create(struct lwis_device *lwis_dev)
 		};
 	}
 
+	new_fence->legacy_lwis_fence = true;
+
 	/* Open a new fd for the new fence */
 	fd_or_err = anon_inode_getfd("lwis_fence_file", &fence_file_ops_legacy, new_fence,
 				     O_RDWR | O_CLOEXEC);
 	if (fd_or_err < 0) {
-		kfree(new_fence);
+		dma_fence_put(&new_fence->dma_fence);
 		dev_err(lwis_dev->dev, "Failed to create a new file instance for lwis_fence\n");
 		return (struct lwis_fence_fds){
 			.error = fd_or_err,
@@ -345,9 +355,6 @@ struct lwis_fence_fds lwis_fence_legacy_create(struct lwis_device *lwis_dev)
 			.signal_fd = -1,
 		};
 	}
-
-	new_fence->legacy_lwis_fence = true;
-	init_waitqueue_head(&new_fence->status_wait_queue);
 
 	lwis_debug_dev_info(lwis_dev->dev, "legacy lwis_fence created new LWIS fence fd: %d",
 			    fd_or_err);
@@ -669,12 +676,15 @@ int lwis_parse_trigger_condition(struct lwis_client *client, struct lwis_transac
 int lwis_initialize_transaction_fences(struct lwis_client *client,
 				       struct lwis_transaction *transaction)
 {
-	struct lwis_transaction_info *info = &transaction->info;
-	struct lwis_device *lwis_dev = client->lwis_dev;
+	struct lwis_transaction_info *info;
+	struct lwis_device *lwis_dev;
 	int i;
 
 	if (!transaction || !client)
 		return -EINVAL;
+
+	info = &transaction->info;
+	lwis_dev = client->lwis_dev;
 
 	if (info->trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
 		dev_err(lwis_dev->dev,
