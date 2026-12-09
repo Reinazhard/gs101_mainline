@@ -1569,7 +1569,8 @@ static int cmd_transaction_cancel(struct lwis_client *client, struct lwis_cmd_pk
 
 static int construct_periodic_io_from_cmd(struct lwis_client *client,
 					  struct lwis_cmd_periodic_io_info __user *u_msg,
-					  struct lwis_periodic_io **periodic_io)
+					  struct lwis_periodic_io **periodic_io,
+					  struct lwis_io_entry **user_io_entries)
 {
 	int ret = 0;
 	struct lwis_periodic_io *k_periodic_io;
@@ -1587,6 +1588,7 @@ static int construct_periodic_io_from_cmd(struct lwis_client *client,
 	}
 
 	memcpy(&k_periodic_io->info, &k_info.info, sizeof(k_periodic_io->info));
+	*user_io_entries = k_info.info.io_entries;
 
 	ret = construct_io_entry(client, k_periodic_io->info.io_entries,
 				 k_periodic_io->info.num_io_entries,
@@ -1613,9 +1615,10 @@ static int cmd_periodic_io_submit(struct lwis_client *client, struct lwis_cmd_pk
 	int ret = 0;
 	struct lwis_cmd_periodic_io_info k_periodic_io_info = { 0 };
 	struct lwis_periodic_io *k_periodic_io = NULL;
+	struct lwis_io_entry *user_io_entries = NULL;
 	struct lwis_device *lwis_dev = client->lwis_dev;
 
-	ret = construct_periodic_io_from_cmd(client, u_msg, &k_periodic_io);
+	ret = construct_periodic_io_from_cmd(client, u_msg, &k_periodic_io, &user_io_entries);
 	if (ret)
 		goto err_exit;
 
@@ -1632,10 +1635,12 @@ static int cmd_periodic_io_submit(struct lwis_client *client, struct lwis_cmd_pk
 	ret = lwis_periodic_io_submit(client, k_periodic_io);
 
 	k_periodic_io_info.info = k_periodic_io->info;
+	/* Restore userspace pointer to avoid leaking kernel heap address. */
+	k_periodic_io_info.info.io_entries = user_io_entries;
 	if (ret) {
 		k_periodic_io_info.info.id = LWIS_ID_INVALID;
 		lwis_periodic_io_free(lwis_dev, k_periodic_io);
-		goto err_exit;
+		goto err_unlock;
 	}
 
 	mutex_unlock(&client->lock);
@@ -1645,8 +1650,9 @@ static int cmd_periodic_io_submit(struct lwis_client *client, struct lwis_cmd_pk
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)&k_periodic_io_info,
 				sizeof(k_periodic_io_info));
 
-err_exit:
+err_unlock:
 	mutex_unlock(&client->lock);
+err_exit:
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
