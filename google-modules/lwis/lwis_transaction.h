@@ -150,8 +150,6 @@ struct cmd_transaction_submit_ops;
 
 int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction *transaction,
 			    void *cmd, struct cmd_transaction_submit_ops *ops);
-int lwis_transaction_replace_locked(struct lwis_client *client,
-				    struct lwis_transaction *transaction);
 
 int lwis_trigger_event_add_weak_transaction(struct lwis_client *client, int64_t transaction_id,
 					    int64_t event_id, int32_t precondition_fence_fd);

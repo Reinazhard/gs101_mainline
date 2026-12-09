@@ -10,18 +10,16 @@
 #include <linux/dma-fence.h>
 #include <linux/err.h>
 #include <linux/list.h>
-#include <linux/err.h>
 #include <linux/sync_file.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/irq_work.h>
 #include <linux/llist.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/preempt.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
-#include <linux/dma-fence.h>
-#include <linux/err.h>
 
 #include "lwis_commands.h"
 #include "lwis_device.h"
@@ -1062,7 +1060,14 @@ static int check_transaction_param_locked(struct lwis_client *client,
 		return -EINVAL;
 	}
 
-	/* Make sure sw events exist in event table. */
+	return 0;
+}
+
+static int prepare_emit_events(struct lwis_client *client, struct lwis_transaction *transaction)
+{
+	struct lwis_transaction_info *info = &transaction->info;
+	struct lwis_device *lwis_dev = client->lwis_dev;
+
 	if (info->emit_success_event_id != LWIS_EVENT_ID_NONE) {
 		if (IS_ERR_OR_NULL(lwis_device_event_state_find_or_create(
 			    lwis_dev, info->emit_success_event_id)) ||
@@ -1129,37 +1134,41 @@ static int attach_prepared_event_trigger_locked(struct lwis_client *client,
 	return 0;
 }
 
-static int prepare_response_locked(struct lwis_client *client, struct lwis_transaction *transaction)
+static int prepare_response(struct lwis_client *client, struct lwis_transaction *transaction)
 {
 	struct lwis_transaction_info *info = &transaction->info;
-	int i;
+	size_t i;
 	size_t resp_size;
+	size_t results_size;
+	size_t io_results_size;
 	size_t read_buf_size = 0;
-	int read_entries = 0;
-	const int reg_value_bytewidth = client->lwis_dev->native_value_bitwidth / 8;
+	size_t read_entries = 0;
+	const size_t reg_value_bytewidth = client->lwis_dev->native_value_bitwidth / 8;
 
 	for (i = 0; i < info->num_io_entries; ++i) {
 		struct lwis_io_entry *entry = &info->io_entries[i];
 
 		if (entry->type == LWIS_IO_ENTRY_READ || entry->type == LWIS_IO_ENTRY_READ_V2) {
-			read_buf_size += reg_value_bytewidth;
+			if (check_add_overflow(read_buf_size, reg_value_bytewidth,
+					       &read_buf_size))
+				return -EOVERFLOW;
 			read_entries++;
 		} else if (entry->type == LWIS_IO_ENTRY_READ_BATCH ||
 			   entry->type == LWIS_IO_ENTRY_READ_BATCH_V2) {
-			read_buf_size += entry->rw_batch.size_in_bytes;
+			if (check_add_overflow(read_buf_size, entry->rw_batch.size_in_bytes,
+					       &read_buf_size))
+				return -EOVERFLOW;
 			read_entries++;
 		}
 	}
 
-	/* Event response payload consists of header, and address and offset pairs. */
-	resp_size = sizeof(struct lwis_transaction_response_header) +
-		    read_entries * sizeof(struct lwis_io_result) + read_buf_size;
-	/*
-	 * Revisit the use of GFP_ATOMIC here. Reason for this to be atomic is
-	 * because this function can be called by transaction_replace while
-	 * holding onto a spinlock.
-	 */
-	transaction->resp = kmalloc(resp_size, GFP_ATOMIC);
+	if (check_mul_overflow(read_entries, sizeof(struct lwis_io_result), &io_results_size) ||
+	    check_add_overflow(io_results_size, read_buf_size, &results_size) ||
+	    check_add_overflow(sizeof(struct lwis_transaction_response_header), results_size,
+			       &resp_size))
+		return -EOVERFLOW;
+
+	transaction->resp = kmalloc(resp_size, GFP_KERNEL);
 	if (!transaction->resp)
 		return -ENOMEM;
 
@@ -1167,8 +1176,7 @@ static int prepare_response_locked(struct lwis_client *client, struct lwis_trans
 	transaction->resp->error_code = 0;
 	transaction->resp->completion_index = 0;
 	transaction->resp->num_entries = read_entries;
-	transaction->resp->results_size_bytes =
-		read_entries * sizeof(struct lwis_io_result) + read_buf_size;
+	transaction->resp->results_size_bytes = results_size;
 	return 0;
 }
 
@@ -1240,6 +1248,14 @@ int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction 
 	int ret;
 	int i;
 
+	ret = prepare_emit_events(client, transaction);
+	if (ret)
+		return ret;
+
+	ret = prepare_response(client, transaction);
+	if (ret)
+		return ret;
+
 	ret = lwis_prepare_transaction_fences_unlocked(client, transaction, &prep);
 	if (ret)
 		return ret;
@@ -1249,10 +1265,7 @@ int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction 
 					     /*is_level_triggered=*/info->is_level_triggered);
 	if (ret)
 		goto err_unlock;
-
-	ret = prepare_response_locked(client, transaction);
-	if (ret)
-		goto err_unlock;
+	transaction->resp->id = info->id;
 
 	if (!lwis_triggered_by_condition(transaction)) {
 		ret = queue_transaction_locked(client, transaction);
