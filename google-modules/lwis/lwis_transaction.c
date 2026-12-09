@@ -1654,6 +1654,8 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
 	hash_for_each_safe(client->transaction_list, i, tmp, it_evt_list, node) {
 		list_for_each_safe(it_tran, it_tran_tmp, &it_evt_list->list) {
 			transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
+			if (transaction->is_weak_transaction)
+				continue;
 			if (transaction->info.id == id) {
 				transaction->resp->error_code = -ECANCELED;
 				return 0;
@@ -1665,7 +1667,12 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
 	hash_for_each_possible_safe(client->pending_transactions, transaction, tmp,
 				    pending_map_node, id) {
 		if (transaction->info.id == id) {
-			for (i = 0; i < transaction->info.num_nested_transactions; ++i) {
+			if (transaction->resp->error_code == -ECANCELED)
+				return 0;
+			transaction->resp->error_code = -ECANCELED;
+			for (i = 0; i < transaction->info.num_nested_transactions &&
+				    i < LWIS_NESTED_TRANSACTION_MAX;
+			     ++i) {
 				if (cancel_waiting_transaction_locked(
 					    client, transaction->info.nested_transaction_ids[i])) {
 					dev_err(client->lwis_dev->dev,
@@ -1673,7 +1680,6 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
 						transaction->info.nested_transaction_ids[i]);
 				}
 			}
-			transaction->resp->error_code = -ECANCELED;
 			return 0;
 		}
 	}
