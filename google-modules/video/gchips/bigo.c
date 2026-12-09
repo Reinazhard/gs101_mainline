@@ -297,37 +297,47 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 	long ret = 0;
 	int rc = 0;
 	u32 status = 0;
+	u32 timeout_ms;
+	bool trigger_ssr;
 	unsigned long flags;
-	struct bigo_inst* inst;
+	struct bigo_inst *inst;
 
 	inst = container_of(job, struct bigo_inst, job);
+#ifdef CONFIG_DEBUG_FS
+	timeout_ms = READ_ONCE(core->debugfs.timeout);
+	trigger_ssr = READ_ONCE(core->debugfs.trigger_ssr);
+#else
+	timeout_ms = JOB_COMPLETE_TIMEOUT_MS;
+	trigger_ssr = false;
+#endif
 	bigo_bypass_ssmt_pid(core, inst->is_decoder_usage);
-	bigo_push_regs(core, job->regs);
-	/* Drop a completion left over from the previous frame, otherwise this
-	 * job's wait is satisfied by the previous frame's interrupt.
+	/*
+	 * Arm frame_done before pushing registers and clear any stale enable or
+	 * IRQ bits in the user register image so HW cannot race ahead.
 	 */
+	spin_lock_irqsave(&core->status_lock, flags);
+	core->stat_with_irq = 0;
+	spin_unlock_irqrestore(&core->status_lock, flags);
 	reinit_completion(&core->frame_done);
+	*(u32 *)(job->regs + BIGO_REG_STAT) &=
+		~(BIGO_STAT_ENABLE | BIGO_STAT_IRQMASK);
+	bigo_push_regs(core, job->regs);
 	bigo_core_enable(core);
 	ret = wait_for_completion_timeout(&core->frame_done,
-#ifdef CONFIG_DEBUG_FS
-			msecs_to_jiffies(core->debugfs.timeout));
-#else
-			msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS));
-#endif
+					  msecs_to_jiffies(timeout_ms));
 	if (!ret) {
-		pr_err("last rd addr: 0x%x, last_wr_addr: 0x%x\n",
-			bigo_core_readl(core, BIGO_REG_LAST_RD_AXI_ADDR),
-			bigo_core_readl(core, BIGO_REG_LAST_WR_AXI_ADDR));
-		pr_err("timed out waiting for HW for %u ms\n", core->debugfs.timeout);
+		pr_err("timed out waiting for HW for %u ms\n", timeout_ms);
 		pr_err("last rd addr: 0x%x, last_wr_addr: 0x%x\n",
 			bigo_core_readl(core, BIGO_REG_LAST_RD_AXI_ADDR),
 			bigo_core_readl(core, BIGO_REG_LAST_WR_AXI_ADDR));
 
 		spin_lock_irqsave(&core->status_lock, flags);
-		core->stat_with_irq = bigo_core_readl(core, BIGO_REG_STAT);
+		if (!(core->stat_with_irq & BIGO_STAT_IRQ))
+			core->stat_with_irq = bigo_core_readl(core, BIGO_REG_STAT);
 		spin_unlock_irqrestore(&core->status_lock, flags);
 
 		bigo_core_disable(core);
+		synchronize_irq(core->irq);
 		rc = -ETIMEDOUT;
 	} else {
 		rc = 0;
@@ -335,8 +345,8 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 
 	status = bigo_check_status(core);
 	ret = bigo_wait_disabled(core, BIGO_DISABLE_TIMEOUT_MS);
-	if (rc || ret || core->debugfs.trigger_ssr) {
-		if(core->debugfs.trigger_ssr)
+	if (rc || ret || trigger_ssr) {
+		if (trigger_ssr)
 			rc = -EFAULT;
 		pr_err("timed out or failed to disable hw: %d, %ld, status: 0x%x\n",
 				rc, ret, status);
@@ -345,7 +355,7 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 
 	bigo_pull_regs(core, job->regs);
 	*(u32 *)(job->regs + BIGO_REG_STAT) = status;
-	if (rc || ret)
+	if (!rc && ret)
 		rc = -ETIMEDOUT;
 	return rc;
 }
@@ -673,20 +683,22 @@ static irqreturn_t bigo_isr(int irq, void *arg)
 	u32 bigo_stat;
 	unsigned long flags;
 
-	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
-
-	if (!(bigo_stat & BIGO_STAT_IRQ))
-		return IRQ_NONE;
-
 	spin_lock_irqsave(&core->status_lock, flags);
+	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
+	if (!(bigo_stat & BIGO_STAT_IRQ)) {
+		spin_unlock_irqrestore(&core->status_lock, flags);
+		return IRQ_NONE;
+	}
+
 	core->stat_with_irq = bigo_stat;
-	spin_unlock_irqrestore(&core->status_lock, flags);
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
 	bigo_stat &= ~BIGO_STAT_MODE;
 	bigo_stat &= ~BIGO_STAT_CODING_MODE;
 #endif
 	bigo_stat &= ~BIGO_STAT_IRQMASK;
 	bigo_core_writel(core, BIGO_REG_STAT, bigo_stat);
+	spin_unlock_irqrestore(&core->status_lock, flags);
+
 	complete(&core->frame_done);
 	return IRQ_HANDLED;
 }

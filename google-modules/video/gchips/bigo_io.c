@@ -9,10 +9,12 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/bitfield.h>
 #include <linux/delay.h>
-#include <linux/types.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/types.h>
 
 #include "bigo_io.h"
 
@@ -50,42 +52,47 @@ void bigo_pull_regs(struct bigo_core *core, void *regs)
 
 void bigo_core_enable(struct bigo_core *core)
 {
-	u32 bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
+	unsigned long flags;
+	u32 bigo_stat;
 
+	spin_lock_irqsave(&core->status_lock, flags);
+	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
 	bigo_stat |= BIGO_STAT_ENABLE;
 	bigo_core_writel(core, BIGO_REG_STAT, bigo_stat);
+	spin_unlock_irqrestore(&core->status_lock, flags);
 	pr_debug("core enable\n");
 }
 
 void bigo_core_disable(struct bigo_core *core)
 {
-	u32 bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
+	unsigned long flags;
+	u32 bigo_stat;
 
+	spin_lock_irqsave(&core->status_lock, flags);
+	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
 	bigo_stat &= ~BIGO_STAT_ENABLE;
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
 	bigo_stat &= ~BIGO_STAT_MODE;
 	bigo_stat &= ~BIGO_STAT_CODING_MODE;
 #endif
 	bigo_core_writel(core, BIGO_REG_STAT, bigo_stat);
+	spin_unlock_irqrestore(&core->status_lock, flags);
 	pr_debug("core disable\n");
 }
 
-inline bool bigo_core_is_enabled(struct bigo_core *core)
+bool bigo_core_is_enabled(struct bigo_core *core)
 {
 	return bigo_core_readl(core, BIGO_REG_STAT) & BIGO_STAT_ENABLE;
 }
 
-inline int bigo_wait_disabled(struct bigo_core *core, int timeout_ms)
+int bigo_wait_disabled(struct bigo_core *core, int timeout_ms)
 {
-	int i;
+	u32 val;
+	u64 timeout_us = timeout_ms > 0 ? (u64)timeout_ms * USEC_PER_MSEC : 0;
 
-	for (i = 0; i < timeout_ms; ++i) {
-		if (!bigo_core_is_enabled(core))
-			break;
-		usleep_range(900, 1100);
-	}
-	if (i >= timeout_ms) {
-		pr_err("Failed to disable the core in %d ms\n", i);
+	if (readl_poll_timeout(core->base + BIGO_REG_STAT, val,
+			       !(val & BIGO_STAT_ENABLE), 50, timeout_us)) {
+		pr_err("Failed to disable the core in %d ms\n", timeout_ms);
 		return -ETIMEDOUT;
 	}
 
@@ -109,11 +116,11 @@ u32 bigo_check_status(struct bigo_core *core)
 		pr_err("decoding error: 0x%x\n", status);
 	if (status & BIGO_STAT_AXI_RD_OVERFLOW) {
 		pr_err("axi read overflow, status: 0x%x, id: %lu\n", status,
-		       status & BIG_STAT_AXI_OVERFLOW_ID);
+		       (unsigned long)FIELD_GET(BIG_STAT_AXI_OVERFLOW_ID, status));
 	}
 	if (status & BIGO_STAT_AXI_WR_OVERFLOW) {
 		pr_err("axi write undererflow, status: 0x%x, id: %lu\n", status,
-		       status & BIG_STAT_AXI_OVERFLOW_ID);
+		       (unsigned long)FIELD_GET(BIG_STAT_AXI_OVERFLOW_ID, status));
 	}
 	if (status & BIGO_STAT_AXI_RD_PENDING)
 		pr_err("axi read pending: 0x%x\n", status);
