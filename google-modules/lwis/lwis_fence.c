@@ -162,18 +162,41 @@ static unsigned int lwis_fence_poll_legacy(struct file *fp, poll_table *wait)
 	return dma_fence_is_signaled(&lwis_fence->dma_fence) ? POLLIN : 0;
 }
 
+static struct dma_fence_ops lwis_fence_dma_fence_ops;
+
 int lwis_dma_fence_signal_with_status(struct dma_fence *fence, int errno)
 {
-	struct lwis_fence *lwis_fence = container_of(fence, struct lwis_fence, dma_fence);
+	unsigned long flags;
+	bool is_lwis_legacy = false;
+
+	if (errno > 0 || errno < -MAX_ERRNO)
+		return -EINVAL;
+
+	dma_fence_lock_irqsave(fence, flags);
+	if (dma_fence_is_signaled_locked(fence)) {
+		dma_fence_unlock_irqrestore(fence, flags);
+		return -EINVAL;
+	}
 
 	if (errno != 0)
 		dma_fence_set_error(fence, errno);
 
-	if (dma_fence_check_and_signal(fence))
-		return -EINVAL;
+	if (rcu_access_pointer(fence->ops) == &lwis_fence_dma_fence_ops) {
+		struct lwis_fence *lwis_fence =
+			container_of(fence, struct lwis_fence, dma_fence);
 
-	if (unlikely(lwis_fence->legacy_lwis_fence))
+		is_lwis_legacy = lwis_fence->legacy_lwis_fence;
+	}
+
+	dma_fence_signal_locked(fence);
+	dma_fence_unlock_irqrestore(fence, flags);
+
+	if (unlikely(is_lwis_legacy)) {
+		struct lwis_fence *lwis_fence =
+			container_of(fence, struct lwis_fence, dma_fence);
+
 		wake_up_interruptible(&lwis_fence->status_wait_queue);
+	}
 
 	return 0;
 }
