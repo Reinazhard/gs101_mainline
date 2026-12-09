@@ -90,6 +90,9 @@ static int spi_device_setup(struct lwis_spi_device *spi_dev)
 	return -EINVAL;
 #endif
 
+	if (!spi_dev->spi)
+		return -ENODEV;
+
 	ret = spi_setup(spi_dev->spi);
 	if (ret) {
 		dev_err(spi_dev->base_dev.dev, "spi_setup fail (%d)\n", ret);
@@ -150,6 +153,8 @@ static int lwis_spi_device_probe(struct spi_device *spi)
 		if (ret) {
 			dev_err(spi_dev->base_dev.dev,
 				"Failed to set LWIS SPI transaction kthread priority (%d)", ret);
+			kthread_stop(spi_dev->base_dev.transaction_worker_thread);
+			spi_dev->base_dev.transaction_worker_thread = NULL;
 			lwis_base_unprobe(&spi_dev->base_dev);
 			return ret;
 		}
@@ -165,10 +170,13 @@ static int lwis_spi_device_suspend(struct device *dev)
 {
 	struct lwis_device *lwis_dev = dev_get_drvdata(dev);
 
-	if (lwis_dev->pm_hibernation == 0)
+	if (!lwis_dev)
 		return 0;
 
-	if (lwis_dev->enabled != 0) {
+	if (READ_ONCE(lwis_dev->pm_hibernation) == 0)
+		return 0;
+
+	if (READ_ONCE(lwis_dev->enabled) != 0) {
 		dev_warn(lwis_dev->dev, "Can't suspend because %s is in use!\n", lwis_dev->name);
 		return -EBUSY;
 	}

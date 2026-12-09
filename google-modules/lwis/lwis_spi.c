@@ -31,8 +31,8 @@ static inline bool check_bitwidth(const int bitwidth, const int min, const int m
 	return (bitwidth >= min) && (bitwidth <= max) && ((bitwidth % 8) == 0);
 }
 
-static int lwis_spi_read(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t *value,
-			 uint32_t speed_hz)
+static int lwis_spi_read_locked(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t *value,
+				uint32_t speed_hz)
 {
 	int ret = 0;
 	unsigned int offset_bits;
@@ -47,28 +47,26 @@ static int lwis_spi_read(struct lwis_spi_device *spi_dev, uint64_t offset, uint6
 	struct spi_transfer rx;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
-	if (!spi_dev || !spi_dev->spi) {
-		pr_err("Cannot find SPI instance\n");
-		return -ENODEV;
-	}
+	if (!value)
+		return -EINVAL;
 
 	offset_bits = spi_dev->base_dev.native_addr_bitwidth;
 	offset_bytes = offset_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(offset_bits, MIN_OFFSET_BITS, MAX_OFFSET_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %d\n", offset_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %u\n", offset_bits);
 		return -EINVAL;
 	}
 
 	value_bits = spi_dev->base_dev.native_value_bitwidth;
 	value_bytes = value_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(value_bits, MIN_DATA_BITS, MAX_DATA_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid value bitwidth %d\n", value_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid value bitwidth %u\n", value_bits);
 		return -EINVAL;
 	}
 
-	offset_overflow_value = 1 << (offset_bits - 1);
+	offset_overflow_value = BIT_ULL(offset_bits - 1);
 	if (offset >= offset_overflow_value) {
-		dev_err(spi_dev->base_dev.dev, "Max offset is %d bits\n", offset_bits - 1);
+		dev_err(spi_dev->base_dev.dev, "Max offset is %u bits\n", offset_bits - 1);
 		return -EINVAL;
 	}
 
@@ -89,9 +87,7 @@ static int lwis_spi_read(struct lwis_spi_device *spi_dev, uint64_t offset, uint6
 
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_read_%s", spi_dev->base_dev.name);
 	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
-	mutex_lock(&spi_dev->spi_lock);
 	ret = spi_sync(spi_dev->spi, &msg);
-	mutex_unlock(&spi_dev->spi_lock);
 	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
 	if (ret < 0) {
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
@@ -103,8 +99,25 @@ static int lwis_spi_read(struct lwis_spi_device *spi_dev, uint64_t offset, uint6
 	return ret;
 }
 
-static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t value,
-			  uint32_t speed_hz)
+static int lwis_spi_read(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t *value,
+			 uint32_t speed_hz)
+{
+	int ret;
+
+	if (!spi_dev || !spi_dev->spi) {
+		pr_err("Cannot find SPI instance\n");
+		return -ENODEV;
+	}
+
+	mutex_lock(&spi_dev->spi_lock);
+	ret = lwis_spi_read_locked(spi_dev, offset, value, speed_hz);
+	mutex_unlock(&spi_dev->spi_lock);
+
+	return ret;
+}
+
+static int lwis_spi_write_locked(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t value,
+				 uint32_t speed_hz)
 {
 	int ret = 0;
 	unsigned int offset_bits;
@@ -119,11 +132,6 @@ static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint
 	struct spi_transfer tx;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
-	if (!spi_dev || !spi_dev->spi) {
-		pr_err("Cannot find SPI instance\n");
-		return -ENODEV;
-	}
-
 	if (spi_dev->base_dev.is_read_only) {
 		dev_err(spi_dev->base_dev.dev, "Device is read only\n");
 		return -EPERM;
@@ -132,26 +140,26 @@ static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint
 	offset_bits = spi_dev->base_dev.native_addr_bitwidth;
 	offset_bytes = offset_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(offset_bits, MIN_OFFSET_BITS, MAX_OFFSET_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %d\n", offset_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %u\n", offset_bits);
 		return -EINVAL;
 	}
 
 	value_bits = spi_dev->base_dev.native_value_bitwidth;
 	value_bytes = value_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(value_bits, MIN_DATA_BITS, MAX_DATA_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid value bitwidth %d\n", value_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid value bitwidth %u\n", value_bits);
 		return -EINVAL;
 	}
 
-	offset_overflow_value = 1 << (offset_bits - 1);
+	offset_overflow_value = BIT_ULL(offset_bits - 1);
 	if (offset >= offset_overflow_value) {
-		dev_err(spi_dev->base_dev.dev, "Max offset is %d bits\n", offset_bits - 1);
+		dev_err(spi_dev->base_dev.dev, "Max offset is %u bits\n", offset_bits - 1);
 		return -EINVAL;
 	}
 
-	value_overflow_value = 1 << value_bits;
+	value_overflow_value = BIT_ULL(value_bits);
 	if (value >= value_overflow_value) {
-		dev_err(spi_dev->base_dev.dev, "Max value is %d bits\n", value_bits);
+		dev_err(spi_dev->base_dev.dev, "Max value is %u bits\n", value_bits);
 		return -EINVAL;
 	}
 
@@ -169,9 +177,7 @@ static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint
 
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_write_%s", spi_dev->base_dev.name);
 	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
-	mutex_lock(&spi_dev->spi_lock);
 	ret = spi_sync(spi_dev->spi, &msg);
-	mutex_unlock(&spi_dev->spi_lock);
 	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
 	if (ret < 0)
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
@@ -179,8 +185,25 @@ static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint
 	return ret;
 }
 
+static int lwis_spi_write(struct lwis_spi_device *spi_dev, uint64_t offset, uint64_t value,
+			  uint32_t speed_hz)
+{
+	int ret;
+
+	if (!spi_dev || !spi_dev->spi) {
+		pr_err("Cannot find SPI instance\n");
+		return -ENODEV;
+	}
+
+	mutex_lock(&spi_dev->spi_lock);
+	ret = lwis_spi_write_locked(spi_dev, offset, value, speed_hz);
+	mutex_unlock(&spi_dev->spi_lock);
+
+	return ret;
+}
+
 static int lwis_spi_read_batch(struct lwis_spi_device *spi_dev, uint64_t offset, uint8_t *read_buf,
-			       int read_buf_size, uint32_t speed_hz)
+			       size_t read_buf_size, uint32_t speed_hz)
 {
 	int ret = 0;
 	unsigned int offset_bits;
@@ -197,16 +220,19 @@ static int lwis_spi_read_batch(struct lwis_spi_device *spi_dev, uint64_t offset,
 		return -ENODEV;
 	}
 
+	if (!read_buf || !read_buf_size || read_buf_size > INT_MAX)
+		return -EINVAL;
+
 	offset_bits = spi_dev->base_dev.native_addr_bitwidth;
 	offset_bytes = offset_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(offset_bits, MIN_OFFSET_BITS, MAX_OFFSET_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %d\n", offset_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %u\n", offset_bits);
 		return -EINVAL;
 	}
 
-	offset_overflow_value = 1 << (offset_bits - 1);
+	offset_overflow_value = BIT_ULL(offset_bits - 1);
 	if (offset >= offset_overflow_value) {
-		dev_err(spi_dev->base_dev.dev, "Max offset is %d bits\n", offset_bits - 1);
+		dev_err(spi_dev->base_dev.dev, "Max offset is %u bits\n", offset_bits - 1);
 		return -EINVAL;
 	}
 
@@ -241,14 +267,14 @@ static int lwis_spi_read_batch(struct lwis_spi_device *spi_dev, uint64_t offset,
 }
 
 static int lwis_spi_write_batch(struct lwis_spi_device *spi_dev, uint64_t offset,
-				uint8_t *write_buf, int write_buf_size, uint32_t speed_hz)
+				uint8_t *write_buf, size_t write_buf_size, uint32_t speed_hz)
 {
 	int ret = 0;
 	unsigned int offset_bits;
 	unsigned int offset_bytes;
 	uint64_t offset_overflow_value;
 	uint8_t *buf;
-	int msg_bytes;
+	size_t msg_bytes;
 	struct spi_message msg;
 	struct spi_transfer tx;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
@@ -266,13 +292,16 @@ static int lwis_spi_write_batch(struct lwis_spi_device *spi_dev, uint64_t offset
 	offset_bits = spi_dev->base_dev.native_addr_bitwidth;
 	offset_bytes = offset_bits / BITS_PER_BYTE;
 	if (!check_bitwidth(offset_bits, MIN_OFFSET_BITS, MAX_OFFSET_BITS)) {
-		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %d\n", offset_bits);
+		dev_err(spi_dev->base_dev.dev, "Invalid offset bitwidth %u\n", offset_bits);
 		return -EINVAL;
 	}
 
-	offset_overflow_value = 1 << (offset_bits - 1);
+	if (!write_buf || !write_buf_size || write_buf_size > INT_MAX - offset_bytes)
+		return -EINVAL;
+
+	offset_overflow_value = BIT_ULL(offset_bits - 1);
 	if (offset >= offset_overflow_value) {
-		dev_err(spi_dev->base_dev.dev, "Max offset is %d bits\n", offset_bits - 1);
+		dev_err(spi_dev->base_dev.dev, "Max offset is %u bits\n", offset_bits - 1);
 		return -EINVAL;
 	}
 
@@ -327,13 +356,18 @@ int lwis_spi_io_entry_rw(struct lwis_spi_device *spi_dev, struct lwis_io_entry *
 		int ret;
 		uint64_t reg_value;
 
-		ret = lwis_spi_read(spi_dev, entry->mod.offset, &reg_value, /*speed_hz=*/0);
-		if (ret)
+		mutex_lock(&spi_dev->spi_lock);
+		ret = lwis_spi_read_locked(spi_dev, entry->mod.offset, &reg_value, /*speed_hz=*/0);
+		if (ret) {
+			mutex_unlock(&spi_dev->spi_lock);
 			return ret;
+		}
 
 		reg_value &= ~entry->mod.val_mask;
 		reg_value |= entry->mod.val_mask & entry->mod.val;
-		return lwis_spi_write(spi_dev, entry->mod.offset, reg_value, /*speed_hz=*/0);
+		ret = lwis_spi_write_locked(spi_dev, entry->mod.offset, reg_value, /*speed_hz=*/0);
+		mutex_unlock(&spi_dev->spi_lock);
+		return ret;
 	}
 	if (entry->type == LWIS_IO_ENTRY_READ_BATCH) {
 		return lwis_spi_read_batch(spi_dev, entry->rw_batch.offset, entry->rw_batch.buf,
