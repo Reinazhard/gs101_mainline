@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/rculist.h>
 #include <linux/slab.h>
@@ -44,6 +45,7 @@
 #include "lwis_version.h"
 #include "lwis_trace.h"
 #include "lwis_bus_manager.h"
+#include "lwis_ioreg.h"
 
 #ifdef CONFIG_OF
 #include "lwis_dt.h"
@@ -63,6 +65,7 @@ static struct lwis_core core;
 
 static int lwis_open(struct inode *node, struct file *fp);
 static int lwis_release(struct inode *node, struct file *fp);
+static void cleanup_client(struct lwis_client *lwis_client);
 static long lwis_ioctl(struct file *fp, unsigned int type, unsigned long param);
 static unsigned int lwis_poll(struct file *fp, poll_table *wait);
 static ssize_t lwis_read(struct file *fp, char __user *user_buf, size_t count, loff_t *pos);
@@ -156,23 +159,25 @@ static int lwis_open(struct inode *node, struct file *fp)
 
 	memset(&lwis_client->debug_info, 0, sizeof(lwis_client->debug_info));
 
+	spin_lock_irqsave(&lwis_client->flush_lock, flags);
+	lwis_client->flush_state = NOT_FLUSHING;
+	spin_unlock_irqrestore(&lwis_client->flush_lock, flags);
+
+	lwis_client->is_enabled = false;
+
+	if (lwis_bus_manager_connect_client(lwis_client)) {
+		dev_err(lwis_dev->dev, "Failed to connect lwis client to bus manager\n");
+		cleanup_client(lwis_client);
+		kfree(lwis_client);
+		return -EINVAL;
+	}
+
 	spin_lock_irqsave(&lwis_dev->lock, flags);
 	list_add_rcu(&lwis_client->node, &lwis_dev->clients);
 	spin_unlock_irqrestore(&lwis_dev->lock, flags);
 
 	/* Storing the client handle in fp private_data for easy access */
 	fp->private_data = lwis_client;
-
-	spin_lock_irqsave(&lwis_client->flush_lock, flags);
-	lwis_client->flush_state = NOT_FLUSHING;
-	spin_unlock_irqrestore(&lwis_client->flush_lock, flags);
-
-	if (lwis_bus_manager_connect_client(lwis_client)) {
-		dev_err(lwis_dev->dev, "Failed to connect lwis client to bus manager\n");
-		return -EINVAL;
-	}
-
-	lwis_client->is_enabled = false;
 	return 0;
 }
 
@@ -264,10 +269,16 @@ static void release_client(struct lwis_client *lwis_client)
 static int lwis_release(struct inode *node, struct file *fp)
 {
 	struct lwis_client *lwis_client = fp->private_data;
-	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
+	struct lwis_device *lwis_dev;
 	int rc = 0;
 	int __maybe_unused i;
-	bool is_client_enabled = lwis_client->is_enabled;
+	bool is_client_enabled;
+
+	if (!lwis_client)
+		return 0;
+
+	lwis_dev = lwis_client->lwis_dev;
+	is_client_enabled = lwis_client->is_enabled;
 
 	dev_info(lwis_dev->dev, "Closing instance %d\n", iminor(node));
 
@@ -304,14 +315,11 @@ static int lwis_release(struct inode *node, struct file *fp)
 		lwis_platform_remove_qos(lwis_dev);
 		/* Release device event states if no more client is using */
 		lwis_device_event_states_clear(lwis_dev);
-	}
-	mutex_unlock(&lwis_dev->interclient_lock);
-
-	/* Call device type specific close routines. */
-	if (lwis_dev->enabled == 0) {
+		/* Call device type specific close routines. */
 		if (lwis_dev->vops.close != NULL)
 			lwis_dev->vops.close(lwis_dev);
 	}
+	mutex_unlock(&lwis_dev->interclient_lock);
 
 	return rc;
 }
@@ -934,9 +942,9 @@ static int power_up_by_default(struct lwis_device *lwis_dev)
 
 		gpios = lwis_gpio_list_get(lwis_dev->k_dev, "enable");
 		if (IS_ERR_OR_NULL(gpios)) {
-			dev_err(lwis_dev->dev, "Failed to obtain enable gpio list (%ld)\n",
-				PTR_ERR(gpios));
-			return PTR_ERR(gpios);
+			ret = gpios ? PTR_ERR(gpios) : -ENODEV;
+			dev_err(lwis_dev->dev, "Failed to obtain enable gpio list (%d)\n", ret);
+			return ret;
 		}
 
 		/*
@@ -962,13 +970,14 @@ static int power_up_by_default(struct lwis_device *lwis_dev)
 
 		gpios = lwis_gpio_list_get(lwis_dev->k_dev, "shared-enable");
 		if (IS_ERR_OR_NULL(gpios)) {
-			if (PTR_ERR(gpios) == -EBUSY) {
+			ret = gpios ? PTR_ERR(gpios) : -ENODEV;
+			if (ret == -EBUSY) {
 				dev_warn(lwis_dev->dev,
 					 "Shared gpios requested by another device\n");
 			} else {
-				dev_err(lwis_dev->dev, "Failed to obtain shared gpio list (%ld)\n",
-					PTR_ERR(gpios));
-				return PTR_ERR(gpios);
+				dev_err(lwis_dev->dev, "Failed to obtain shared gpio list (%d)\n",
+					ret);
+				return ret;
 			}
 		} else {
 			lwis_dev->shared_enable_gpios = gpios;
@@ -987,7 +996,7 @@ static int power_up_by_default(struct lwis_device *lwis_dev)
 		lwis_dev->mclk_ctrl = devm_pinctrl_get(lwis_dev->k_dev);
 		if (IS_ERR_OR_NULL(lwis_dev->mclk_ctrl)) {
 			dev_err(lwis_dev->dev, "Failed to get mclk\n");
-			ret = PTR_ERR(lwis_dev->mclk_ctrl);
+			ret = lwis_dev->mclk_ctrl ? PTR_ERR(lwis_dev->mclk_ctrl) : -ENODEV;
 			lwis_dev->mclk_ctrl = NULL;
 			return ret;
 		}
@@ -1440,17 +1449,20 @@ bool lwis_i2c_dev_is_in_use(struct lwis_device *lwis_dev)
 	}
 
 	i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
+	mutex_lock(&core.lock);
 	list_for_each_entry(lwis_dev_it, &core.lwis_dev_list, dev_list) {
 		if (lwis_dev_it->type == DEVICE_TYPE_I2C) {
 			struct lwis_i2c_device *i2c_dev_it =
 				container_of(lwis_dev_it, struct lwis_i2c_device, base_dev);
 			/* Look up if i2c bus are still in use by other device*/
 			if ((i2c_dev_it->state_pinctrl == i2c_dev->state_pinctrl) &&
-			    (i2c_dev_it != i2c_dev) && lwis_dev_it->enabled) {
+			    (i2c_dev_it != i2c_dev) && READ_ONCE(lwis_dev_it->enabled)) {
+				mutex_unlock(&core.lock);
 				return true;
 			}
 		}
 	}
+	mutex_unlock(&core.lock);
 	return false;
 }
 
@@ -1519,6 +1531,8 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 	/* Initialize the spinlock */
 	spin_lock_init(&lwis_dev->lock);
 
+	timer_setup(&lwis_dev->heartbeat_timer, event_heartbeat_timer, 0);
+
 	if (lwis_dev->type == DEVICE_TYPE_TOP) {
 		lwis_dev->top_dev = lwis_dev;
 		/* Assign top device to the devices probed before */
@@ -1545,7 +1559,8 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 				      lwis_dev, LWIS_DEVICE_NAME "-%s", lwis_dev->name);
 	if (IS_ERR_OR_NULL(lwis_dev->dev)) {
 		pr_err("Failed to create device\n");
-		ret = PTR_ERR(lwis_dev->dev);
+		ret = lwis_dev->dev ? PTR_ERR(lwis_dev->dev) : -ENODEV;
+		lwis_dev->dev = NULL;
 		goto error_init;
 	}
 
@@ -1553,8 +1568,6 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 	lwis_platform_probe(lwis_dev);
 
 	lwis_device_debugfs_setup(lwis_dev, core.dbg_root);
-
-	timer_setup(&lwis_dev->heartbeat_timer, event_heartbeat_timer, 0);
 
 	dev_info(lwis_dev->dev, "Base Probe: Success\n");
 
@@ -1634,8 +1647,7 @@ void lwis_base_unprobe(struct lwis_device *unprobe_lwis_dev)
 
 			list_del(&lwis_dev->dev_list);
 
-			if (timer_pending(&lwis_dev->heartbeat_timer))
-				timer_delete(&lwis_dev->heartbeat_timer);
+			timer_delete_sync(&lwis_dev->heartbeat_timer);
 		}
 	}
 	mutex_unlock(&core.lock);
@@ -1744,8 +1756,11 @@ static void lwis_unregister_base_device(void)
 
 	unregister_chrdev_region(core.lwis_devt, LWIS_MAX_DEVICES);
 
-	kfree(core.idr);
-	core.idr = NULL;
+	if (core.idr) {
+		idr_destroy(core.idr);
+		kfree(core.idr);
+		core.idr = NULL;
+	}
 
 	mutex_unlock(&core.lock);
 }
@@ -1858,6 +1873,7 @@ static void __exit lwis_driver_exit(void)
 		lwis_device_debugfs_cleanup(lwis_dev);
 		/* Disable lwis device events */
 		lwis_device_event_enable(lwis_dev, LWIS_EVENT_ID_HEARTBEAT, false);
+		timer_delete_sync(&lwis_dev->heartbeat_timer);
 		if (lwis_dev->type == DEVICE_TYPE_I2C) {
 			struct lwis_i2c_device *i2c_dev;
 
@@ -1878,6 +1894,18 @@ static void __exit lwis_driver_exit(void)
 		/* Relase each client registered with dev */
 		list_for_each_entry_safe(client, client_temp, &lwis_dev->clients, node) {
 			release_client(client);
+		}
+		if (lwis_dev->type != DEVICE_TYPE_TOP &&
+		    !IS_ERR_OR_NULL(lwis_dev->transaction_worker_thread)) {
+			kthread_stop(lwis_dev->transaction_worker_thread);
+			lwis_dev->transaction_worker_thread = NULL;
+		}
+		if (lwis_dev->type == DEVICE_TYPE_IOREG)
+			lwis_ioreg_list_free(container_of(lwis_dev, struct lwis_ioreg_device,
+							  base_dev));
+		if (lwis_dev->power_seq_handler) {
+			of_node_put(lwis_dev->power_seq_handler);
+			lwis_dev->power_seq_handler = NULL;
 		}
 		pm_runtime_disable(lwis_dev->k_dev);
 		/* Release device clock list */
