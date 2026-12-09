@@ -162,6 +162,7 @@ static int bigo_open(struct inode *inode, struct file *file)
 	}
 	INIT_LIST_HEAD(&inst->list);
 	INIT_LIST_HEAD(&inst->buffers);
+	INIT_LIST_HEAD(&inst->job.list);
 	kref_init(&inst->refcount);
 	mutex_init(&inst->lock);
 	mutex_init(&inst->job_lock);
@@ -379,7 +380,7 @@ inline void bigo_config_priority(struct bigo_inst *inst, __s32 priority)
 	if (priority < 0 || priority >= BO_MAX_PRIO)
 		return;
 	mutex_lock(&inst->lock);
-	inst->priority = priority;
+	WRITE_ONCE(inst->priority, priority);
 	mutex_unlock(&inst->lock);
 }
 
