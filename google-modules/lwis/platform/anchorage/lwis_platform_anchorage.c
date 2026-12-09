@@ -37,10 +37,11 @@ int lwis_platform_probe(struct lwis_device *lwis_dev)
 	if (!lwis_dev)
 		return -ENODEV;
 
-	platform = kzalloc(sizeof(struct lwis_platform), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(platform))
+	platform = devm_kzalloc(lwis_dev->k_dev, sizeof(struct lwis_platform), GFP_KERNEL);
+	if (!platform)
 		return -ENOMEM;
 
+	mutex_init(&platform->qos_lock);
 	lwis_dev->platform = platform;
 
 	/* Enable runtime power management for the platform device */
@@ -51,7 +52,7 @@ int lwis_platform_probe(struct lwis_device *lwis_dev)
 		return 0;
 
 	/* Register to bts */
-	for (i = 0; i < lwis_dev->bts_block_num; i++) {
+	for (i = 0; i < lwis_dev->bts_block_num && i < MAX_BTS_BLOCK_NUM; i++) {
 		lwis_dev->bts_indexes[i] = bts_get_bwindex(lwis_dev->bts_block_names[i]);
 		if (lwis_dev->bts_indexes[i] < 0) {
 			dev_err(lwis_dev->dev, "Failed to register to BTS, ret: %d\n",
@@ -72,11 +73,14 @@ static int lwis_iommu_fault_handler(struct iommu_domain *domain,
 	struct lwis_device *lwis_dev = token;
 	struct lwis_mem_page_fault_event_payload event_payload;
 
+	if (!lwis_dev)
+		return -EAGAIN;
+
 	pr_err("############ LWIS IOMMU PAGE FAULT ############\n");
 	pr_err("\n");
 	of_for_each_phandle(&it, ret, lwis_dev->k_dev->of_node, "iommus", 0, 0) {
-		u64 iommus_reg;
-		const char *port_name = NULL;
+		u64 iommus_reg = 0;
+		const char *port_name = "unknown";
 
 		of_property_read_u64(it.node, "reg", &iommus_reg);
 		of_property_read_string(it.node, "port-name", &port_name);
@@ -138,7 +142,7 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 		return -ENODEV;
 
 	/* Upref the runtime power management controls for the platform dev */
-	ret = pm_runtime_get_sync(lwis_dev->k_dev);
+	ret = pm_runtime_resume_and_get(lwis_dev->k_dev);
 	if (ret < 0) {
 		pr_err("Unable to enable platform device\n");
 		return ret;
@@ -159,7 +163,7 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 		ret = lwis_platform_update_qos(lwis_dev, core_clock_qos, lwis_dev->clock_family);
 		if (ret < 0) {
 			dev_err(lwis_dev->dev, "Failed to enable core clock\n");
-			return ret;
+			goto err_put_pm;
 		}
 		/* TODO(b/173493818): We currently see some stability issue on specific device
 		 * and sensor due to INT clock vote to 100 MHz. Set the minimum INT requirement
@@ -168,7 +172,7 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 		ret = lwis_platform_update_qos(lwis_dev, 200000, CLOCK_FAMILY_INT);
 		if (ret < 0) {
 			dev_err(lwis_dev->dev, "Failed to initial INT clock\n");
-			return ret;
+			goto err_remove_qos;
 		}
 	}
 
@@ -176,11 +180,23 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 		lwis_dev->bts_scenario = bts_get_scenindex(lwis_dev->bts_scenario_name);
 		if (!lwis_dev->bts_scenario) {
 			dev_err(lwis_dev->dev, "Failed to get default camera BTS scenario.\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			goto err_remove_qos;
 		}
-		bts_add_scenario(lwis_dev->bts_scenario);
+		mutex_lock(&platform->qos_lock);
+		if (!platform->bts_scenario_active) {
+			bts_add_scenario(lwis_dev->bts_scenario);
+			platform->bts_scenario_active = true;
+		}
+		mutex_unlock(&platform->qos_lock);
 	}
 	return 0;
+
+err_remove_qos:
+	lwis_platform_remove_qos(lwis_dev);
+err_put_pm:
+	pm_runtime_put_sync(lwis_dev->k_dev);
+	return ret;
 }
 
 int lwis_platform_device_disable(struct lwis_device *lwis_dev)
@@ -194,8 +210,12 @@ int lwis_platform_device_disable(struct lwis_device *lwis_dev)
 	if (!platform)
 		return -ENODEV;
 
-	if (device_support_bts(lwis_dev) && lwis_dev->bts_scenario_name)
+	mutex_lock(&platform->qos_lock);
+	if (platform->bts_scenario_active) {
 		bts_del_scenario(lwis_dev->bts_scenario);
+		platform->bts_scenario_active = false;
+	}
+	mutex_unlock(&platform->qos_lock);
 
 	lwis_platform_remove_qos(lwis_dev);
 
@@ -239,14 +259,16 @@ int lwis_platform_update_qos(struct lwis_device *lwis_dev, int value, int32_t cl
 		break;
 	default:
 		dev_err(lwis_dev->dev, "%s clk family %d is invalid\n", lwis_dev->name,
-			lwis_dev->clock_family);
+			clock_family);
 		return -EINVAL;
 	}
 
+	mutex_lock(&platform->qos_lock);
 	if (!exynos_pm_qos_request_active(qos_req))
 		exynos_pm_qos_add_request(qos_req, qos_class, value);
 	else
 		exynos_pm_qos_update_request(qos_req, value);
+	mutex_unlock(&platform->qos_lock);
 
 	if (lwis_anchorage_debug) {
 		dev_info(lwis_dev->dev, "Updating clock for clock_family %d, freq to %u\n",
@@ -262,8 +284,8 @@ static int find_bts_block(struct lwis_device *lwis_dev, struct lwis_device *targ
 	int i;
 
 	if (strcmp(qos_setting->bts_block_name, "") == 0) {
-		if (target_dev->bts_block_num != 1 ||
-		    target_dev->bts_block_names[0] != target_dev->name) {
+		if (target_dev->bts_block_num != 1 || !target_dev->bts_block_names[0] ||
+		    strcmp(target_dev->bts_block_names[0], target_dev->name) != 0) {
 			dev_err(lwis_dev->dev,
 				"Device %s has %d bts blocks but no block name specified in qos setting\n",
 				target_dev->name, target_dev->bts_block_num);
@@ -271,8 +293,9 @@ static int find_bts_block(struct lwis_device *lwis_dev, struct lwis_device *targ
 		}
 		return 0;
 	}
-	for (i = 0; i < target_dev->bts_block_num; i++) {
-		if (!strcmp(target_dev->bts_block_names[i], qos_setting->bts_block_name))
+	for (i = 0; i < target_dev->bts_block_num && i < MAX_BTS_BLOCK_NUM; i++) {
+		if (target_dev->bts_block_names[i] &&
+		    !strcmp(target_dev->bts_block_names[i], qos_setting->bts_block_name))
 			return i;
 	}
 	dev_err(lwis_dev->dev, "Failed to find block name matching %s for device %s\n",
@@ -307,6 +330,9 @@ int lwis_platform_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_devic
 			int64_t write_bw = 0;
 			int64_t rt_bw = 0;
 
+			if (qos_setting->read_bw < 0 || qos_setting->write_bw < 0)
+				return -EINVAL;
+
 			bts_block = find_bts_block(lwis_dev, target_dev, qos_setting);
 			if (bts_block < 0)
 				return bts_block;
@@ -328,6 +354,8 @@ int lwis_platform_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_devic
 	case CLOCK_FAMILY_TNR:
 	case CLOCK_FAMILY_CAM:
 	case CLOCK_FAMILY_INTCAM:
+		if (qos_setting->frequency_hz < 0)
+			return -EINVAL;
 		/* convert value to KHz */
 		ret = lwis_platform_update_qos(target_dev, (int)(qos_setting->frequency_hz / 1000),
 					       qos_setting->clock_family);
@@ -356,6 +384,7 @@ int lwis_platform_remove_qos(struct lwis_device *lwis_dev)
 	if (!platform)
 		return -ENODEV;
 
+	mutex_lock(&platform->qos_lock);
 	if (exynos_pm_qos_request_active(&platform->pm_qos_int))
 		exynos_pm_qos_remove_request(&platform->pm_qos_int);
 
@@ -370,6 +399,7 @@ int lwis_platform_remove_qos(struct lwis_device *lwis_dev)
 
 	if (exynos_pm_qos_request_active(&platform->pm_qos_tnr))
 		exynos_pm_qos_remove_request(&platform->pm_qos_tnr);
+	mutex_unlock(&platform->qos_lock);
 
 	return 0;
 }
@@ -378,15 +408,21 @@ int lwis_platform_update_bts(struct lwis_device *lwis_dev, int block, unsigned i
 			     unsigned int bw_kb_read, unsigned int bw_kb_write,
 			     unsigned int bw_kb_rt)
 {
-	int ret = 0, bts_index = lwis_dev->bts_indexes[block];
-	const char *block_name = lwis_dev->bts_block_names[block];
+	int ret = 0, bts_index;
+	const char *block_name;
 	struct bts_bw bts_request;
 
-	if (block >= lwis_dev->bts_block_num) {
+	if (!lwis_dev)
+		return -ENODEV;
+
+	if (block < 0 || block >= lwis_dev->bts_block_num || block >= MAX_BTS_BLOCK_NUM) {
 		dev_err(lwis_dev->dev, "Invalid block index %d, %s only has %d bts blocks\n", block,
 			lwis_dev->name, lwis_dev->bts_block_num);
 		return -EINVAL;
 	}
+
+	bts_index = lwis_dev->bts_indexes[block];
+	block_name = lwis_dev->bts_block_names[block];
 
 	if (bts_index == BTS_UNSUPPORTED) {
 		dev_err(lwis_dev->dev, "%s block %s doesn't support bts\n", lwis_dev->name,
