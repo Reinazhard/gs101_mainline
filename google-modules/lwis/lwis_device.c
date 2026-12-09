@@ -140,6 +140,7 @@ static int lwis_open(struct inode *node, struct file *fp)
 
 	/* Empty hash table for client enrolled buffers */
 	hash_init(lwis_client->enrolled_buffers);
+	spin_lock_init(&lwis_client->buffer_lock);
 
 	kthread_init_work(&lwis_client->transaction_work, transaction_work_func);
 	kthread_init_work(&lwis_client->io_bus_work, io_bus_process_work_func);

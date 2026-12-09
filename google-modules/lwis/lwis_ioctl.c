@@ -1020,9 +1020,7 @@ static int cmd_dma_buffer_cpu_access(struct lwis_client *lwis_client, struct lwi
 		return -EFAULT;
 	}
 
-	mutex_lock(&lwis_client->lock);
 	ret = lwis_buffer_cpu_access(lwis_client, &op.op);
-	mutex_unlock(&lwis_client->lock);
 
 	if (ret)
 		dev_err(lwis_dev->dev, "Failed to prepare for cpu access for fd %d\n", op.op.fd);

@@ -82,8 +82,8 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 /*
  * lwis_buffer_cpu_access: Invalidate/flush the cache for CPU access to the dma buffers
  *
- * Assumes: lwisclient->lock is locked
- * Alloc: Yes
+ * Assumes: None
+ * Alloc: No
  * Returns: 0 on success
  */
 int lwis_buffer_cpu_access(struct lwis_client *lwis_client, struct lwis_buffer_cpu_access_op *op);

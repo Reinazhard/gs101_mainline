@@ -297,11 +297,11 @@ static int generate_buffer_info(struct lwis_device *lwis_dev, char *buffer, size
 	count = scnprintf(buffer, buffer_size, "=== LWIS BUFFER INFO: %s ===\n", lwis_dev->name);
 	rcu_read_lock();
 	list_for_each_entry_rcu(client, &lwis_dev->clients, node) {
-		spin_lock_irqsave(&lwis_dev->lock, flags);
+		spin_lock_irqsave(&client->buffer_lock, flags);
 		count += scnprintf(buffer + count, buffer_size - count, "Client %d:\n", idx);
 		count += list_allocated_buffers(client, buffer + count, buffer_size - count);
 		count += list_enrolled_buffers(client, buffer + count, buffer_size - count);
-		spin_unlock_irqrestore(&lwis_dev->lock, flags);
+		spin_unlock_irqrestore(&client->buffer_lock, flags);
 		++idx;
 	}
 	rcu_read_unlock();

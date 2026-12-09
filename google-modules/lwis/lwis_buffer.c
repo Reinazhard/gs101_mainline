@@ -33,28 +33,6 @@ static struct lwis_buffer_enrollment_list *enrollment_list_find(struct lwis_clie
 	return NULL;
 }
 
-static struct lwis_buffer_enrollment_list *enrollment_list_create(struct lwis_client *client,
-								  dma_addr_t dma_vaddr)
-{
-	struct lwis_buffer_enrollment_list *enrollment_list =
-		kmalloc(sizeof(struct lwis_buffer_enrollment_list), GFP_KERNEL);
-	if (!enrollment_list)
-		return NULL;
-
-	enrollment_list->vaddr = dma_vaddr;
-	INIT_LIST_HEAD(&enrollment_list->list);
-	hash_add(client->enrolled_buffers, &enrollment_list->node, dma_vaddr);
-	return enrollment_list;
-}
-
-static struct lwis_buffer_enrollment_list *
-enrollment_list_find_or_create(struct lwis_client *client, dma_addr_t dma_vaddr)
-{
-	struct lwis_buffer_enrollment_list *list = enrollment_list_find(client, dma_vaddr);
-
-	return (list == NULL) ? enrollment_list_create(client, dma_vaddr) : list;
-}
-
 static void dump_total_enrolled_buffer_size(struct lwis_device *lwis_dev)
 {
 	struct lwis_client *client;
@@ -67,9 +45,9 @@ static void dump_total_enrolled_buffer_size(struct lwis_device *lwis_dev)
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(client, &lwis_dev->clients, node) {
-		spin_lock_irqsave(&lwis_dev->lock, flags);
+		spin_lock_irqsave(&client->buffer_lock, flags);
 		if (hash_empty(client->enrolled_buffers)) {
-			spin_unlock_irqrestore(&lwis_dev->lock, flags);
+			spin_unlock_irqrestore(&client->buffer_lock, flags);
 			continue;
 		}
 
@@ -79,7 +57,7 @@ static void dump_total_enrolled_buffer_size(struct lwis_device *lwis_dev)
 			total_enrolled_size += buffer->dma_buf->size;
 			num_enrolled_buffers++;
 		}
-		spin_unlock_irqrestore(&lwis_dev->lock, flags);
+		spin_unlock_irqrestore(&client->buffer_lock, flags);
 	}
 	rcu_read_unlock();
 
@@ -93,6 +71,7 @@ int lwis_buffer_alloc(struct lwis_client *lwis_client, struct lwis_alloc_buffer_
 		      struct lwis_allocated_buffer *buffer)
 {
 	struct dma_buf *dma_buf;
+	unsigned long flags;
 	int ret = 0;
 
 	if (!lwis_client) {
@@ -119,8 +98,10 @@ int lwis_buffer_alloc(struct lwis_client *lwis_client, struct lwis_alloc_buffer_
 		alloc_info->size = PAGE_ALIGN(alloc_info->size);
 		dma_buf = lwis_platform_dma_buffer_alloc(alloc_info->size, alloc_info->flags);
 		if (IS_ERR_OR_NULL(dma_buf)) {
-			pr_err("lwis_platform_dma_buffer_alloc failed (%ld)\n", PTR_ERR(dma_buf));
-			return -ENOMEM;
+			long err = dma_buf ? PTR_ERR(dma_buf) : -ENOMEM;
+
+			pr_err("lwis_platform_dma_buffer_alloc failed (%ld)\n", err);
+			return err;
 		}
 
 		/*
@@ -146,13 +127,17 @@ int lwis_buffer_alloc(struct lwis_client *lwis_client, struct lwis_alloc_buffer_
 	buffer->fd = alloc_info->dma_fd;
 	buffer->size = alloc_info->size;
 	buffer->dma_buf = dma_buf;
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
 	hash_add(lwis_client->allocated_buffers, &buffer->node, buffer->fd);
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 
 	return 0;
 }
 
 int lwis_buffer_free(struct lwis_client *lwis_client, struct lwis_allocated_buffer *buffer)
 {
+	unsigned long flags;
+
 	if (!lwis_client) {
 		pr_err("Free: LWIS client is NULL\n");
 		return -ENODEV;
@@ -172,16 +157,20 @@ int lwis_buffer_free(struct lwis_client *lwis_client, struct lwis_allocated_buff
 	} else {
 		dma_buf_put(buffer->dma_buf);
 	}
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
 	hash_del(&buffer->node);
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 	return 0;
 }
 
 int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buffer *buffer)
 {
 	struct lwis_buffer_enrollment_list *enrollment_list;
+	struct lwis_buffer_enrollment_list *spare_list;
 	struct list_head *it_enrollment;
 	struct lwis_enrolled_buffer *old_buffer;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
+	unsigned long flags;
 
 	if (!lwis_client) {
 		pr_err("Enroll: LWIS client is NULL\n");
@@ -208,19 +197,23 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
 
 	buffer->dma_buf = dma_buf_get(buffer->info.fd);
 	if (IS_ERR_OR_NULL(buffer->dma_buf)) {
+		long err = buffer->dma_buf ? PTR_ERR(buffer->dma_buf) : -EINVAL;
+
 		dev_err(lwis_client->lwis_dev->dev,
-			"Could not get dma buffer for fd: %d (errno: %ld)", buffer->info.fd,
-			PTR_ERR(buffer->dma_buf));
-		return PTR_ERR(buffer->dma_buf);
+			"Could not get dma buffer for fd: %d (errno: %ld)", buffer->info.fd, err);
+		return err;
 	}
 
 	buffer->dma_buf_attachment = dma_buf_attach(buffer->dma_buf, lwis_client->lwis_dev->k_dev);
 	if (IS_ERR_OR_NULL(buffer->dma_buf_attachment)) {
+		long err = buffer->dma_buf_attachment ? PTR_ERR(buffer->dma_buf_attachment) :
+							-ENOMEM;
+
 		dev_err(lwis_client->lwis_dev->dev,
 			"Could not attach dma buffer for fd: %d (errno: %ld)", buffer->info.fd,
-			PTR_ERR(buffer->dma_buf_attachment));
+			err);
 		dma_buf_put(buffer->dma_buf);
-		return PTR_ERR(buffer->dma_buf_attachment);
+		return err;
 	}
 
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_enroll_%s",
@@ -251,27 +244,40 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
 		goto err;
 	}
 
-	// Insert the new enrollment to the enrolled_buffers hashtable.
-	enrollment_list = enrollment_list_find_or_create(lwis_client, buffer->info.dma_vaddr);
-	if (!enrollment_list) {
-		dev_err(lwis_client->lwis_dev->dev, "Cannot create enrollment list\n");
+	spare_list = kmalloc_obj(*spare_list, GFP_KERNEL);
+	if (!spare_list)
 		goto err;
-	}
 
-	// Check if there was duplicated identical enrollment.
-	list_for_each(it_enrollment, &enrollment_list->list) {
-		old_buffer = list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
-		if (old_buffer->info.fd == buffer->info.fd &&
-		    old_buffer->info.dma_vaddr == buffer->info.dma_vaddr) {
-			dev_err(lwis_client->lwis_dev->dev, "Duplicate vaddr %pad for fd %d",
-				&buffer->info.dma_vaddr, buffer->info.fd);
-			goto err;
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
+	enrollment_list = enrollment_list_find(lwis_client, buffer->info.dma_vaddr);
+	if (!enrollment_list) {
+		enrollment_list = spare_list;
+		spare_list = NULL;
+		enrollment_list->vaddr = buffer->info.dma_vaddr;
+		INIT_LIST_HEAD(&enrollment_list->list);
+		hash_add(lwis_client->enrolled_buffers, &enrollment_list->node,
+			 buffer->info.dma_vaddr);
+	} else {
+		/* Check if there was duplicated identical enrollment. */
+		list_for_each(it_enrollment, &enrollment_list->list) {
+			old_buffer =
+				list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
+			if (old_buffer->info.fd == buffer->info.fd &&
+			    old_buffer->info.dma_vaddr == buffer->info.dma_vaddr) {
+				spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
+				dev_err(lwis_client->lwis_dev->dev, "Duplicate vaddr %pad for fd %d",
+					&buffer->info.dma_vaddr, buffer->info.fd);
+				kfree(spare_list);
+				goto err;
+			}
 		}
 	}
 
 	list_add_tail(&buffer->list_node, &enrollment_list->list);
 	buffer->enrollment_list = enrollment_list;
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 
+	kfree(spare_list);
 	return 0;
 err:
 	dma_buf_unmap_attachment(buffer->dma_buf_attachment, buffer->sg_table,
@@ -285,7 +291,6 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 {
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 	unsigned long flags;
-	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 
 	if (!lwis_client) {
 		pr_err("Disenroll: LWIS client is NULL\n");
@@ -295,6 +300,15 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 		pr_err("Disenroll: buffer is NULL\n");
 		return -EINVAL;
 	}
+
+	/* Unlink before dropping dma_buf so concurrent readers cannot see a freed dma_buf. */
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
+	list_del(&buffer->list_node);
+	if (list_empty(&buffer->enrollment_list->list)) {
+		hash_del(&buffer->enrollment_list->node);
+		kfree(buffer->enrollment_list);
+	}
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_disenroll_%s",
 		  lwis_client->lwis_dev->name);
@@ -306,14 +320,6 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 	dma_buf_detach(buffer->dma_buf, buffer->dma_buf_attachment);
 	dma_buf_put(buffer->dma_buf);
 	LWIS_ATRACE_FUNC_END(lwis_client->lwis_dev, trace_name);
-	spin_lock_irqsave(&lwis_dev->lock, flags);
-	/* Delete the node from the hash table */
-	list_del(&buffer->list_node);
-	if (list_empty(&buffer->enrollment_list->list)) {
-		hash_del(&buffer->enrollment_list->node);
-		kfree(buffer->enrollment_list);
-	}
-	spin_unlock_irqrestore(&lwis_dev->lock, flags);
 	return 0;
 }
 
@@ -321,25 +327,31 @@ struct lwis_enrolled_buffer *lwis_client_enrolled_buffer_find(struct lwis_client
 							      int fd, dma_addr_t dma_vaddr)
 {
 	struct lwis_buffer_enrollment_list *enrollment_list;
-	struct lwis_enrolled_buffer *buffer;
+	struct lwis_enrolled_buffer *buffer = NULL;
 	struct list_head *it_enrollment;
+	unsigned long flags;
 
 	if (!lwis_client) {
 		pr_err("%s: LWIS client is NULL\n", __func__);
 		return NULL;
 	}
 
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
 	enrollment_list = enrollment_list_find(lwis_client, dma_vaddr);
-	if (!enrollment_list || list_empty(&enrollment_list->list))
-		return NULL;
+	if (enrollment_list && !list_empty(&enrollment_list->list)) {
+		list_for_each(it_enrollment, &enrollment_list->list) {
+			struct lwis_enrolled_buffer *candidate = list_entry(
+				it_enrollment, struct lwis_enrolled_buffer, list_node);
 
-	list_for_each(it_enrollment, &enrollment_list->list) {
-		buffer = list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
-		if (buffer->info.fd == fd && buffer->info.dma_vaddr == dma_vaddr)
-			return buffer;
+			if (candidate->info.fd == fd && candidate->info.dma_vaddr == dma_vaddr) {
+				buffer = candidate;
+				break;
+			}
+		}
 	}
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 
-	return NULL;
+	return buffer;
 }
 
 int lwis_buffer_cpu_access(struct lwis_client *lwis_client, struct lwis_buffer_cpu_access_op *op)
@@ -384,33 +396,32 @@ int lwis_buffer_cpu_access(struct lwis_client *lwis_client, struct lwis_buffer_c
 
 int lwis_client_enrolled_buffers_clear(struct lwis_client *lwis_client)
 {
-	/* Our hash table iterator */
 	struct lwis_buffer_enrollment_list *enrollment_list;
-	/* Temporary vars for hash table traversal */
-	struct hlist_node *n;
-	int i;
-	/* Enrollment list iterator */
-	struct list_head *it_enrollment, *it_enrollment_tmp;
 	struct lwis_enrolled_buffer *buffer;
+	unsigned long flags;
+	int i;
 
 	if (!lwis_client) {
 		pr_err("%s: LWIS client is NULL\n", __func__);
 		return -ENODEV;
 	}
 
-	/* Iterate over the entire hash table */
-	hash_for_each_safe(lwis_client->enrolled_buffers, i, n, enrollment_list, node) {
-		list_for_each_safe(it_enrollment, it_enrollment_tmp, &enrollment_list->list) {
-			bool done = list_is_singular(&enrollment_list->list);
-			buffer = list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
-			/* Disenroll the buffer */
-			lwis_buffer_disenroll(lwis_client, buffer);
-			/* Free the object */
-			kfree(buffer);
-			/* Stop now if enrollment_list->list was freed */
-			if (done)
+	for (;;) {
+		buffer = NULL;
+		spin_lock_irqsave(&lwis_client->buffer_lock, flags);
+		hash_for_each(lwis_client->enrolled_buffers, i, enrollment_list, node) {
+			if (!list_empty(&enrollment_list->list)) {
+				buffer = list_first_entry(&enrollment_list->list,
+							  struct lwis_enrolled_buffer, list_node);
 				break;
+			}
 		}
+		spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
+		if (!buffer)
+			break;
+
+		lwis_buffer_disenroll(lwis_client, buffer);
+		kfree(buffer);
 	}
 
 	return 0;
@@ -420,23 +431,30 @@ struct lwis_allocated_buffer *lwis_client_allocated_buffer_find(struct lwis_clie
 								int fd)
 {
 	struct lwis_allocated_buffer *p;
+	struct lwis_allocated_buffer *found = NULL;
+	unsigned long flags;
 
 	if (!lwis_client) {
 		pr_err("%s: LWIS client is NULL\n", __func__);
 		return NULL;
 	}
 
+	spin_lock_irqsave(&lwis_client->buffer_lock, flags);
 	hash_for_each_possible(lwis_client->allocated_buffers, p, node, fd) {
-		if (p->fd == fd)
-			return p;
+		if (p->fd == fd) {
+			found = p;
+			break;
+		}
 	}
-	return NULL;
+	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
+	return found;
 }
 
 int lwis_client_allocated_buffers_clear(struct lwis_client *lwis_client)
 {
 	struct lwis_allocated_buffer *buffer;
 	struct hlist_node *n;
+	unsigned long flags;
 	int i;
 
 	if (!lwis_client) {
@@ -444,12 +462,27 @@ int lwis_client_allocated_buffers_clear(struct lwis_client *lwis_client)
 		return -ENODEV;
 	}
 
-	hash_for_each_safe(lwis_client->allocated_buffers, i, n, buffer, node) {
-		if (lwis_client->lwis_dev->type != DEVICE_TYPE_SLC)
-			lwis_buffer_free(lwis_client, buffer);
-		else
+	if (lwis_client->lwis_dev->type == DEVICE_TYPE_SLC) {
+		spin_lock_irqsave(&lwis_client->buffer_lock, flags);
+		hash_for_each_safe(lwis_client->allocated_buffers, i, n, buffer, node) {
 			hash_del(&buffer->node);
+			kfree(buffer);
+		}
+		spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
+		return 0;
+	}
 
+	for (;;) {
+		buffer = NULL;
+		spin_lock_irqsave(&lwis_client->buffer_lock, flags);
+		hash_for_each(lwis_client->allocated_buffers, i, buffer, node) {
+			break;
+		}
+		spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
+		if (!buffer)
+			break;
+
+		lwis_buffer_free(lwis_client, buffer);
 		kfree(buffer);
 	}
 	return 0;

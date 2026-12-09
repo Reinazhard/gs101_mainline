@@ -310,6 +310,8 @@ struct lwis_client {
 	DECLARE_HASHTABLE(allocated_buffers, BUFFER_HASH_BITS);
 	/* Hash table of enrolled buffers keyed by dvaddr */
 	DECLARE_HASHTABLE(enrolled_buffers, BUFFER_HASH_BITS);
+	/* Spinlock protecting allocated_buffers and enrolled_buffers */
+	spinlock_t buffer_lock;
 	/* Hash table of transactions keyed by trigger event ID */
 	DECLARE_HASHTABLE(transaction_list, TRANSACTION_HASH_BITS);
 	/* Spinlock used to synchronize access to transaction data structs */
