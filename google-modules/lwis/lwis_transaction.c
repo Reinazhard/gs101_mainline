@@ -23,7 +23,6 @@
 #include <linux/dma-fence.h>
 #include <linux/err.h>
 
-#include "lwis_allocator.h"
 #include "lwis_commands.h"
 #include "lwis_device.h"
 #include "lwis_event.h"
@@ -171,23 +170,21 @@ static void transaction_free_resources_unlocked(struct lwis_device *lwis_dev,
 	for (i = 0; i < transaction->info.num_io_entries; ++i) {
 		if (transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH ||
 		    transaction->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
-			lwis_allocator_free(lwis_dev,
-					    transaction->info.io_entries[i].rw_batch.buf);
+			kvfree(transaction->info.io_entries[i].rw_batch.buf);
 			transaction->info.io_entries[i].rw_batch.buf = NULL;
 		} else if (transaction->info.io_entries[i].type ==
 			   LWIS_IO_ENTRY_WRITE_TO_BUFFER) {
 			lwis_io_buffer_unmap(&transaction->info.io_entries[i]);
 		}
 	}
-	lwis_allocator_free(lwis_dev, transaction->info.io_entries);
-	if (bundle)
-		lwis_allocator_free(lwis_dev, bundle);
+	kvfree(transaction->info.io_entries);
+	lwis_io_bundle_free(bundle);
 
 	transaction->bundle = NULL;
 	transaction->info.io_entries = NULL;
 	transaction->starting_read_buf = NULL;
 	kfree(transaction->resp);
-	kfree(transaction);
+	lwis_transaction_free_obj(transaction);
 }
 
 static void deferred_tx_free_work_fn(struct work_struct *work)
@@ -200,6 +197,55 @@ static void deferred_tx_free_work_fn(struct work_struct *work)
 }
 
 static DECLARE_WORK(deferred_tx_free_work, deferred_tx_free_work_fn);
+
+static struct kmem_cache *lwis_tx_cache;
+static struct kmem_cache *lwis_io_bundle_cache;
+
+int lwis_transaction_caches_init(void)
+{
+	lwis_tx_cache = KMEM_CACHE(lwis_transaction, 0);
+	if (!lwis_tx_cache)
+		return -ENOMEM;
+
+	lwis_io_bundle_cache = KMEM_CACHE(lwis_io_bundle, 0);
+	if (!lwis_io_bundle_cache) {
+		kmem_cache_destroy(lwis_tx_cache);
+		lwis_tx_cache = NULL;
+		return -ENOMEM;
+	}
+
+	return 0;
+}
+
+void lwis_transaction_caches_destroy(void)
+{
+	kmem_cache_destroy(lwis_io_bundle_cache);
+	lwis_io_bundle_cache = NULL;
+	kmem_cache_destroy(lwis_tx_cache);
+	lwis_tx_cache = NULL;
+}
+
+struct lwis_transaction *lwis_transaction_alloc(gfp_t gfp)
+{
+	return kmem_cache_zalloc(lwis_tx_cache, gfp);
+}
+
+void lwis_transaction_free_obj(struct lwis_transaction *tx)
+{
+	if (tx)
+		kmem_cache_free(lwis_tx_cache, tx);
+}
+
+struct lwis_io_bundle *lwis_io_bundle_alloc(gfp_t gfp)
+{
+	return kmem_cache_alloc(lwis_io_bundle_cache, gfp);
+}
+
+void lwis_io_bundle_free(struct lwis_io_bundle *bundle)
+{
+	if (bundle)
+		kmem_cache_free(lwis_io_bundle_cache, bundle);
+}
 
 void lwis_transaction_flush_deferred_free(void)
 {
@@ -219,7 +265,7 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
 
 	if (transaction->is_weak_transaction) {
 		*lwis_tx = NULL;
-		kfree(transaction);
+		lwis_transaction_free_obj(transaction);
 		return;
 	}
 
@@ -257,7 +303,7 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
 		transaction->info.io_entries = NULL;
 		transaction->starting_read_buf = NULL;
 		kfree(transaction->resp);
-		kfree(transaction);
+		lwis_transaction_free_obj(transaction);
 		return;
 	}
 
@@ -603,7 +649,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 		 */
 		kfree(transaction->resp);
 		*lwis_tx = NULL;
-		kfree(transaction);
+		lwis_transaction_free_obj(transaction);
 	} else {
 		lwis_transaction_free(lwis_dev, lwis_tx);
 	}
@@ -1341,7 +1387,7 @@ new_repeating_transaction_iteration(struct lwis_client *client,
 	struct lwis_transaction *new_instance;
 	uint8_t *resp_buf;
 
-	new_instance = kzalloc(sizeof(struct lwis_transaction), GFP_ATOMIC);
+	new_instance = lwis_transaction_alloc(GFP_ATOMIC);
 	if (!new_instance)
 		return NULL;
 
@@ -1442,7 +1488,7 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 			if (transaction == NULL) {
 				/* It means the transaction is already executed or is canceled. */
 				list_del(&weak_transaction->event_list_node);
-				kfree(weak_transaction);
+				lwis_transaction_free_obj(weak_transaction);
 				continue;
 			}
 

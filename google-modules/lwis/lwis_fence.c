@@ -454,7 +454,7 @@ int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
 				&info->trigger_condition.trigger_nodes[i].event;
 			struct lwis_transaction *weak_tx;
 
-			weak_tx = kzalloc_obj(*weak_tx, GFP_KERNEL);
+			weak_tx = lwis_transaction_alloc(GFP_KERNEL);
 			if (!weak_tx) {
 				ret = -ENOMEM;
 				goto err_cleanup;
@@ -522,10 +522,8 @@ void lwis_cleanup_prepared_triggers(struct lwis_transaction *transaction,
 				dma_fence_put(prep->nodes[i].fence);
 				prep->nodes[i].fence = NULL;
 			}
-			if (prep->nodes[i].weak_tx) {
-				kfree(prep->nodes[i].weak_tx);
-				prep->nodes[i].weak_tx = NULL;
-			}
+			lwis_transaction_free_obj(prep->nodes[i].weak_tx);
+			prep->nodes[i].weak_tx = NULL;
 		} else if (prep->nodes[i].pend_id) {
 			dma_fence_put(prep->nodes[i].pend_id->fence);
 			kfree(prep->nodes[i].pend_id);
@@ -589,7 +587,7 @@ bool lwis_event_triggered_condition_ready(struct lwis_transaction *transaction,
 			list_del(&weak_transaction->event_list_node);
 			if (weak_transaction->precondition_fence)
 				dma_fence_put(weak_transaction->precondition_fence);
-			kfree(weak_transaction);
+			lwis_transaction_free_obj(weak_transaction);
 			/* The break here assumes that this event ID only appears once in the trigger
 			 * expression. Might need to revisit this.
 			 */

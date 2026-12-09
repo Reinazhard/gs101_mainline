@@ -135,6 +135,13 @@ int lwis_transaction_cancel(struct lwis_client *client, int64_t id);
 void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction **ptransaction);
 void lwis_transaction_flush_deferred_free(void);
 
+int lwis_transaction_caches_init(void);
+void lwis_transaction_caches_destroy(void);
+struct lwis_transaction *lwis_transaction_alloc(gfp_t gfp);
+void lwis_transaction_free_obj(struct lwis_transaction *tx);
+struct lwis_io_bundle *lwis_io_bundle_alloc(gfp_t gfp);
+void lwis_io_bundle_free(struct lwis_io_bundle *bundle);
+
 /*
  * Expects lwis_client->transaction_lock to be acquired before calling
  * the following functions.

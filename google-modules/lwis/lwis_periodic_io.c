@@ -10,10 +10,10 @@
 #include "lwis_periodic_io.h"
 
 #include <linux/completion.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/overflow.h>
 
-#include "lwis_allocator.h"
 #include "lwis_device.h"
 #include "lwis_event.h"
 #include "lwis_io_buffer.h"
@@ -42,8 +42,7 @@ static enum hrtimer_restart periodic_io_timer_func(struct hrtimer *timer)
 	list_for_each_safe(it_period, it_period_tmp, &periodic_io_list->list) {
 		periodic_io = list_entry(it_period, struct lwis_periodic_io, timer_list_node);
 		if (periodic_io->active) {
-			periodic_io_proxy = lwis_allocator_allocate(
-				client->lwis_dev, sizeof(*periodic_io_proxy), GFP_ATOMIC);
+			periodic_io_proxy = kmalloc_obj(*periodic_io_proxy, GFP_ATOMIC);
 			if (!periodic_io_proxy) {
 				/* Non-fatal, skip this period */
 				dev_warn(client->lwis_dev->dev,
@@ -357,7 +356,7 @@ void lwis_process_periodic_io_in_queue(struct lwis_client *client)
 			process_io_entries(client, periodic_io_proxy, &pending_events);
 			spin_lock_irqsave(&client->periodic_io_lock, flags);
 		}
-		lwis_allocator_free(client->lwis_dev, periodic_io_proxy);
+		kfree(periodic_io_proxy);
 	}
 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 	lwis_pending_events_emit(client->lwis_dev, &pending_events);
@@ -479,14 +478,14 @@ void lwis_periodic_io_free(struct lwis_device *lwis_dev, struct lwis_periodic_io
 	for (i = 0; i < periodic_io->info.num_io_entries; ++i) {
 		if (periodic_io->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH ||
 		    periodic_io->info.io_entries[i].type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
-			lwis_allocator_free(lwis_dev, periodic_io->info.io_entries[i].rw_batch.buf);
+			kvfree(periodic_io->info.io_entries[i].rw_batch.buf);
 			periodic_io->info.io_entries[i].rw_batch.buf = NULL;
 		} else if (periodic_io->info.io_entries[i].type ==
 			   LWIS_IO_ENTRY_WRITE_TO_BUFFER) {
 			lwis_io_buffer_unmap(&periodic_io->info.io_entries[i]);
 		}
 	}
-	lwis_allocator_free(lwis_dev, periodic_io->info.io_entries);
+	kvfree(periodic_io->info.io_entries);
 
 	/* resp may not be allocated before the periodic_io is successfully submitted */
 	kfree(periodic_io->resp);
@@ -555,6 +554,7 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 	struct lwis_periodic_io *periodic_cleanup_io;
 	struct lwis_periodic_io_proxy *periodic_cleanup_io_proxy;
 	struct list_head *it_cleanup_period, *it_cleanup_period_tmp;
+	LIST_HEAD(free_list);
 
 	spin_lock_irqsave(&client->periodic_io_lock, flags);
 	/* First, cancel all timers */
@@ -585,20 +585,21 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 			list_del(&periodic_cleanup_io_proxy->process_queue_node);
 			if (periodic_cleanup_io)
 				periodic_cleanup_io->active = false;
-			lwis_allocator_free(client->lwis_dev, periodic_cleanup_io_proxy);
+			kfree(periodic_cleanup_io_proxy);
 		}
 	}
 
 	/* Release the periodic io list of from all timers */
 	hash_for_each_safe(client->timer_list, i, tmp, it_periodic_io_list, node) {
-		list_for_each_safe(it_period, it_period_tmp, &it_periodic_io_list->list) {
-			periodic_io =
-				list_entry(it_period, struct lwis_periodic_io, timer_list_node);
-			list_del(it_period);
-			lwis_periodic_io_free(client->lwis_dev, periodic_io);
-		}
+		list_splice_init(&it_periodic_io_list->list, &free_list);
 	}
 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
+
+	list_for_each_safe(it_period, it_period_tmp, &free_list) {
+		periodic_io = list_entry(it_period, struct lwis_periodic_io, timer_list_node);
+		list_del(&periodic_io->timer_list_node);
+		lwis_periodic_io_free(client->lwis_dev, periodic_io);
+	}
 
 	return 0;
 }

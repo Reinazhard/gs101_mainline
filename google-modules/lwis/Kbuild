@@ -24,7 +24,6 @@ lwis-objs += lwis_buffer.o
 lwis-objs += lwis_util.o
 lwis-objs += lwis_debug.o
 lwis-objs += lwis_io_entry.o
-lwis-objs += lwis_allocator.o
 lwis-objs += lwis_version.o
 lwis-objs += lwis_fence.o
 lwis-objs += lwis_bus_manager.o

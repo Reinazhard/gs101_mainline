@@ -64,11 +64,6 @@ struct lwis_device;
 /* Forward declaration of a platform specific struct used by platform funcs */
 struct lwis_platform;
 
-/* Forward declaration of lwis allocator block manager */
-struct lwis_allocator_block_mgr;
-int lwis_allocator_init(struct lwis_device *lwis_dev);
-void lwis_allocator_release(struct lwis_device *lwis_dev);
-
 /*
  * struct lwis_dev_pwr_ref_cnt
  * This struct is to store the power up/down sequence reference count
@@ -283,10 +278,6 @@ struct lwis_device {
 	bool is_read_only;
 	/* Adjust thread priority */
 	u32 transaction_thread_priority;
-
-	/* LWIS allocator block manager */
-	struct lwis_allocator_block_mgr *block_mgr;
-	spinlock_t allocator_lock;
 
 	/* Worker thread */
 	struct kthread_worker transaction_worker;

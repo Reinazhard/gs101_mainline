@@ -141,9 +141,6 @@ static int lwis_open(struct inode *node, struct file *fp)
 	/* Empty hash table for client enrolled buffers */
 	hash_init(lwis_client->enrolled_buffers);
 
-	/* Initialize the allocator */
-	lwis_allocator_init(lwis_dev);
-
 	kthread_init_work(&lwis_client->transaction_work, transaction_work_func);
 	kthread_init_work(&lwis_client->io_bus_work, io_bus_process_work_func);
 
@@ -267,9 +264,6 @@ static int lwis_release(struct inode *node, struct file *fp)
 	bool is_client_enabled = lwis_client->is_enabled;
 
 	dev_info(lwis_dev->dev, "Closing instance %d\n", iminor(node));
-
-	/* Release the allocator and its cache */
-	lwis_allocator_release(lwis_dev);
 
 	mutex_lock(&lwis_dev->interclient_lock);
 	release_client(lwis_client);
@@ -1518,7 +1512,6 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 
 	/* Initialize the spinlock */
 	spin_lock_init(&lwis_dev->lock);
-	spin_lock_init(&lwis_dev->allocator_lock);
 
 	if (lwis_dev->type == DEVICE_TYPE_TOP) {
 		lwis_dev->top_dev = lwis_dev;
@@ -1764,9 +1757,14 @@ static int __init lwis_base_device_init(void)
 	memset(&core, 0, sizeof(struct lwis_core));
 	mutex_init(&core.lock);
 
+	ret = lwis_transaction_caches_init();
+	if (ret)
+		return ret;
+
 	ret = lwis_register_base_device();
 	if (ret) {
 		pr_err("Failed to register LWIS base (%d)\n", ret);
+		lwis_transaction_caches_destroy();
 		return ret;
 	}
 
@@ -1828,6 +1826,7 @@ ioreg_failure:
 	lwis_top_device_deinit();
 top_failure:
 	lwis_unregister_base_device();
+	lwis_transaction_caches_destroy();
 	return ret;
 }
 
@@ -1924,6 +1923,7 @@ static void __exit lwis_driver_exit(void)
 
 	/* Unregister base lwis device */
 	lwis_transaction_flush_deferred_free();
+	lwis_transaction_caches_destroy();
 	lwis_unregister_base_device();
 }
 
