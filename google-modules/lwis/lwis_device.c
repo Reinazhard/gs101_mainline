@@ -38,6 +38,7 @@
 #include "lwis_periodic_io.h"
 #include "lwis_pinctrl.h"
 #include "lwis_platform.h"
+#include "lwis_platform_dma.h"
 #include "lwis_transaction.h"
 #include "lwis_util.h"
 #include "lwis_version.h"
@@ -1936,6 +1937,7 @@ static void __exit lwis_driver_exit(void)
 
 	/* Unregister base lwis device */
 	lwis_transaction_flush_deferred_free();
+	lwis_platform_dma_cleanup();
 	lwis_event_caches_destroy();
 	lwis_transaction_caches_destroy();
 	lwis_unregister_base_device();

@@ -313,8 +313,6 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_disenroll_%s",
 		  lwis_client->lwis_dev->name);
 	LWIS_ATRACE_FUNC_BEGIN(lwis_client->lwis_dev, trace_name);
-	lwis_platform_dma_buffer_unmap(lwis_client->lwis_dev, buffer->dma_buf_attachment,
-				       buffer->info.dma_vaddr);
 	dma_buf_unmap_attachment(buffer->dma_buf_attachment, buffer->sg_table,
 				 buffer->dma_direction);
 	dma_buf_detach(buffer->dma_buf, buffer->dma_buf_attachment);
