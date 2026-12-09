@@ -54,29 +54,22 @@ static bool is_valid_connected_device(struct lwis_device *lwis_dev,
  */
 static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus_manager)
 {
-	struct lwis_process_queue *high_priority_process_queue = NULL;
-	struct list_head *request, *request_tmp;
-	struct lwis_process_request *processing_node;
-	struct lwis_client *processing_client = NULL;
-	struct lwis_device *processing_dev = NULL;
+	struct lwis_process_queue *high_priority_process_queue;
+	struct lwis_client *processing_client;
+	struct lwis_device *processing_dev;
 	unsigned long flags;
 
 	if (!bus_manager)
 		return;
 
 	high_priority_process_queue = &bus_manager->high_priority_transaction_queue;
-	if (!high_priority_process_queue)
-		return;
 
 	spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
-
-	if (lwis_process_request_queue_is_empty(high_priority_process_queue)) {
-		spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
-		return;
-	}
-	list_for_each_safe(request, request_tmp, &high_priority_process_queue->head) {
-		processing_node = list_entry(request, struct lwis_process_request, request_node);
-		processing_client = processing_node->requesting_client;
+	while (!list_empty(&high_priority_process_queue->head)) {
+		processing_client = list_first_entry(&high_priority_process_queue->head,
+						     struct lwis_client, high_priority_node);
+		list_del_init(&processing_client->high_priority_node);
+		high_priority_process_queue->number_of_nodes--;
 		processing_dev = processing_client->lwis_dev;
 		if (lwis_bus_manager_debug) {
 			dev_info(processing_dev->dev,
@@ -86,8 +79,7 @@ static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus
 		if (is_valid_connected_device(processing_dev, bus_manager)) {
 			spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
 			lwis_process_transactions_in_queue(
-				processing_node->requesting_client,
-				/*process_high_priority_transaction=*/true);
+				processing_client, /*process_high_priority_transaction=*/true);
 			spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
 		}
 
@@ -96,13 +88,7 @@ static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus
 				 "Removing client %s(%p) from high priority queue on bus %s\n",
 				 processing_dev->name, processing_client, bus_manager->bus_name);
 		}
-		list_del(&processing_node->request_node);
-		processing_node->requesting_client = NULL;
-		kfree(processing_node);
-		processing_node = NULL;
-		high_priority_process_queue->number_of_nodes--;
 	}
-
 	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
 }
 
@@ -205,12 +191,13 @@ static void stop_kthread_workers(struct lwis_bus_manager *bus_manager, struct lw
 	if (!bus_manager)
 		return;
 
-	if (!IS_ERR(bus_manager->bus_worker_thread)) {
+	if (!IS_ERR_OR_NULL(bus_manager->bus_worker_thread)) {
 		if (lwis_bus_manager_debug)
 			dev_err(lwis_dev->dev, "%s: destroying LWIS Bus Manager thread\n",
 				__func__);
 
 		kthread_stop(bus_manager->bus_worker_thread);
+		bus_manager->bus_worker_thread = NULL;
 	}
 }
 
@@ -301,6 +288,8 @@ static void destroy_bus_manager(struct lwis_bus_manager *bus_manager, struct lwi
 		return;
 
 	dev_dbg(lwis_dev->dev, "Destroying LWIS Bus Manager: %s\n", bus_manager->bus_name);
+	stop_kthread_workers(bus_manager, lwis_dev);
+
 	mutex_lock(&bus_manager->process_queue_lock);
 	for (i = 0; i < MAX_DEVICE_PRIORITY_LEVELS; i++)
 		lwis_process_request_queue_destroy(&bus_manager->bus_process_queue[i]);
@@ -359,12 +348,11 @@ void lwis_bus_manager_process_worker_queue(struct lwis_client *client)
 	struct lwis_client *client_to_process;
 	struct lwis_device *lwis_dev_to_process;
 	struct lwis_process_queue *process_queue;
-	struct lwis_process_request *process_request;
-
-	struct list_head *client_node, *client_tmp_node;
 
 	lwis_dev = client->lwis_dev;
 	bus_manager = lwis_bus_manager_get(lwis_dev);
+	if (!bus_manager)
+		return;
 
 	if (lwis_bus_manager_debug)
 		dev_info(lwis_dev->dev, "%s scheduled by %s\n", bus_manager->bus_name,
@@ -373,22 +361,8 @@ void lwis_bus_manager_process_worker_queue(struct lwis_client *client)
 	mutex_lock(&bus_manager->process_queue_lock);
 	for (i = 0; i < MAX_DEVICE_PRIORITY_LEVELS; i++) {
 		process_queue = &bus_manager->bus_process_queue[i];
-		list_for_each_safe(client_node, client_tmp_node, &process_queue->head) {
+		list_for_each_entry(client_to_process, &process_queue->head, bus_process_node) {
 			process_high_priority_transaction_queue(bus_manager);
-
-			process_request =
-				list_entry(client_node, struct lwis_process_request, request_node);
-			if (!process_request) {
-				dev_err(lwis_dev->dev, "LWIS Bus Worker process_request is null\n");
-				break;
-			}
-
-			client_to_process = process_request->requesting_client;
-			if (!client_to_process) {
-				dev_err(lwis_dev->dev,
-					"LWIS Bus Worker client_to_process is null\n");
-				break;
-			}
 
 			lwis_dev_to_process = client_to_process->lwis_dev;
 			if (!lwis_dev_to_process) {
@@ -429,6 +403,7 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 	struct lwis_ioreg_device *ioreg_dev;
 	int bus_handle;
 	int32_t bus_type;
+	bool created_bus_manager = false;
 
 	/* Create Bus Manager for Specific Device Types */
 	switch (lwis_dev->type) {
@@ -453,6 +428,7 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 		if (!bus_manager)
 			return -ENOMEM;
 
+		created_bus_manager = true;
 		bus_manager->bus_id = bus_handle;
 		bus_manager->bus_type = bus_type;
 		set_bus_manager_name(bus_manager);
@@ -519,9 +495,11 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 
 error_creating_bus_manager:
 	dev_err(lwis_dev->dev, "Error creating LWIS Bus Manager\n");
-	delete_bus_manager_id_in_list(bus_handle, bus_type);
-	stop_kthread_workers(bus_manager, lwis_dev);
-	kfree(bus_manager);
+	if (created_bus_manager) {
+		delete_bus_manager_id_in_list(bus_handle, bus_type);
+		stop_kthread_workers(bus_manager, lwis_dev);
+		kfree(bus_manager);
+	}
 	return -EINVAL;
 }
 
@@ -547,16 +525,17 @@ void lwis_bus_manager_disconnect_device(struct lwis_device *lwis_dev)
 		connected_lwis_device = list_entry(
 			connected_device_node, struct lwis_connected_device, connected_device_node);
 
-		/* Reset the bus manager pointer for this LWIS device. */
-		if (lwis_check_device_type(lwis_dev, DEVICE_TYPE_I2C)) {
-			i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
-			i2c_dev->i2c_bus_manager = NULL;
-		} else if (lwis_check_device_type(lwis_dev, DEVICE_TYPE_IOREG)) {
-			ioreg_dev = container_of(lwis_dev, struct lwis_ioreg_device, base_dev);
-			ioreg_dev->ioreg_bus_manager = NULL;
-		}
-
 		if (connected_lwis_device->connected_device == lwis_dev) {
+			/* Reset the bus manager pointer for this LWIS device. */
+			if (lwis_check_device_type(lwis_dev, DEVICE_TYPE_I2C)) {
+				i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
+				i2c_dev->i2c_bus_manager = NULL;
+			} else if (lwis_check_device_type(lwis_dev, DEVICE_TYPE_IOREG)) {
+				ioreg_dev = container_of(lwis_dev, struct lwis_ioreg_device,
+							 base_dev);
+				ioreg_dev->ioreg_bus_manager = NULL;
+			}
+
 			list_del(&connected_lwis_device->connected_device_node);
 			kfree(connected_lwis_device);
 			bus_manager->number_of_connected_devices--;
@@ -669,106 +648,6 @@ void lwis_bus_manager_list_deinitialize(void)
 }
 
 /*
- * do_client_connect:
- * Connect client to the bus manager processing node list.
- */
-static int do_client_connect(struct lwis_client *connecting_client,
-			     struct lwis_bus_manager *bus_manager,
-			     struct lwis_process_request *client_node, int device_priority)
-{
-	struct lwis_process_queue *process_queue;
-	struct lwis_process_request *connecting_client_node;
-
-	process_queue = &bus_manager->bus_process_queue[device_priority];
-
-	if ((client_node) && (client_node->requesting_client == connecting_client)) {
-		dev_info(connecting_client->lwis_dev->dev,
-			 "LWIS client already connected %s(%p) to bus %s\n",
-			 connecting_client->lwis_dev->name, connecting_client,
-			 bus_manager->bus_name);
-		return 0;
-	}
-
-	connecting_client_node = kzalloc(sizeof(struct lwis_process_request), GFP_KERNEL);
-	if (!connecting_client_node)
-		return -ENOMEM;
-
-	connecting_client_node->requesting_client = connecting_client;
-	INIT_LIST_HEAD(&connecting_client_node->request_node);
-	list_add_tail(&connecting_client_node->request_node, &process_queue->head);
-	process_queue->number_of_nodes++;
-	dev_info(connecting_client->lwis_dev->dev, "Connecting client %s(%p) to bus %s\n",
-		 connecting_client->lwis_dev->name, connecting_client, bus_manager->bus_name);
-	return 0;
-}
-
-/*
- * do_client_disconnect:
- * Disconnect client from the bus manager processing node list.
- */
-static int do_client_disconnect(struct lwis_client *disconnecting_client,
-				struct lwis_bus_manager *bus_manager,
-				struct lwis_process_request *disconnecting_client_node,
-				int device_priority)
-{
-	struct lwis_process_queue *process_queue = &bus_manager->bus_process_queue[device_priority];
-
-	dev_info(disconnecting_client->lwis_dev->dev,
-		 "Disconnecting LWIS client %s(%p) from bus %s\n",
-		 disconnecting_client->lwis_dev->name, disconnecting_client, bus_manager->bus_name);
-	list_del(&disconnecting_client_node->request_node);
-	disconnecting_client_node->requesting_client = NULL;
-	kfree(disconnecting_client_node);
-	process_queue->number_of_nodes--;
-	return 0;
-}
-
-/*
- * find_client:
- * Find the client on the bus manager to connect/disconnect from the processing
- * node list.
- */
-static int find_client(int device_priority, struct lwis_bus_manager *bus_manager,
-		       struct lwis_client *client, enum lwis_client_connection connection_status)
-{
-	struct list_head *request, *request_tmp;
-	struct lwis_process_queue *process_queue;
-	struct lwis_process_request *client_node;
-
-	process_queue = &bus_manager->bus_process_queue[device_priority];
-	if (!lwis_process_request_queue_is_empty(process_queue)) {
-		list_for_each_safe(request, request_tmp, &process_queue->head) {
-			client_node =
-				list_entry(request, struct lwis_process_request, request_node);
-			if (client_node->requesting_client != client)
-				continue;
-
-			if (connection_status == CLIENT_CONNECT) {
-				return do_client_connect(client, bus_manager, client_node,
-							 device_priority);
-			} else if (connection_status == CLIENT_DISCONNECT) {
-				return do_client_disconnect(client, bus_manager, client_node,
-							    device_priority);
-			} else {
-				dev_err(client->lwis_dev->dev,
-					"Invalid client connection status %d", connection_status);
-				return -EINVAL;
-			}
-		}
-	}
-
-	/*
-	 * Connect the client if:
-	 * 1. The process queue is empty.
-	 * 2. If there is no matching client found durnig the search in the exiting queue.
-	 */
-	if (connection_status == CLIENT_CONNECT)
-		return do_client_connect(client, bus_manager, NULL, device_priority);
-
-	return 0;
-}
-
-/*
  * get_device_priority_and_bus_manager:
  * Get the device priority and LWIS Bus Manager handle for the client.
  */
@@ -828,34 +707,35 @@ static int get_device_priority_and_bus_manager(struct lwis_client *client, int *
 	return 0;
 }
 
-/*
- * lwis_bus_manager_connect_client:
- * Connects a lwis client to the bus manager to be processed by the worker.
- * The client will be connected to the appropriate priority queue based
- * on the LWIS device priority specified in the dts for the LWIS device node.
- * LWIS client is always connected when a new instance of client is
- * created.
- */
 int lwis_bus_manager_connect_client(struct lwis_client *connecting_client)
 {
 	int ret;
 	int device_priority = MAX_DEVICE_PRIORITY_LEVELS;
 	struct lwis_bus_manager *bus_manager = NULL;
+	struct lwis_process_queue *process_queue;
 
 	ret = get_device_priority_and_bus_manager(connecting_client, &device_priority,
 						  &bus_manager);
 	if (ret || !bus_manager)
 		return ret;
 
-	/*
-	 * Search for existing client node in the queue, if client is already connected
-	 * to this bus then don't create a new client node.
-	 */
 	mutex_lock(&bus_manager->process_queue_lock);
-	ret = find_client(device_priority, bus_manager, connecting_client, CLIENT_CONNECT);
+	process_queue = &bus_manager->bus_process_queue[device_priority];
+	if (list_empty(&connecting_client->bus_process_node)) {
+		list_add_tail(&connecting_client->bus_process_node, &process_queue->head);
+		process_queue->number_of_nodes++;
+		dev_info(connecting_client->lwis_dev->dev, "Connecting client %s(%p) to bus %s\n",
+			 connecting_client->lwis_dev->name, connecting_client,
+			 bus_manager->bus_name);
+	} else {
+		dev_info(connecting_client->lwis_dev->dev,
+			 "LWIS client already connected %s(%p) to bus %s\n",
+			 connecting_client->lwis_dev->name, connecting_client,
+			 bus_manager->bus_name);
+	}
 	mutex_unlock(&bus_manager->process_queue_lock);
 
-	return ret;
+	return 0;
 }
 
 /*
@@ -872,6 +752,8 @@ void lwis_bus_manager_disconnect_client(struct lwis_client *disconnecting_client
 	int ret;
 	int device_priority = MAX_DEVICE_PRIORITY_LEVELS;
 	struct lwis_bus_manager *bus_manager = NULL;
+	struct lwis_process_queue *process_queue;
+	unsigned long flags;
 
 	ret = get_device_priority_and_bus_manager(disconnecting_client, &device_priority,
 						  &bus_manager);
@@ -879,8 +761,25 @@ void lwis_bus_manager_disconnect_client(struct lwis_client *disconnecting_client
 		return;
 
 	mutex_lock(&bus_manager->process_queue_lock);
-	find_client(device_priority, bus_manager, disconnecting_client, CLIENT_DISCONNECT);
+	process_queue = &bus_manager->bus_process_queue[device_priority];
+	if (!list_empty(&disconnecting_client->bus_process_node)) {
+		dev_info(disconnecting_client->lwis_dev->dev,
+			 "Disconnecting LWIS client %s(%p) from bus %s\n",
+			 disconnecting_client->lwis_dev->name, disconnecting_client,
+			 bus_manager->bus_name);
+		list_del_init(&disconnecting_client->bus_process_node);
+		process_queue->number_of_nodes--;
+	}
 	mutex_unlock(&bus_manager->process_queue_lock);
+
+	spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
+	if (!list_empty(&disconnecting_client->high_priority_node)) {
+		list_del_init(&disconnecting_client->high_priority_node);
+		bus_manager->high_priority_transaction_queue.number_of_nodes--;
+	}
+	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
+
+	kthread_flush_work(&disconnecting_client->io_bus_work);
 }
 
 /*
@@ -894,12 +793,8 @@ void lwis_bus_manager_disconnect_client(struct lwis_client *disconnecting_client
 int lwis_bus_manager_add_high_priority_client(struct lwis_client *client)
 {
 	struct lwis_process_queue *high_priority_process_queue;
-	struct lwis_process_request *high_priority_client_node;
-	struct list_head *request, *request_tmp;
-	struct lwis_process_request *search_node;
 	struct lwis_bus_manager *bus_manager = lwis_bus_manager_get(client->lwis_dev);
 	unsigned long flags;
-	bool add_node = true;
 
 	/*
 	 * Bus manager will be NULL for non-I2C and non-IOREG devices.
@@ -911,46 +806,21 @@ int lwis_bus_manager_add_high_priority_client(struct lwis_client *client)
 		return 0;
 
 	spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
-
 	high_priority_process_queue = &bus_manager->high_priority_transaction_queue;
-	if (!lwis_process_request_queue_is_empty(high_priority_process_queue)) {
-		list_for_each_safe(request, request_tmp, &high_priority_process_queue->head) {
-			search_node =
-				list_entry(request, struct lwis_process_request, request_node);
-			if (search_node->requesting_client == client) {
-				if (lwis_bus_manager_debug) {
-					dev_info(
-						client->lwis_dev->dev,
-						"LWIS client %s(%p) already added to high priority queue on bus %s\n",
-						client->lwis_dev->name, client,
-						bus_manager->bus_name);
-				}
-				add_node = false;
-				break;
-			}
-		}
-	}
-
-	if (add_node) {
-		high_priority_client_node =
-			kzalloc(sizeof(struct lwis_process_request), GFP_ATOMIC);
-		if (!high_priority_client_node) {
-			spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
-			return -ENOMEM;
-		}
-
-		high_priority_client_node->requesting_client = client;
-		INIT_LIST_HEAD(&high_priority_client_node->request_node);
-		list_add_tail(&high_priority_client_node->request_node,
-			      &high_priority_process_queue->head);
+	if (list_empty(&client->high_priority_node)) {
+		list_add_tail(&client->high_priority_node, &high_priority_process_queue->head);
 		high_priority_process_queue->number_of_nodes++;
 		if (lwis_bus_manager_debug) {
 			dev_info(client->lwis_dev->dev,
 				 "Adding client %s(%p) to high priority queue on bus %s\n",
 				 client->lwis_dev->name, client, bus_manager->bus_name);
 		}
+	} else if (lwis_bus_manager_debug) {
+		dev_info(client->lwis_dev->dev,
+			 "LWIS client %s(%p) already added to high priority queue on bus %s\n",
+			 client->lwis_dev->name, client, bus_manager->bus_name);
 	}
-
 	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
+
 	return 0;
 }

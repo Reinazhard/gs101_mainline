@@ -12,16 +12,6 @@
 
 struct lwis_process_queue;
 
-/*
- * lwis_process_request:
- * This maintains the node to identify the devices that
- * have a request to be processed on a given bus
- */
-struct lwis_process_request {
-	struct lwis_client *requesting_client;
-	struct list_head request_node;
-};
-
 bool lwis_process_request_queue_is_empty(struct lwis_process_queue *process_queue);
 
 void lwis_process_request_queue_initialize(struct lwis_process_queue *process_queue);

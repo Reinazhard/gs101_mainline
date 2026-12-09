@@ -338,6 +338,9 @@ struct lwis_client {
 	bool is_enabled;
 	/* Work item to schedule managed LWIS Bus transfers */
 	struct kthread_work io_bus_work;
+	/* List nodes for LWIS Bus Manager normal and high-priority queues */
+	struct list_head bus_process_node;
+	struct list_head high_priority_node;
 	/* Indicates if the client has been issued a flush worker call */
 	enum lwis_client_flush_state flush_state;
 	/* Lock to guard client's flush state changes */

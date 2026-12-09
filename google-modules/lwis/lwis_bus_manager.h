@@ -28,12 +28,6 @@ enum lwis_device_priority_level {
 };
 
 /*
- * enum lwis_client_connection:
- * Defines the client connection status being requested.
- */
-enum lwis_client_connection { CLIENT_CONNECT, CLIENT_DISCONNECT };
-
-/*
  * struct lwis_bus_manager_list:
  * Holds bus manager list
  */

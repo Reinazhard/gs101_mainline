@@ -143,6 +143,8 @@ static int lwis_open(struct inode *node, struct file *fp)
 
 	kthread_init_work(&lwis_client->transaction_work, transaction_work_func);
 	kthread_init_work(&lwis_client->io_bus_work, io_bus_process_work_func);
+	INIT_LIST_HEAD(&lwis_client->bus_process_node);
+	INIT_LIST_HEAD(&lwis_client->high_priority_node);
 
 	/* Start transaction processor task */
 	lwis_transaction_init(lwis_client);

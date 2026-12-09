@@ -15,7 +15,7 @@
  */
 bool lwis_process_request_queue_is_empty(struct lwis_process_queue *process_queue)
 {
-	return (!process_queue || (process_queue && (process_queue->number_of_nodes == 0)));
+	return !process_queue || process_queue->number_of_nodes == 0;
 }
 
 /*
@@ -30,25 +30,18 @@ void lwis_process_request_queue_initialize(struct lwis_process_queue *process_qu
 
 /*
  * lwis_process_request_queue_destroy:
- * Frees all the requests in the queue.
+ * Unlinks all embedded client request nodes from the queue.
  */
 void lwis_process_request_queue_destroy(struct lwis_process_queue *process_queue)
 {
 	struct list_head *request;
 	struct list_head *request_tmp;
-	struct lwis_process_request *process_request;
 
-	if (!process_queue)
-		return;
-
-	if (lwis_process_request_queue_is_empty(process_queue))
+	if (!process_queue || lwis_process_request_queue_is_empty(process_queue))
 		return;
 
 	list_for_each_safe(request, request_tmp, &process_queue->head) {
-		process_request = list_entry(request, struct lwis_process_request, request_node);
-		list_del(&process_request->request_node);
-		process_request->requesting_client = NULL;
-		kfree(process_request);
+		list_del_init(request);
 		process_queue->number_of_nodes--;
 	}
 }
