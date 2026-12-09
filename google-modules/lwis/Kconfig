@@ -9,4 +9,14 @@ config LWIS
       help
 		    This is the LWIS implementation
 
+config LWIS_TEST
+	bool "LWIS virtual test device driver"
+	depends on LWIS
+	default n
+	help
+	  Enable the LWIS virtual test device used for driver unit tests and
+	  synthetic event injection testing. No Pixel production device
+	  references this driver in devicetree, so leave this disabled
+	  unless running LWIS kernel tests.
+
 

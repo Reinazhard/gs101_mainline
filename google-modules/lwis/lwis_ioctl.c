@@ -1354,6 +1354,9 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 static int cmd_fake_event_inject(struct lwis_client *lwis_client, struct lwis_cmd_pkt *header,
 				 struct lwis_cmd_pkt __user *u_msg)
 {
+#if !IS_ENABLED(CONFIG_LWIS_TEST)
+	return -EINVAL;
+#else
 	int ret = 0;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 	int rt_irq;
@@ -1378,6 +1381,7 @@ static int cmd_fake_event_inject(struct lwis_client *lwis_client, struct lwis_cm
 
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+#endif
 }
 
 static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pkt *header,

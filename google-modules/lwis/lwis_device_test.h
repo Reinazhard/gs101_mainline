@@ -28,7 +28,19 @@ struct lwis_test_device {
 	uint8_t scratch_mem[SCRATCH_TEST_DEV_MEMORY_SIZE];
 };
 
+#if IS_ENABLED(CONFIG_LWIS_TEST)
 int lwis_test_device_init(void);
 int lwis_test_device_deinit(void);
+#else
+static inline int lwis_test_device_init(void)
+{
+	return 0;
+}
+
+static inline int lwis_test_device_deinit(void)
+{
+	return 0;
+}
+#endif
 
 #endif /* LWIS_DEVICE_TEST_H_ */

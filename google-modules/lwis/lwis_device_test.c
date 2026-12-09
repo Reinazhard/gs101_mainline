@@ -81,6 +81,8 @@ static int lwis_test_register_io(struct lwis_device *lwis_dev, struct lwis_io_en
 		size_t sum_offset_size;
 
 		rw_batch = &entry->rw_batch;
+		if (!rw_batch->buf || !rw_batch->size_in_bytes)
+			return -EINVAL;
 		if (rw_batch->offset >= SCRATCH_TEST_DEV_MEMORY_SIZE ||
 		    check_add_overflow(rw_batch->offset, rw_batch->size_in_bytes,
 				       &sum_offset_size) ||
@@ -114,6 +116,8 @@ static int lwis_test_register_io(struct lwis_device *lwis_dev, struct lwis_io_en
 		size_t sum_offset_size;
 
 		rw_batch = &entry->rw_batch;
+		if (!rw_batch->buf || !rw_batch->size_in_bytes)
+			return -EINVAL;
 		if (rw_batch->offset >= SCRATCH_TEST_DEV_MEMORY_SIZE ||
 		    check_add_overflow(rw_batch->offset, rw_batch->size_in_bytes,
 				       &sum_offset_size) ||
