@@ -36,8 +36,6 @@ struct bufinfo {
 	struct dma_buf *dmabuf;
 	struct sg_table *sgt;
 	struct dma_buf_attachment *attachment;
-	size_t size;
-	off_t offset;
 	int fd;
 	dma_addr_t iova;
 };
