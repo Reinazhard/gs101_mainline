@@ -262,6 +262,8 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
 	bool free_resources = false;
 
 	if (transaction->is_weak_transaction) {
+		if (transaction->precondition_fence)
+			dma_fence_put(transaction->precondition_fence);
 		*lwis_tx = NULL;
 		lwis_transaction_free_obj(transaction);
 		return;
@@ -754,8 +756,7 @@ void lwis_process_transactions_in_queue(struct lwis_client *client,
 					client->lwis_dev->dev,
 					"Client is disabled. Please enable client to process transactions.");
 			}
-			spin_unlock_irqrestore(&client->transaction_lock, flags);
-			return;
+			break;
 		}
 
 		transaction = list_entry(it_tran, struct lwis_transaction, process_queue_node);
@@ -964,59 +965,26 @@ int lwis_transaction_client_cleanup(struct lwis_client *client)
 	return 0;
 }
 
-int lwis_trigger_event_add_weak_transaction(struct lwis_client *client, int64_t transaction_id,
-					    int64_t event_id, int32_t precondition_fence_fd)
-{
-	struct lwis_transaction *weak_transaction;
-	struct lwis_transaction_event_list *event_list;
-
-	weak_transaction = kzalloc(sizeof(struct lwis_transaction), GFP_ATOMIC);
-	if (!weak_transaction)
-		return -ENOMEM;
-
-	weak_transaction->is_weak_transaction = true;
-	weak_transaction->id = transaction_id;
-	weak_transaction->precondition_fence = NULL;
-	if (precondition_fence_fd >= 0) {
-		struct dma_fence *fence = lwis_dma_fence_get(precondition_fence_fd);
-
-		if (IS_ERR_OR_NULL(fence)) {
-			dev_err(client->lwis_dev->dev, "Unable to get fence with fd=%d",
-				precondition_fence_fd);
-			return -EBADF;
-		}
-		weak_transaction->precondition_fence = fence;
-	}
-
-	event_list = event_list_find_or_create(client, event_id);
-	if (!event_list) {
-		dev_err(client->lwis_dev->dev, "Cannot create transaction event list\n");
-		return -EINVAL;
-	}
-	list_add_tail(&weak_transaction->event_list_node, &event_list->list);
-	lwis_debug_dev_info(
-		client->lwis_dev->dev,
-		"lwis_fence add weak transaction for event id-%lld triggered transaction id %llu",
-		event_id, transaction_id);
-	return 0;
-}
-
 static int check_transaction_param_locked(struct lwis_client *client,
 					  struct lwis_transaction *transaction,
 					  bool is_level_triggered)
 {
-	struct lwis_transaction_info *info = &transaction->info;
-	struct lwis_device *lwis_dev = client->lwis_dev;
+	struct lwis_transaction_info *info;
+	struct lwis_device *lwis_dev;
 
 	if (!client) {
 		pr_err("Client is NULL while checking transaction parameter.\n");
 		return -ENODEV;
 	}
 
+	lwis_dev = client->lwis_dev;
+
 	if (!transaction) {
 		dev_err(lwis_dev->dev, "Transaction is NULL.\n");
 		return -ENODEV;
 	}
+
+	info = &transaction->info;
 
 	info->id = client->transaction_counter++;
 
@@ -1431,7 +1399,7 @@ static bool should_process_in_event_context(struct lwis_client *client,
 	if (!transaction->info.run_in_event_context)
 		return false;
 
-	if (in_hardirq()) {
+	if (in_interrupt()) {
 		/* I2C read/write cannot be executed in IRQ context */
 		if (client->lwis_dev->type == DEVICE_TYPE_I2C)
 			return false;
@@ -1466,6 +1434,7 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 	int64_t trigger_counter = 0;
 	struct list_head pending_fences;
 	struct list_head local_process_list;
+	bool queued = false;
 	int ret;
 
 	INIT_LIST_HEAD(&pending_fences);
@@ -1492,6 +1461,8 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 			if (transaction == NULL) {
 				/* It means the transaction is already executed or is canceled. */
 				list_del(&weak_transaction->event_list_node);
+				if (weak_transaction->precondition_fence)
+					dma_fence_put(weak_transaction->precondition_fence);
 				lwis_transaction_free_obj(weak_transaction);
 				continue;
 			}
@@ -1499,13 +1470,18 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 			if (transaction->resp->error_code) {
 				if (transaction->pending_submit_init)
 					continue;
-				ret = add_transaction_to_queue_locked(client, transaction);
-				if (ret) {
-					spin_unlock_irqrestore(&client->transaction_lock, flags);
-					return ret;
-				}
+				list_del(&weak_transaction->event_list_node);
+				if (weak_transaction->precondition_fence)
+					dma_fence_put(weak_transaction->precondition_fence);
+				lwis_transaction_free_obj(weak_transaction);
 				hash_del(&transaction->pending_map_node);
-				list_del(&transaction->event_list_node);
+				ret = add_transaction_to_queue_locked(client, transaction);
+				if (ret)
+					cancel_transaction(client, &transaction,
+							   transaction->resp->error_code,
+							   pending_events, &pending_fences, false);
+				else
+					queued = true;
 				continue;
 			}
 
@@ -1522,25 +1498,32 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 				hash_del(&transaction->pending_map_node);
 
 				if (should_process_in_event_context(client, transaction)) {
-					list_del(&transaction->event_list_node);
+					list_del_init(&transaction->event_list_node);
 					list_add_tail(&transaction->event_list_node,
 						      &local_process_list);
 				} else {
-					list_del(&transaction->event_list_node);
-					add_transaction_to_queue_locked(client, transaction);
+					list_del_init(&transaction->event_list_node);
+					ret = add_transaction_to_queue_locked(client, transaction);
+					if (ret)
+						cancel_transaction(client, &transaction, ret,
+								   pending_events, &pending_fences,
+								   false);
+					else
+						queued = true;
 				}
 			}
 			continue;
 		}
 
 		if (transaction->resp->error_code) {
+			list_del_init(&transaction->event_list_node);
 			ret = add_transaction_to_queue_locked(client, transaction);
-			if (ret) {
-				spin_unlock_irqrestore(&client->transaction_lock, flags);
-				return ret;
-			}
-
-			list_del(&transaction->event_list_node);
+			if (ret)
+				cancel_transaction(client, &transaction,
+						   transaction->resp->error_code,
+						   pending_events, &pending_fences, false);
+			else
+				queued = true;
 			continue;
 		}
 
@@ -1552,28 +1535,40 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 		if (trigger_counter == LWIS_EVENT_COUNTER_ON_NEXT_OCCURRENCE ||
 		    trigger_counter == event_counter) {
 			if (should_process_in_event_context(client, transaction)) {
-				list_del(&transaction->event_list_node);
+				list_del_init(&transaction->event_list_node);
 				list_add_tail(&transaction->event_list_node, &local_process_list);
 			} else {
-				list_del(&transaction->event_list_node);
-				add_transaction_to_queue_locked(client, transaction);
+				list_del_init(&transaction->event_list_node);
+				ret = add_transaction_to_queue_locked(client, transaction);
+				if (ret)
+					cancel_transaction(client, &transaction, ret,
+							   pending_events, &pending_fences, false);
+				else
+					queued = true;
 			}
 		} else if (trigger_counter == LWIS_EVENT_COUNTER_EVERY_TIME) {
 			new_instance = new_repeating_transaction_iteration(client, transaction);
 			if (!new_instance) {
 				transaction->resp->error_code = -ENOMEM;
+				list_del_init(&transaction->event_list_node);
 				ret = add_transaction_to_queue_locked(client, transaction);
-				if (ret) {
-					spin_unlock_irqrestore(&client->transaction_lock, flags);
-					return ret;
-				}
-				list_del(&transaction->event_list_node);
+				if (ret)
+					cancel_transaction(client, &transaction,
+							   transaction->resp->error_code,
+							   pending_events, &pending_fences, false);
+				else
+					queued = true;
 				continue;
 			}
 			if (should_process_in_event_context(client, new_instance)) {
 				list_add_tail(&new_instance->event_list_node, &local_process_list);
 			} else {
-				add_transaction_to_queue_locked(client, new_instance);
+				ret = add_transaction_to_queue_locked(client, new_instance);
+				if (ret)
+					cancel_transaction(client, &new_instance, ret,
+							   pending_events, &pending_fences, false);
+				else
+					queued = true;
 			}
 		}
 	}
@@ -1583,14 +1578,14 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
 	/* Process transactions in event context without holding the lock */
 	list_for_each_safe(it_tran, it_tran_tmp, &local_process_list) {
 		transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
-		list_del(&transaction->event_list_node);
+		list_del_init(&transaction->event_list_node);
 
 		process_transaction(client, &transaction, pending_events, &pending_fences,
 				    /*skip_err=*/false, /*check_transaction_limit=*/false,
 				    /*run_in_irq_context=*/true);
 	}
 
-	if (!list_empty(&client->transaction_process_queue))
+	if (queued)
 		lwis_queue_device_worker(client);
 
 	lwis_fences_pending_signal_emit(client->lwis_dev, &pending_fences);
@@ -1603,6 +1598,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 {
 	unsigned long flags = 0;
 	struct lwis_transaction *transaction;
+	bool queued = false;
 	int ret;
 	LIST_HEAD(pending_events);
 	LIST_HEAD(pending_fences);
@@ -1628,14 +1624,16 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 				if (fence_status == LWIS_FENCE_STATUS_SUCCESSFULLY_SIGNALED) {
 					ret = add_transaction_to_queue_locked(client, transaction);
 					if (ret) {
-						spin_unlock_irqrestore(&client->transaction_lock,
-								       flags);
-						return;
+						cancel_transaction(client, &transaction, ret,
+								   &pending_events, &pending_fences,
+								   false);
+					} else {
+						queued = true;
+						lwis_debug_dev_info(
+							client->lwis_dev->dev,
+							"dma_fence %p triggered transaction id %llu",
+							fence, transaction->info.id);
 					}
-					lwis_debug_dev_info(
-						client->lwis_dev->dev,
-						"dma_fence %p triggered transaction id %llu",
-						fence, transaction->info.id);
 				} else {
 					cancel_transaction(client, &transaction, -ECANCELED,
 							   &pending_events, &pending_fences, false);
@@ -1645,7 +1643,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 	}
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 
-	if (!list_empty(&client->transaction_process_queue))
+	if (queued)
 		lwis_queue_device_worker(client);
 
 	lwis_pending_events_emit(client->lwis_dev, &pending_events);

@@ -151,9 +151,6 @@ struct cmd_transaction_submit_ops;
 int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction *transaction,
 			    void *cmd, struct cmd_transaction_submit_ops *ops);
 
-int lwis_trigger_event_add_weak_transaction(struct lwis_client *client, int64_t transaction_id,
-					    int64_t event_id, int32_t precondition_fence_fd);
-
 void lwis_process_transactions_in_queue(struct lwis_client *client,
 					bool process_high_priority_transaction);
 
