@@ -86,7 +86,7 @@ static int register_read(struct lwis_device *lwis_dev, struct lwis_io_entry *rea
 
 	if (read_entry->type == LWIS_IO_ENTRY_READ_BATCH ||
 	    read_entry->type == LWIS_IO_ENTRY_READ_BATCH_V2) {
-		if (!read_entry->rw_batch.size_in_bytes)
+		if (!read_entry->rw_batch.buf || !read_entry->rw_batch.size_in_bytes)
 			return -EINVAL;
 		batch_mode = true;
 		/* Save the userspace buffer address */
@@ -146,7 +146,7 @@ static int register_write(struct lwis_device *lwis_dev, struct lwis_io_entry *wr
 
 	if (write_entry->type == LWIS_IO_ENTRY_WRITE_BATCH ||
 	    write_entry->type == LWIS_IO_ENTRY_WRITE_BATCH_V2) {
-		if (!write_entry->rw_batch.size_in_bytes)
+		if (!write_entry->rw_batch.buf || !write_entry->rw_batch.size_in_bytes)
 			return -EINVAL;
 		batch_mode = true;
 		/* Save the userspace buffer address */
@@ -683,15 +683,14 @@ static int copy_io_entries_from_cmd(struct lwis_device *lwis_dev,
 				    struct lwis_io_entry **k_entries)
 {
 	struct lwis_io_entry *io_entries;
-	uint32_t buf_size;
+	size_t buf_size;
 
 	if (!k_msg->io.num_io_entries) {
 		*k_entries = NULL;
 		return 0;
 	}
 
-	buf_size = sizeof(struct lwis_io_entry) * k_msg->io.num_io_entries;
-	if (buf_size / sizeof(struct lwis_io_entry) != k_msg->io.num_io_entries) {
+	if (check_mul_overflow(sizeof(*io_entries), (size_t)k_msg->io.num_io_entries, &buf_size)) {
 		dev_err(lwis_dev->dev, "Failed to copy io_entries due to integer overflow.\n");
 		return -EOVERFLOW;
 	}
@@ -1282,14 +1281,14 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 		return -EFAULT;
 	}
 
-	mutex_lock(&lwis_dev->interclient_lock);
+	mutex_lock(&lwis_client->lock);
 	/* Peek at the front element of error event queue first */
 	ret = lwis_client_error_event_peek_front(lwis_client, &event);
 	if (ret == 0) {
 		is_error_event = true;
 	} else if (ret != -ENOENT) {
 		dev_err(lwis_dev->dev, "Error dequeueing error event: %d\n", ret);
-		mutex_unlock(&lwis_dev->interclient_lock);
+		mutex_unlock(&lwis_client->lock);
 		header->ret_code = ret;
 		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 	} else {
@@ -1298,7 +1297,7 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 		if (ret) {
 			if (ret != -ENOENT)
 				dev_err(lwis_dev->dev, "Error dequeueing event: %d\n", ret);
-			mutex_unlock(&lwis_dev->interclient_lock);
+			mutex_unlock(&lwis_client->lock);
 			header->ret_code = ret;
 			return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 		}
@@ -1323,7 +1322,7 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 					 event->event_info.payload_size)) {
 				dev_err(lwis_dev->dev, "Failed to copy %zu bytes to user\n",
 					event->event_info.payload_size);
-				mutex_unlock(&lwis_dev->interclient_lock);
+				mutex_unlock(&lwis_client->lock);
 				return -EFAULT;
 			}
 		}
@@ -1341,12 +1340,12 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 
 		if (ret) {
 			dev_err(lwis_dev->dev, "Error dequeueing event: %d\n", ret);
-			mutex_unlock(&lwis_dev->interclient_lock);
+			mutex_unlock(&lwis_client->lock);
 			header->ret_code = ret;
 			return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 		}
 	}
-	mutex_unlock(&lwis_dev->interclient_lock);
+	mutex_unlock(&lwis_client->lock);
 	/* Now let's copy the actual info struct back to user */
 	info.header.ret_code = err;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)&info, sizeof(info));
@@ -1388,6 +1387,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	struct lwis_transaction *k_transaction = NULL;
 	struct lwis_cmd_pkt *resp_header = NULL;
 	struct lwis_device *lwis_dev = client->lwis_dev;
+	u8 cmd_stack[256] __aligned(8);
 	void *cmd;
 	int ret = 0;
 
@@ -1397,10 +1397,14 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 		goto err_exit;
 	}
 
-	cmd = kmalloc(ops->cmd_size, GFP_KERNEL);
-	if (cmd == NULL) {
-		ret = -ENOMEM;
-		goto err_exit;
+	if (ops->cmd_size <= sizeof(cmd_stack)) {
+		cmd = cmd_stack;
+	} else {
+		cmd = kmalloc(ops->cmd_size, GFP_KERNEL);
+		if (cmd == NULL) {
+			ret = -ENOMEM;
+			goto err_exit;
+		}
 	}
 
 	if (copy_from_user(cmd, (void __user *)u_msg, ops->cmd_size)) {
@@ -1446,20 +1450,21 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 		goto err_free_tx;
 	}
 
-	ret = construct_io_entry(client, k_transaction->info.io_entries,
-				 k_transaction->info.num_io_entries,
-				 &k_transaction->info.io_entries);
-	if (ret) {
-		dev_err(lwis_dev->dev, "Failed to prepare lwis io entries for transaction\n");
-		goto err_free_tx;
-	}
-
 	if (k_transaction->info.num_io_entries > 0) {
 		struct lwis_io_bundle *bundle = lwis_io_bundle_alloc(GFP_KERNEL);
+
 		if (!bundle) {
 			ret = -ENOMEM;
-			lwis_transaction_free(lwis_dev, &k_transaction);
-			goto err_free_cmd;
+			goto err_free_tx;
+		}
+		ret = construct_io_entry(client, k_transaction->info.io_entries,
+					 k_transaction->info.num_io_entries,
+					 &k_transaction->info.io_entries);
+		if (ret) {
+			lwis_io_bundle_free(bundle);
+			dev_err(lwis_dev->dev,
+				"Failed to prepare lwis io entries for transaction\n");
+			goto err_free_tx;
 		}
 		atomic_set(&bundle->refcount, 1);
 		bundle->num_io_entries = k_transaction->info.num_io_entries;
@@ -1508,14 +1513,16 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	if (ret)
 		goto err_free_cmd;
 
-	kfree(cmd);
+	if (cmd != cmd_stack)
+		kfree(cmd);
 	return 0;
 
 err_free_tx:
 	lwis_transaction_free_obj(k_transaction);
 
 err_free_cmd:
-	kfree(cmd);
+	if (cmd != cmd_stack)
+		kfree(cmd);
 
 err_exit:
 	header->ret_code = ret;
