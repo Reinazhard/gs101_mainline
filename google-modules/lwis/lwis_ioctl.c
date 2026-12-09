@@ -1398,25 +1398,34 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	}
 
 	ret = ops->populate_transaction_info_from_cmd(cmd, k_transaction);
-	if (ret) {
-		kfree(k_transaction);
-		goto err_free_cmd;
-	}
-
-	if (k_transaction->info.trigger_condition.num_nodes < 0) {
-		dev_err(lwis_dev->dev, "Invalid trigger condition node count %lu\n",
-			k_transaction->info.trigger_condition.num_nodes);
-		ret = -EINVAL;
-		goto err_free_cmd;
-	}
+	if (ret)
+		goto err_free_tx;
 
 	if (k_transaction->info.trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
 		dev_err(lwis_dev->dev,
-			"Trigger condition contains %lu node, more than the limit of %d\n",
+			"Trigger condition contains %zu node, more than the limit of %d\n",
 			k_transaction->info.trigger_condition.num_nodes,
 			LWIS_TRIGGER_NODES_MAX_NUM);
 		ret = -EINVAL;
-		goto err_free_cmd;
+		goto err_free_tx;
+	}
+
+	if (k_transaction->info.num_completion_fences > LWIS_COMPLETION_FENCE_MAX) {
+		dev_err(lwis_dev->dev,
+			"Completion fence count %zu exceeds limit of %d\n",
+			k_transaction->info.num_completion_fences,
+			LWIS_COMPLETION_FENCE_MAX);
+		ret = -EINVAL;
+		goto err_free_tx;
+	}
+
+	if (k_transaction->info.num_nested_transactions > LWIS_NESTED_TRANSACTION_MAX) {
+		dev_err(lwis_dev->dev,
+			"Nested transaction count %zu exceeds limit of %d\n",
+			k_transaction->info.num_nested_transactions,
+			LWIS_NESTED_TRANSACTION_MAX);
+		ret = -EINVAL;
+		goto err_free_tx;
 	}
 
 	ret = construct_io_entry(client, k_transaction->info.io_entries,
@@ -1424,7 +1433,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 				 &k_transaction->info.io_entries);
 	if (ret) {
 		dev_err(lwis_dev->dev, "Failed to prepare lwis io entries for transaction\n");
-		goto err_free_cmd;
+		goto err_free_tx;
 	}
 
 	if (k_transaction->info.num_io_entries > 0) {
@@ -1488,6 +1497,9 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 
 	kfree(cmd);
 	return 0;
+
+err_free_tx:
+	kfree(k_transaction);
 
 err_free_cmd:
 	kfree(cmd);
