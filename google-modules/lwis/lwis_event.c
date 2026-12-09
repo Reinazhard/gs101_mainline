@@ -8,9 +8,10 @@
 #define pr_fmt(fmt) KBUILD_MODNAME "-event: " fmt
 
 #include <linux/kernel.h>
-#include <linux/slab.h>
+#include <linux/overflow.h>
 #include <linux/rculist.h>
 #include <linux/rcupdate.h>
+#include <linux/slab.h>
 
 #include "lwis_device.h"
 #include "lwis_device_top.h"
@@ -24,14 +25,64 @@
 /* Exposes the device id embedded in the event id */
 #define EVENT_OWNER_DEVICE_ID(x) ((x >> LWIS_EVENT_ID_EVENT_CODE_LEN) & 0xFFFF)
 
-#define lwis_dev_err_ratelimited(dev, fmt, ...)                                                    \
-	{                                                                                          \
-		static int64_t timestamp;                                                          \
-		if (ktime_to_ns(lwis_get_time()) - timestamp > 2000000000LL) {                     \
-			dev_err(dev, fmt, ##__VA_ARGS__);                                          \
-			timestamp = ktime_to_ns(lwis_get_time());                                  \
-		}                                                                                  \
+static struct kmem_cache *lwis_event_entry_cache;
+
+int lwis_event_caches_init(void)
+{
+	lwis_event_entry_cache = KMEM_CACHE(lwis_event_entry, 0);
+	if (!lwis_event_entry_cache)
+		return -ENOMEM;
+
+	return 0;
+}
+
+void lwis_event_caches_destroy(void)
+{
+	kmem_cache_destroy(lwis_event_entry_cache);
+	lwis_event_entry_cache = NULL;
+}
+
+static struct lwis_event_entry *event_entry_alloc(int64_t event_id, int64_t event_counter,
+						  int64_t timestamp, const void *payload,
+						  size_t payload_size, gfp_t gfp)
+{
+	struct lwis_event_entry *event;
+
+	if (payload_size > 0 && !payload)
+		return NULL;
+
+	if (payload_size == 0) {
+		event = kmem_cache_alloc(lwis_event_entry_cache, gfp);
+		if (!event)
+			return NULL;
+		event->event_info.payload_buffer = NULL;
+	} else {
+		event = kmalloc(size_add(sizeof(*event), payload_size), gfp);
+		if (!event)
+			return NULL;
+		event->event_info.payload_buffer = (void *)((uint8_t *)event + sizeof(*event));
+		memcpy(event->event_info.payload_buffer, payload, payload_size);
 	}
+
+	event->event_info.event_id = event_id;
+	event->event_info.event_counter = event_counter;
+	event->event_info.timestamp_ns = timestamp;
+	event->event_info.payload_size = payload_size;
+	INIT_LIST_HEAD(&event->node);
+
+	return event;
+}
+
+static void event_entry_free(struct lwis_event_entry *event)
+{
+	if (!event)
+		return;
+
+	if (event->event_info.payload_size == 0)
+		kmem_cache_free(lwis_event_entry_cache, event);
+	else
+		kfree(event);
+}
 
 /*
  * client_event_state_find_locked: Looks through the provided client's
@@ -355,7 +406,7 @@ static void client_event_queue_clear_by_id(struct lwis_client *lwis_client, int6
 		if (event->event_info.event_id == event_id) {
 			list_del(&event->node);
 			lwis_client->event_queue_size--;
-			kfree(event);
+			event_entry_free(event);
 		}
 	}
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
@@ -513,21 +564,9 @@ int lwis_client_event_control_get(struct lwis_client *lwis_client, int64_t event
 	struct lwis_client_event_state *state;
 	unsigned long flags;
 
-	state = lwis_client_event_state_find_or_create(lwis_client, event_id);
-
-	if (IS_ERR_OR_NULL(state)) {
-		dev_err(lwis_client->lwis_dev->dev, "Failed to create new event state\n");
-		return -ENOMEM;
-	}
-
-	/* Re-resolve under the lock; see lwis_client_event_control_set(). */
 	spin_lock_irqsave(&lwis_client->event_lock, flags);
 	state = client_event_state_find_locked(lwis_client, event_id);
-	if (IS_ERR_OR_NULL(state)) {
-		spin_unlock_irqrestore(&lwis_client->event_lock, flags);
-		return -ENOENT;
-	}
-	control->flags = state->event_control.flags;
+	control->flags = state ? state->event_control.flags : 0;
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
 
 	return 0;
@@ -563,7 +602,7 @@ static int event_queue_get_front(struct lwis_client *lwis_client, struct list_he
 		 * and this is a "pop" operation, we can just free the
 		 * event here.
 		 */
-		kfree(event);
+		event_entry_free(event);
 	}
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
 
@@ -581,7 +620,7 @@ static void event_queue_clear(struct lwis_client *lwis_client, struct list_head 
 	list_for_each_safe(it_event, it_tmp, event_queue) {
 		event = list_entry(it_event, struct lwis_event_entry, node);
 		list_del(&event->node);
-		kfree(event);
+		event_entry_free(event);
 	}
 	*event_queue_size = 0;
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
@@ -662,7 +701,7 @@ static int client_event_push_back(struct lwis_client *lwis_client, struct lwis_e
 			list_first_entry(&lwis_client->event_queue, struct lwis_event_entry, node);
 		current_timestamp = lwis_get_time();
 		timestamp_diff = ktime_sub(current_timestamp, first_event->event_info.timestamp_ns);
-		lwis_dev_err_ratelimited(
+		dev_err_ratelimited(
 			lwis_client->lwis_dev->dev,
 			"First event in queue ID: 0x%llx, current timestamp %lld ns, diff: %lld ns\n",
 			event->event_info.event_id, current_timestamp, timestamp_diff);
@@ -955,6 +994,7 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 	/* Flags for IRQ disable */
 	unsigned long flags;
 	bool has_subscriber;
+	int err = 0;
 	int ret;
 
 	/* Lock and disable to prevent event_states from changing */
@@ -982,7 +1022,7 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 	spin_unlock_irqrestore(&lwis_dev->lock, flags);
 
 	/* Emit event to subscriber via top device */
-	if (has_subscriber) {
+	if (has_subscriber && lwis_dev->top_dev) {
 		top_dev = container_of(lwis_dev->top_dev, struct lwis_top_device, base_dev);
 		top_dev->subscribe_ops.notify_event_subscriber(lwis_dev->top_dev, event_id,
 							       event_counter, timestamp);
@@ -1015,33 +1055,22 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 		spin_unlock_irqrestore(&lwis_client->event_lock, event_flags);
 
 		if (emit) {
-			event = kmalloc(sizeof(struct lwis_event_entry) + payload_size, GFP_ATOMIC);
+			event = event_entry_alloc(event_id, event_counter, timestamp, payload,
+						  payload_size, GFP_ATOMIC);
 			if (!event) {
-				rcu_read_unlock();
-				return -ENOMEM;
-			}
-
-			event->event_info.event_id = event_id;
-			event->event_info.event_counter = event_counter;
-			event->event_info.timestamp_ns = timestamp;
-			event->event_info.payload_size = payload_size;
-			if (payload_size > 0) {
-				event->event_info.payload_buffer =
-					(void *)((uint8_t *)event +
-						 sizeof(struct lwis_event_entry));
-				memcpy(event->event_info.payload_buffer, payload, payload_size);
+				if (!err)
+					err = -ENOMEM;
 			} else {
-				event->event_info.payload_buffer = NULL;
-			}
-			ret = client_event_push_back(lwis_client, event);
-			if (ret) {
-				lwis_dev_err_ratelimited(
-					lwis_dev->dev,
-					"Failed to push event to queue: ID 0x%llx Counter %lld\n",
-					event_id, event_counter);
-				kfree(event);
-				rcu_read_unlock();
-				return ret;
+				ret = client_event_push_back(lwis_client, event);
+				if (ret) {
+					dev_err_ratelimited(
+						lwis_dev->dev,
+						"Failed to push event to queue: ID 0x%llx Counter %lld\n",
+						event_id, event_counter);
+					event_entry_free(event);
+					if (!err)
+						err = ret;
+				}
 			}
 		}
 
@@ -1057,13 +1086,13 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 	}
 	rcu_read_unlock();
 
-	return 0;
+	return err;
 }
 
 int lwis_device_event_emit(struct lwis_device *lwis_dev, int64_t event_id, void *payload,
 			   size_t payload_size)
 {
-	int ret;
+	int ret, pending_ret;
 	struct list_head pending_events;
 
 	/* Container to store events that are triggered as a result of this event. */
@@ -1072,14 +1101,13 @@ int lwis_device_event_emit(struct lwis_device *lwis_dev, int64_t event_id, void 
 	/* Emit the original event */
 	ret = device_event_emit_impl(lwis_dev, event_id, payload, payload_size, &pending_events);
 	if (ret) {
-		lwis_dev_err_ratelimited(lwis_dev->dev,
-					 "device_event_emit_impl failed: event ID 0x%llx\n",
-					 event_id);
-		return ret;
+		dev_err_ratelimited(lwis_dev->dev,
+				    "device_event_emit_impl failed: event ID 0x%llx\n", event_id);
 	}
 
-	/* Emit pending events */
-	return lwis_pending_events_emit(lwis_dev, &pending_events);
+	/* Emit pending events even if original delivery failed for a client */
+	pending_ret = lwis_pending_events_emit(lwis_dev, &pending_events);
+	return ret ? ret : pending_ret;
 }
 
 int lwis_pending_event_push(struct list_head *pending_events, int64_t event_id, void *payload,
@@ -1087,19 +1115,9 @@ int lwis_pending_event_push(struct list_head *pending_events, int64_t event_id, 
 {
 	struct lwis_event_entry *event;
 
-	event = kzalloc(sizeof(struct lwis_event_entry) + payload_size, GFP_ATOMIC);
+	event = event_entry_alloc(event_id, 0, 0, payload, payload_size, GFP_ATOMIC);
 	if (!event)
 		return -ENOMEM;
-
-	event->event_info.event_id = event_id;
-	event->event_info.payload_size = payload_size;
-	if (payload_size > 0) {
-		event->event_info.payload_buffer =
-			(void *)((uint8_t *)event + sizeof(struct lwis_event_entry));
-		memcpy(event->event_info.payload_buffer, payload, payload_size);
-	} else {
-		event->event_info.payload_buffer = NULL;
-	}
 
 	list_add_tail(&event->node, pending_events);
 
@@ -1124,7 +1142,7 @@ int lwis_pending_events_emit(struct lwis_device *lwis_dev, struct list_head *pen
 					     event->event_info.event_id);
 		}
 		list_del(&event->node);
-		kfree(event);
+		event_entry_free(event);
 	}
 	return return_val;
 }
@@ -1210,25 +1228,14 @@ void lwis_device_external_event_emit(struct lwis_device *lwis_dev, int64_t event
 		spin_unlock_irqrestore(&lwis_client->event_lock, event_flags);
 
 		if (emit) {
-			event = kmalloc(sizeof(struct lwis_event_entry), GFP_ATOMIC);
-			if (!event) {
-				rcu_read_unlock();
-				return;
-			}
-
-			event->event_info.event_id = event_id;
-			event->event_info.event_counter = event_counter;
-			event->event_info.timestamp_ns = timestamp;
-			event->event_info.payload_size = 0;
-			event->event_info.payload_buffer = NULL;
-			if (client_event_push_back(lwis_client, event)) {
-				lwis_dev_err_ratelimited(
+			event = event_entry_alloc(event_id, event_counter, timestamp, NULL, 0,
+						  GFP_ATOMIC);
+			if (event && client_event_push_back(lwis_client, event)) {
+				dev_err_ratelimited(
 					lwis_dev->dev,
 					"Failed to push event to queue: ID 0x%llx Counter %lld\n",
 					event_id, event_counter);
-				kfree(event);
-				rcu_read_unlock();
-				return;
+				event_entry_free(event);
 			}
 		}
 
@@ -1263,30 +1270,16 @@ void lwis_device_error_event_emit(struct lwis_device *lwis_dev, int64_t event_id
 	rcu_read_lock();
 	/* Notify clients */
 	list_for_each_entry_rcu(lwis_client, &lwis_dev->clients, node) {
-		event = kmalloc(sizeof(struct lwis_event_entry) + payload_size, GFP_ATOMIC);
-		if (!event) {
-			rcu_read_unlock();
-			return;
-		}
+		event = event_entry_alloc(event_id, 0, timestamp, payload, payload_size,
+					  GFP_ATOMIC);
+		if (!event)
+			continue;
 
-		event->event_info.event_id = event_id;
-		event->event_info.event_counter = 0;
-		event->event_info.timestamp_ns = timestamp;
-		event->event_info.payload_size = payload_size;
-		if (payload_size > 0) {
-			event->event_info.payload_buffer =
-				(void *)((uint8_t *)event + sizeof(struct lwis_event_entry));
-			memcpy(event->event_info.payload_buffer, payload, payload_size);
-		} else {
-			event->event_info.payload_buffer = NULL;
-		}
 		if (client_error_event_push_back(lwis_client, event)) {
-			lwis_dev_err_ratelimited(lwis_dev->dev,
-						 "Failed to push error event to queue: ID 0x%llx\n",
-						 event_id);
-			kfree(event);
-			rcu_read_unlock();
-			return;
+			dev_err_ratelimited(lwis_dev->dev,
+					    "Failed to push error event to queue: ID 0x%llx\n",
+					    event_id);
+			event_entry_free(event);
 		}
 	}
 	rcu_read_unlock();

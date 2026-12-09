@@ -331,4 +331,7 @@ int lwis_pending_events_emit(struct lwis_device *lwis_dev, struct list_head *pen
 int lwis_device_event_update_subscriber(struct lwis_device *lwis_dev, int64_t event_id,
 					bool has_subscriber);
 
+int lwis_event_caches_init(void);
+void lwis_event_caches_destroy(void);
+
 #endif /* LWIS_EVENT_H_ */

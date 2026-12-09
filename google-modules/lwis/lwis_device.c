@@ -1763,9 +1763,16 @@ static int __init lwis_base_device_init(void)
 	if (ret)
 		return ret;
 
+	ret = lwis_event_caches_init();
+	if (ret) {
+		lwis_transaction_caches_destroy();
+		return ret;
+	}
+
 	ret = lwis_register_base_device();
 	if (ret) {
 		pr_err("Failed to register LWIS base (%d)\n", ret);
+		lwis_event_caches_destroy();
 		lwis_transaction_caches_destroy();
 		return ret;
 	}
@@ -1828,6 +1835,7 @@ ioreg_failure:
 	lwis_top_device_deinit();
 top_failure:
 	lwis_unregister_base_device();
+	lwis_event_caches_destroy();
 	lwis_transaction_caches_destroy();
 	return ret;
 }
@@ -1925,6 +1933,7 @@ static void __exit lwis_driver_exit(void)
 
 	/* Unregister base lwis device */
 	lwis_transaction_flush_deferred_free();
+	lwis_event_caches_destroy();
 	lwis_transaction_caches_destroy();
 	lwis_unregister_base_device();
 }
