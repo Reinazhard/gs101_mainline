@@ -25,6 +25,7 @@ struct lwis_i2c_device {
 	int address;
 	struct i2c_adapter *adapter;
 	struct i2c_client *client;
+	bool client_owned;
 	struct pinctrl *state_pinctrl;
 	bool set_master_pinctrl_state;
 	/* Group id for I2C lock */

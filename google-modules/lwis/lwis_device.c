@@ -1862,7 +1862,18 @@ static void __exit lwis_driver_exit(void)
 			struct lwis_i2c_device *i2c_dev;
 
 			i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
-			i2c_unregister_device(i2c_dev->client);
+			if (i2c_dev->client_owned) {
+				if (!IS_ERR_OR_NULL(i2c_dev->client))
+					i2c_unregister_device(i2c_dev->client);
+			} else if (!IS_ERR_OR_NULL(i2c_dev->client)) {
+				put_device(&i2c_dev->client->dev);
+			}
+			i2c_dev->client = NULL;
+			i2c_dev->client_owned = false;
+			if (i2c_dev->adapter) {
+				i2c_put_adapter(i2c_dev->adapter);
+				i2c_dev->adapter = NULL;
+			}
 		}
 		/* Relase each client registered with dev */
 		list_for_each_entry_safe(client, client_temp, &lwis_dev->clients, node) {

@@ -61,6 +61,11 @@ static int lwis_i2c_device_enable(struct lwis_device *lwis_dev)
 
 	i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
 
+	if (IS_ERR_OR_NULL(i2c_dev->state_pinctrl) || !i2c_dev->group_i2c_lock) {
+		dev_err(lwis_dev->dev, "i2c pinctrl or lock state is invalid\n");
+		return -EINVAL;
+	}
+
 	/* Enable the I2C bus */
 	mutex_lock(i2c_dev->group_i2c_lock);
 	LWIS_ATRACE_FUNC_BEGIN(lwis_dev, "lwis_i2c_device_enable");
@@ -91,10 +96,11 @@ static int lwis_i2c_device_disable(struct lwis_device *lwis_dev)
 
 	i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
 
-	if (IS_ERR_OR_NULL(i2c_dev->state_pinctrl)) {
-		dev_err(lwis_dev->dev, "i2c state_pinctrl is invalid (%lu)\n",
+	if (IS_ERR_OR_NULL(i2c_dev->state_pinctrl) || !i2c_dev->group_i2c_lock) {
+		dev_err(lwis_dev->dev, "i2c state_pinctrl is invalid (%ld)\n",
 			PTR_ERR(i2c_dev->state_pinctrl));
 		i2c_dev->state_pinctrl = NULL;
+		return -EINVAL;
 	}
 
 #if IS_ENABLED(CONFIG_INPUT_STMVL53L1)
@@ -156,6 +162,23 @@ static int i2c_addr_matcher(struct device *dev, const void *data)
 	return 1;
 }
 
+static void i2c_device_teardown(struct lwis_i2c_device *i2c_dev)
+{
+	if (i2c_dev->client_owned) {
+		if (!IS_ERR_OR_NULL(i2c_dev->client))
+			i2c_unregister_device(i2c_dev->client);
+	} else if (!IS_ERR_OR_NULL(i2c_dev->client)) {
+		put_device(&i2c_dev->client->dev);
+	}
+	i2c_dev->client = NULL;
+	i2c_dev->client_owned = false;
+
+	if (i2c_dev->adapter) {
+		i2c_put_adapter(i2c_dev->adapter);
+		i2c_dev->adapter = NULL;
+	}
+}
+
 static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
 {
 	int ret;
@@ -175,31 +198,52 @@ static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
 	return -EINVAL;
 #endif
 
+	if (i2c_dev->i2c_lock_group_id >= MAX_I2C_LOCK_NUM) {
+		dev_err(i2c_dev->base_dev.dev, "Invalid i2c lock group id: %u\n",
+			i2c_dev->i2c_lock_group_id);
+		i2c_device_teardown(i2c_dev);
+		return -EINVAL;
+	}
+
 	/* Initialize device i2c lock */
 	i2c_dev->group_i2c_lock = &group_i2c_lock[i2c_dev->i2c_lock_group_id];
 	info.addr = i2c_dev->address;
 
 	i2c_dev->client = i2c_new_client_device(i2c_dev->adapter, &info);
-
-	/* New device creation failed, possibly because client with the same
-	 * address is defined, try to find the client instance in the adapter
-	 * and use it here
-	 */
-	if (IS_ERR_OR_NULL(i2c_dev->client)) {
+	if (!IS_ERR_OR_NULL(i2c_dev->client)) {
+		i2c_dev->client_owned = true;
+	} else {
+		/* New device creation failed, possibly because client with the same
+		 * address is defined, try to find the client instance in the adapter
+		 * and use it here
+		 */
 		struct device *idev;
 
+		i2c_dev->client = NULL;
+		i2c_dev->client_owned = false;
 		idev = device_find_child(&i2c_dev->adapter->dev, &i2c_dev->address,
 					 i2c_addr_matcher);
-		i2c_dev->client = i2c_verify_client(idev);
+		if (idev) {
+			i2c_dev->client = i2c_verify_client(idev);
+			if (!i2c_dev->client)
+				put_device(idev);
+		}
 	}
 
 	/* Still getting error in obtaining client, return error */
 	if (IS_ERR_OR_NULL(i2c_dev->client)) {
 		dev_err(i2c_dev->base_dev.dev, "Failed to create or find i2c device\n");
+		i2c_dev->client = NULL;
+		i2c_device_teardown(i2c_dev);
 		return -EINVAL;
 	}
 
 	dev = &i2c_dev->client->dev;
+	if (!dev->parent || !dev->parent->parent) {
+		dev_err(i2c_dev->base_dev.dev, "Missing I2C controller parent device\n");
+		i2c_device_teardown(i2c_dev);
+		return -ENODEV;
+	}
 
 	/* Parent of the client is the i2c block, which is where the i2c state
 	 * pinctrl's are defined
@@ -208,10 +252,12 @@ static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
 	 */
 	pinctrl = devm_pinctrl_get(dev->parent->parent);
 	if (IS_ERR_OR_NULL(pinctrl)) {
-		dev_err(i2c_dev->base_dev.dev, "Cannot instantiate pinctrl instance (%lu)\n",
-			PTR_ERR(pinctrl));
+		ret = pinctrl ? PTR_ERR(pinctrl) : -ENODEV;
+		dev_err(i2c_dev->base_dev.dev, "Cannot instantiate pinctrl instance (%d)\n",
+			ret);
 		i2c_dev->state_pinctrl = NULL;
-		return PTR_ERR(pinctrl);
+		i2c_device_teardown(i2c_dev);
+		return ret;
 	}
 
 	/* Verify that on_i2c or off_i2c strings are present */
@@ -260,6 +306,7 @@ static int lwis_i2c_device_probe(struct platform_device *plat_dev)
 	ret = lwis_bus_manager_create(&i2c_dev->base_dev);
 	if (ret) {
 		dev_err(i2c_dev->base_dev.dev, "Error in i2c bus manager creation\n");
+		i2c_device_teardown(i2c_dev);
 		lwis_base_unprobe(&i2c_dev->base_dev);
 		return ret;
 	}
@@ -274,12 +321,15 @@ static int lwis_i2c_device_suspend(struct device *dev)
 {
 	struct lwis_device *lwis_dev = dev_get_drvdata(dev);
 
-	if (lwis_dev->pm_hibernation == 0) {
+	if (!lwis_dev)
+		return 0;
+
+	if (READ_ONCE(lwis_dev->pm_hibernation) == 0) {
 		/* Allow the device to enter PM hibernation, e.g., flash driver. */
 		return 0;
 	}
 
-	if (lwis_dev->enabled != 0) {
+	if (READ_ONCE(lwis_dev->enabled) != 0) {
 		dev_warn(lwis_dev->dev, "Can't suspend because %s is in use!\n", lwis_dev->name);
 		return -EBUSY;
 	}
@@ -340,12 +390,12 @@ int __init lwis_i2c_device_init(void)
 
 	pr_info("I2C device initialization\n");
 
+	for (i = 0; i < MAX_I2C_LOCK_NUM; ++i)
+		mutex_init(&group_i2c_lock[i]);
+
 	ret = platform_driver_register(&lwis_driver);
 	if (ret)
 		pr_err("platform_driver_register failed: %d\n", ret);
-
-	for (i = 0; i < MAX_I2C_LOCK_NUM; ++i)
-		mutex_init(&group_i2c_lock[i]);
 
 	return ret;
 }
