@@ -8,6 +8,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME "-ioentry: " fmt
 
 #include <linux/delay.h>
+#include <linux/irqflags.h>
+#include <linux/ktime.h>
 #include <linux/preempt.h>
 
 #include "lwis_io_entry.h"
@@ -19,24 +21,34 @@
 
 int lwis_io_entry_poll(struct lwis_device *lwis_dev, struct lwis_io_entry *entry, bool is_short)
 {
-	uint64_t val, start;
+	ktime_t start;
 	uint64_t timeout_ms = entry->read_assert.timeout_ms;
+	bool atomic_ctx = in_interrupt() || irqs_disabled() || !preemptible();
 	int ret = 0;
 	int64_t process_time_ms = 0;
 
-	/* Only read and check once if in_hardirq() */
-	if (in_hardirq())
-		timeout_ms = 0;
+	/* Only read and check once if in atomic context or with zero timeout */
+	if (atomic_ctx || timeout_ms == 0) {
+		ret = lwis_io_entry_read_assert(lwis_dev, entry);
+		if (ret == 0)
+			return 0;
+
+		dev_err(lwis_dev->dev, "Polling timed out: block %d offset 0x%llx\n",
+			entry->read_assert.bid, entry->read_assert.offset);
+		return -ETIMEDOUT;
+	}
 
 	/* Read until getting the expected value or timeout */
-	val = ~entry->read_assert.val;
-	start = ktime_to_ms(lwis_get_time());
-	while (val != entry->read_assert.val) {
+	start = lwis_get_time();
+	for (;;) {
+		int64_t elapsed_ms;
+
 		ret = lwis_io_entry_read_assert(lwis_dev, entry);
 		if (ret == 0)
 			break;
 
-		if (ktime_to_ms(lwis_get_time()) - start > timeout_ms) {
+		elapsed_ms = ktime_ms_delta(lwis_get_time(), start);
+		if (elapsed_ms > 0 && (uint64_t)elapsed_ms >= timeout_ms) {
 			ret = lwis_io_entry_read_assert(lwis_dev, entry);
 			if (ret == 0)
 				break;
@@ -55,7 +67,7 @@ int lwis_io_entry_poll(struct lwis_device *lwis_dev, struct lwis_io_entry *entry
 		}
 	}
 
-	process_time_ms = ktime_to_ms(lwis_get_time()) - start;
+	process_time_ms = ktime_ms_delta(lwis_get_time(), start);
 
 	if (process_time_ms > DEFAULT_POLLING_TIMEOUT_MS)
 		dev_info(lwis_dev->dev, "IO entry polling processed %lld ms", process_time_ms);
@@ -86,6 +98,11 @@ int lwis_io_entry_wait(struct lwis_device *lwis_dev, struct lwis_io_entry *entry
 {
 	if (entry->wait_us == 0)
 		return 0;
+
+	if (in_interrupt() || irqs_disabled() || !preemptible()) {
+		dev_err(lwis_dev->dev, "Cannot sleep %lluus in atomic context\n", entry->wait_us);
+		return -EINVAL;
+	}
 
 	if (entry->wait_us <= MAX_WAIT_TIME) {
 		usleep_range(entry->wait_us, entry->wait_us + USLEEP_RANGE_DELTA);
