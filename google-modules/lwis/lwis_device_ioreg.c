@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -137,6 +138,7 @@ static int lwis_ioreg_device_probe(struct platform_device *plat_dev)
 	if (ioreg_dev->device_group == LWIS_DEFAULT_DEVICE_GROUP) {
 		ret = lwis_create_kthread_workers(&ioreg_dev->base_dev);
 		if (ret) {
+			lwis_ioreg_list_free(ioreg_dev);
 			lwis_base_unprobe(&ioreg_dev->base_dev);
 			return ret;
 		}
@@ -146,6 +148,9 @@ static int lwis_ioreg_device_probe(struct platform_device *plat_dev)
 				&ioreg_dev->base_dev, ioreg_dev->base_dev.transaction_worker_thread,
 				ioreg_dev->base_dev.transaction_thread_priority);
 			if (ret) {
+				kthread_stop(ioreg_dev->base_dev.transaction_worker_thread);
+				ioreg_dev->base_dev.transaction_worker_thread = NULL;
+				lwis_ioreg_list_free(ioreg_dev);
 				lwis_base_unprobe(&ioreg_dev->base_dev);
 				return ret;
 			}
@@ -155,6 +160,7 @@ static int lwis_ioreg_device_probe(struct platform_device *plat_dev)
 	} else {
 		ret = lwis_bus_manager_create(&ioreg_dev->base_dev);
 		if (ret) {
+			lwis_ioreg_list_free(ioreg_dev);
 			lwis_base_unprobe(&ioreg_dev->base_dev);
 			return ret;
 		}
@@ -170,7 +176,10 @@ static int lwis_ioreg_device_suspend(struct device *dev)
 {
 	struct lwis_device *lwis_dev = dev_get_drvdata(dev);
 
-	if (lwis_dev->enabled != 0) {
+	if (!lwis_dev)
+		return 0;
+
+	if (READ_ONCE(lwis_dev->enabled) != 0) {
 		dev_warn(lwis_dev->dev, "Can't suspend because %s is in use!\n", lwis_dev->name);
 		return -EBUSY;
 	}
