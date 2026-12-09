@@ -51,21 +51,23 @@ static void create_top_device_worker_thread(struct lwis_client *client)
 static void ioctl_pr_err(struct lwis_device *lwis_dev, unsigned int ioctl_type, int errno)
 {
 	unsigned int type = IOCTL_TO_ENUM(ioctl_type);
-	static char type_name[32];
+	const char *type_name;
 	size_t exp_size;
+	bool is_known = true;
 
 	switch (type) {
 	case IOCTL_TO_ENUM(LWIS_CMD_PACKET):
-		strscpy(type_name, STRINGIFY(LWIS_CMD_PACKET), sizeof(type_name));
+		type_name = STRINGIFY(LWIS_CMD_PACKET);
 		exp_size = IOCTL_ARG_SIZE(LWIS_CMD_PACKET);
 		break;
 	default:
-		strscpy(type_name, "UNDEFINED", sizeof(type_name));
+		type_name = "UNDEFINED";
 		exp_size = 0;
+		is_known = false;
 		break;
-	};
+	}
 
-	if (strcmp(type_name, "UNDEFINED") && exp_size != IOCTL_ARG_SIZE(ioctl_type)) {
+	if (is_known && exp_size != IOCTL_ARG_SIZE(ioctl_type)) {
 		dev_err_ratelimited(
 			lwis_dev->dev,
 			"Failed to process %s (errno: %d), expecting argument with length of %zu, got length of %d. Mismatch kernel version?\n",
@@ -2189,7 +2191,7 @@ static int ioctl_handle_cmd_pkt(struct lwis_client *lwis_client,
 		++cmd_count;
 	}
 
-	if (cmd_count >= MAX_CMD_COUNT)
+	if (user_msg)
 		return -EOVERFLOW;
 
 	return ret;
