@@ -8,9 +8,12 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/hashtable.h>
+#include <linux/irqflags.h>
 #include <linux/list.h>
+#include <linux/preempt.h>
 #include <linux/rculist.h>
 #include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include "lwis_buffer.h"
@@ -408,26 +411,43 @@ static int generate_register_io_history(struct lwis_device *lwis_dev, char *buff
 	return 0;
 }
 
-int lwis_debug_print_register_io_history(struct lwis_device *lwis_dev)
+static gfp_t debug_dump_gfp_flags(void)
 {
-	int ret = 0;
-	/* Buffer to store information */
-	const size_t buffer_size = 10240;
-	char *buffer = kmalloc(buffer_size, GFP_KERNEL);
+	return (in_interrupt() || irqs_disabled() || !preemptible()) ? GFP_ATOMIC : GFP_KERNEL;
+}
 
+static int print_generated_info(struct lwis_device *lwis_dev, size_t buffer_size,
+				int (*generate)(struct lwis_device *, char *, size_t),
+				const char *label)
+{
+	int ret;
+	char *buffer;
+
+	if (!lwis_dev) {
+		pr_err("Unknown LWIS device pointer\n");
+		return -EINVAL;
+	}
+
+	buffer = kmalloc(buffer_size, debug_dump_gfp_flags());
 	if (!buffer)
 		return -ENOMEM;
 
-	ret = generate_register_io_history(lwis_dev, buffer, buffer_size);
+	ret = generate(lwis_dev, buffer, buffer_size);
 	if (ret) {
-		dev_err(lwis_dev->dev, "Failed to generate register io history");
+		dev_err(lwis_dev->dev, "Failed to generate %s", label);
 		goto exit;
 	}
 	print_to_log(lwis_dev, buffer);
 
 exit:
 	kfree(buffer);
-	return 0;
+	return ret;
+}
+
+int lwis_debug_print_register_io_history(struct lwis_device *lwis_dev)
+{
+	return print_generated_info(lwis_dev, 10240, generate_register_io_history,
+				    "register io history");
 }
 
 int lwis_debug_print_device_info(struct lwis_device *lwis_dev)
@@ -449,10 +469,15 @@ int lwis_debug_print_device_info(struct lwis_device *lwis_dev)
 int lwis_debug_print_event_states_info(struct lwis_device *lwis_dev, int lwis_event_dump_cnt)
 {
 	int ret = 0;
-	/* Buffer to store information */
 	const size_t buffer_size = 8192;
-	char *buffer = kmalloc(buffer_size, GFP_KERNEL);
+	char *buffer;
 
+	if (!lwis_dev) {
+		pr_err("Unknown LWIS device pointer\n");
+		return -EINVAL;
+	}
+
+	buffer = kmalloc(buffer_size, debug_dump_gfp_flags());
 	if (!buffer)
 		return -ENOMEM;
 
@@ -469,44 +494,13 @@ exit:
 
 int lwis_debug_print_transaction_info(struct lwis_device *lwis_dev)
 {
-	int ret = 0;
-	/* Buffer to store information */
-	const size_t buffer_size = 10240;
-	char *buffer = kmalloc(buffer_size, GFP_KERNEL);
-
-	if (!buffer)
-		return -ENOMEM;
-
-	ret = generate_transaction_info(lwis_dev, buffer, buffer_size);
-	if (ret) {
-		dev_err(lwis_dev->dev, "Failed to generate transaction info");
-		goto exit;
-	}
-	print_to_log(lwis_dev, buffer);
-exit:
-	kfree(buffer);
-	return ret;
+	return print_generated_info(lwis_dev, 10240, generate_transaction_info,
+				    "transaction info");
 }
 
 int lwis_debug_print_buffer_info(struct lwis_device *lwis_dev)
 {
-	int ret = 0;
-	/* Buffer to store information */
-	const size_t buffer_size = 2048;
-	char *buffer = kmalloc(buffer_size, GFP_KERNEL);
-
-	if (!buffer)
-		return -ENOMEM;
-
-	ret = generate_buffer_info(lwis_dev, buffer, buffer_size);
-	if (ret) {
-		dev_err(lwis_dev->dev, "Failed to generate buffer info");
-		goto exit;
-	}
-	print_to_log(lwis_dev, buffer);
-exit:
-	kfree(buffer);
-	return ret;
+	return print_generated_info(lwis_dev, 2048, generate_buffer_info, "buffer info");
 }
 
 void lwis_debug_crash_info_dump(struct lwis_device *lwis_dev)
