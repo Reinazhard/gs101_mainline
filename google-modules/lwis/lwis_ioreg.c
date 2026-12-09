@@ -18,8 +18,11 @@
 
 static int find_block_idx_by_name(struct lwis_ioreg_list *list, char *name)
 {
+	if (!name)
+		return -EINVAL;
+
 	for (int i = 0; i < list->count; ++i) {
-		if (!strcmp(list->block[i].name, name))
+		if (list->block[i].name && !strcmp(list->block[i].name, name))
 			return i;
 	}
 	return -ENOENT;
@@ -44,14 +47,18 @@ static struct lwis_ioreg *get_block_by_idx(struct lwis_ioreg_device *ioreg_dev, 
 static int validate_offset(struct lwis_ioreg_device *ioreg_dev, struct lwis_ioreg *block,
 			   uint64_t offset, size_t size_in_bytes, unsigned int alignment)
 {
-	uint64_t max_uint64 = 0xFFFFFFFFFFFFFFFFll;
+	if (!alignment) {
+		dev_err(ioreg_dev->base_dev.dev, "Invalid ioreg alignment 0\n");
+		return -EINVAL;
+	}
 
 	if (offset % alignment) {
 		dev_err(ioreg_dev->base_dev.dev, "Accessing invalid address! Alignment error\n");
 		return -EFAULT;
 	}
 
-	if ((offset > max_uint64 - size_in_bytes) || (offset + size_in_bytes > block->size)) {
+	if (block->size <= 0 || (offset > U64_MAX - size_in_bytes) ||
+	    (offset + size_in_bytes > (uint64_t)block->size)) {
 		dev_err(ioreg_dev->base_dev.dev, "Accessing invalid address! Block size is %d.\n",
 			block->size);
 		dev_err(ioreg_dev->base_dev.dev,
@@ -93,7 +100,10 @@ int lwis_ioreg_list_alloc(struct lwis_ioreg_device *ioreg_dev, int num_blocks)
 		return -EINVAL;
 
 	list = &ioreg_dev->reg_list;
-	list->block = kmalloc_array(num_blocks, sizeof(struct lwis_ioreg), GFP_KERNEL);
+	if (list->block)
+		return -EBUSY;
+
+	list->block = kcalloc(num_blocks, sizeof(struct lwis_ioreg), GFP_KERNEL);
 	if (!list->block)
 		return -ENOMEM;
 
@@ -130,6 +140,9 @@ int lwis_ioreg_get(struct lwis_ioreg_device *ioreg_dev, int index, char *name)
 	}
 
 	plat_dev = ioreg_dev->base_dev.plat_dev;
+	if (!plat_dev)
+		return -ENODEV;
+
 	list = &ioreg_dev->reg_list;
 	if (index < 0 || index >= list->count)
 		return -EINVAL;
@@ -137,6 +150,11 @@ int lwis_ioreg_get(struct lwis_ioreg_device *ioreg_dev, int index, char *name)
 	res = platform_get_resource(plat_dev, IORESOURCE_MEM, index);
 	if (!res) {
 		dev_err(ioreg_dev->base_dev.dev, "platform_get_resource error\n");
+		return -EINVAL;
+	}
+	if (resource_size(res) > INT_MAX) {
+		dev_err(ioreg_dev->base_dev.dev, "I/O register space too large (%llu)\n",
+			(unsigned long long)resource_size(res));
 		return -EINVAL;
 	}
 
@@ -172,6 +190,9 @@ int lwis_ioreg_put_by_idx(struct lwis_ioreg_device *ioreg_dev, int index)
 		return -EINVAL;
 
 	devm_iounmap(dev, list->block[index].base);
+	list->block[index].base = NULL;
+	list->block[index].start = 0;
+	list->block[index].size = 0;
 
 	return 0;
 }
@@ -197,14 +218,23 @@ int lwis_ioreg_put_by_name(struct lwis_ioreg_device *ioreg_dev, char *name)
 		return -EINVAL;
 
 	devm_iounmap(dev, list->block[bidx].base);
+	list->block[bidx].base = NULL;
+	list->block[bidx].start = 0;
+	list->block[bidx].size = 0;
 	return 0;
 }
 
 static int ioreg_read_batch_internal(void __iomem *base, uint64_t offset, int value_bits,
 				     size_t size_in_bytes, uint8_t *buf)
 {
-	int i;
+	size_t i;
 	uint8_t *addr = (uint8_t *)base + offset;
+
+	if (!buf || !size_in_bytes)
+		return -EINVAL;
+
+	if (value_bits != 8 && value_bits != 16 && value_bits != 32 && value_bits != 64)
+		return -EINVAL;
 
 	if (size_in_bytes & ((value_bits / 8) - 1)) {
 		pr_err("Read buf size (%zu) not divisible by %d (bitwidth = %d)\n", size_in_bytes,
@@ -239,8 +269,14 @@ static int ioreg_read_batch_internal(void __iomem *base, uint64_t offset, int va
 static int ioreg_write_batch_internal(void __iomem *base, uint64_t offset, int value_bits,
 				      size_t size_in_bytes, uint8_t *buf, bool is_offset_fixed)
 {
-	int i;
+	size_t i;
 	uint8_t *addr = (uint8_t *)base + offset;
+
+	if (!buf || !size_in_bytes)
+		return -EINVAL;
+
+	if (value_bits != 8 && value_bits != 16 && value_bits != 32 && value_bits != 64)
+		return -EINVAL;
 
 	if (size_in_bytes & ((value_bits / 8) - 1)) {
 		pr_err("Write buf size (%zu) not divisible by %d (bitwidth = %d)\n", size_in_bytes,
@@ -332,6 +368,11 @@ int lwis_ioreg_io_entry_rw(struct lwis_ioreg_device *ioreg_dev, struct lwis_io_e
 {
 	int ret;
 	unsigned long flags;
+
+	if (!ioreg_dev) {
+		pr_err("LWIS IOREG device is NULL\n");
+		return -ENODEV;
+	}
 
 	spin_lock_irqsave(&ioreg_dev->base_dev.lock, flags);
 	ret = lwis_ioreg_io_entry_rw_locked(ioreg_dev, entry, access_size);
@@ -464,7 +505,10 @@ int lwis_ioreg_read(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t off
 	if (!ioreg_dev) {
 		pr_err("LWIS IOREG device is NULL\n");
 		return -ENODEV;
-	};
+	}
+
+	if (!value)
+		return -EINVAL;
 
 	block = get_block_by_idx(ioreg_dev, index);
 	if (IS_ERR_OR_NULL(block))
@@ -481,14 +525,19 @@ int lwis_ioreg_read(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t off
 		internal_offset = offset & ~offset_mask;
 	}
 
-	// Access_size is bitwidth
-	// and validate_offset expects size of bytes
-	ret = validate_offset(ioreg_dev, block, internal_offset, access_size / 8,
+	/*
+	 * ioreg_read_internal always reads native_value_bitwidth bits from
+	 * internal_offset, so bounds-check the full native access width.
+	 */
+	ret = validate_offset(ioreg_dev, block, internal_offset,
+			      native_value_bitwidth / BITS_PER_BYTE,
 			      ioreg_dev->base_dev.native_addr_bitwidth / 8);
 	if (ret)
 		return ret;
 
 	ret = ioreg_read_internal(block->base, internal_offset, native_value_bitwidth, value);
+	if (ret)
+		return ret;
 
 	if (access_size != native_value_bitwidth) {
 		*value >>= (offset - internal_offset) * BITS_PER_BYTE;
@@ -496,7 +545,7 @@ int lwis_ioreg_read(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t off
 			*value &= ((1ULL << access_size) - 1);
 	}
 
-	return ret;
+	return 0;
 }
 
 int lwis_ioreg_write(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t offset,
@@ -513,7 +562,7 @@ int lwis_ioreg_write(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t of
 	if (!ioreg_dev) {
 		pr_err("LWIS IOREG device is NULL\n");
 		return -ENODEV;
-	};
+	}
 
 	if (ioreg_dev->base_dev.is_read_only) {
 		dev_err(ioreg_dev->base_dev.dev, "Device is read only\n");
@@ -534,21 +583,26 @@ int lwis_ioreg_write(struct lwis_ioreg_device *ioreg_dev, int index, uint64_t of
 	if (access_size < 64 && access_size != native_value_bitwidth) {
 		offset_mask = native_value_bitwidth / BITS_PER_BYTE - 1;
 		internal_offset = offset & ~offset_mask;
-		value_mask = ((1ULL << access_size) - 1);
-		value_mask <<= (offset - internal_offset) * BITS_PER_BYTE;
-		/* We need to read-modify-write in this case */
-		ioreg_read_internal(block->base, internal_offset, native_value_bitwidth,
-				    &read_value);
-		value <<= (offset - internal_offset) * 8;
-		value = (value & value_mask) | (read_value & ~value_mask);
 	}
 
-	// Access_size is bitwidth
-	// and validate_offset expects size of bytes
-	ret = validate_offset(ioreg_dev, block, internal_offset, access_size / 8,
+	/* Validate bounds before performing any MMIO read-modify-write. */
+	ret = validate_offset(ioreg_dev, block, internal_offset,
+			      native_value_bitwidth / BITS_PER_BYTE,
 			      ioreg_dev->base_dev.native_addr_bitwidth / 8);
 	if (ret)
 		return ret;
+
+	if (access_size < 64 && access_size != native_value_bitwidth) {
+		value_mask = ((1ULL << access_size) - 1);
+		value_mask <<= (offset - internal_offset) * BITS_PER_BYTE;
+		/* We need to read-modify-write in this case */
+		ret = ioreg_read_internal(block->base, internal_offset, native_value_bitwidth,
+					  &read_value);
+		if (ret)
+			return ret;
+		value <<= (offset - internal_offset) * 8;
+		value = (value & value_mask) | (read_value & ~value_mask);
+	}
 
 	return ioreg_write_internal(block->base, internal_offset, native_value_bitwidth, value);
 }
