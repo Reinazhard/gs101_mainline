@@ -1375,7 +1375,6 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	struct lwis_device *lwis_dev = client->lwis_dev;
 	void *cmd;
 	int ret = 0;
-	unsigned long flags;
 
 	if (lwis_dev->type == DEVICE_TYPE_SLC || lwis_dev->type == DEVICE_TYPE_DPM) {
 		dev_err(lwis_dev->dev, "not supported device type: %d\n", lwis_dev->type);
@@ -1483,11 +1482,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	if (lwis_dev->type == DEVICE_TYPE_TOP)
 		create_top_device_worker_thread(client);
 
-	spin_lock_irqsave(&client->transaction_lock, flags);
-	ret = lwis_transaction_submit_locked(client, k_transaction);
-	ops->populate_cmd_info_from_transaction(cmd, k_transaction, ret);
-	spin_unlock_irqrestore(&client->transaction_lock, flags);
-
+	ret = lwis_transaction_submit(client, k_transaction, cmd, ops);
 	if (ret)
 		lwis_transaction_free(lwis_dev, &k_transaction);
 

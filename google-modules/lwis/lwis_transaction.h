@@ -49,6 +49,7 @@ struct lwis_transaction {
 	 * trigger_condition. Will be removed and refactor into an union soon.
 	 */
 	bool is_weak_transaction;
+	bool pending_submit_init;
 	int64_t id;
 	/* List of fences to trigger this transaction */
 	struct list_head trigger_fences;
@@ -135,8 +136,10 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
  * Expects lwis_client->transaction_lock to be acquired before calling
  * the following functions.
  */
-int lwis_transaction_submit_locked(struct lwis_client *client,
-				   struct lwis_transaction *transaction);
+struct cmd_transaction_submit_ops;
+
+int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction *transaction,
+			    void *cmd, struct cmd_transaction_submit_ops *ops);
 int lwis_transaction_replace_locked(struct lwis_client *client,
 				    struct lwis_transaction *transaction);
 

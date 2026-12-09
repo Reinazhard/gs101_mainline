@@ -201,6 +201,14 @@ int lwis_dma_fence_signal_with_status(struct dma_fence *fence, int errno)
 	return 0;
 }
 
+int lwis_dma_fence_get_status_lockless(struct dma_fence *fence)
+{
+	if (!dma_fence_test_signaled_flag(fence))
+		return 0;
+	smp_rmb();
+	return READ_ONCE(fence->error) ?: 1;
+}
+
 static const char *lwis_fence_get_driver_name(struct dma_fence *fence)
 {
 	return "lwis";
@@ -401,57 +409,7 @@ struct dma_fence *lwis_dma_fence_get(int fd)
 	return dma_fence;
 }
 
-static int trigger_event_add_transaction(struct lwis_client *client,
-					 struct lwis_transaction *transaction,
-					 struct lwis_transaction_trigger_event *event)
-{
-	struct lwis_device *lwis_dev = client->lwis_dev;
-	int64_t event_counter;
-	struct lwis_transaction_info *info = &transaction->info;
-	int32_t operator_type = info->trigger_condition.operator_type;
-	size_t all_signaled = info->trigger_condition.num_nodes;
-	int precondition_fence_status = LWIS_FENCE_STATUS_NOT_SIGNALED;
-
-	/* Check if the event has been encountered and if the event counters match. */
-	if (!lwis_device_event_state_get_counter(lwis_dev, event->id, &event_counter) &&
-	    transaction->info.is_level_triggered &&
-	    EXPLICIT_EVENT_COUNTER(event->counter) &&
-	    event->counter == event_counter) {
-		/* The event is currently level triggered, first we need to check if there is a
-		 * precondition fence associated with the event.
-		 */
-		if (event->precondition_fence_fd >= 0) {
-			struct dma_fence *fence = lwis_dma_fence_get(event->precondition_fence_fd);
-
-			if (IS_ERR_OR_NULL(fence)) {
-				dev_err(client->lwis_dev->dev, "Unable to get fence with fd=%d\n",
-					event->precondition_fence_fd);
-				return -EBADF;
-			}
-			precondition_fence_status = dma_fence_get_status(fence);
-			dma_fence_put(fence);
-		}
-		/* If the event is not triggered by a precondition fence, or the precondition fence
-		 * is already signaled, queue the transaction immediately.
-		 */
-		if (event->precondition_fence_fd < 0 ||
-		    precondition_fence_status == LWIS_FENCE_STATUS_SUCCESSFULLY_SIGNALED) {
-			/* The event trigger has been satisfied, so we can increase the signal
-			 * count.
-			 */
-			transaction->signaled_count++;
-			transaction->queue_immediately =
-				operator_type != LWIS_TRIGGER_NODE_OPERATOR_AND ||
-				transaction->signaled_count == all_signaled;
-			return 0;
-		}
-	}
-
-	return lwis_trigger_event_add_weak_transaction(client, info->id, event->id,
-						       event->precondition_fence_fd);
-}
-
-static void fence_signal_transaction_cb(struct dma_fence *dma_fence, struct dma_fence_cb *cb)
+void lwis_fence_signal_transaction_cb(struct dma_fence *dma_fence, struct dma_fence_cb *cb)
 {
 	struct lwis_pending_transaction_id *pending_transaction =
 		container_of(cb, struct lwis_pending_transaction_id, fence_cb);
@@ -460,67 +418,120 @@ static void fence_signal_transaction_cb(struct dma_fence *dma_fence, struct dma_
 				       pending_transaction->id);
 }
 
-static int trigger_fence_add_transaction(int fence_fd, struct lwis_client *client,
-					 struct lwis_transaction *transaction)
+int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
+					     struct lwis_transaction *transaction,
+					     struct lwis_prepared_triggers *prep)
 {
-	struct dma_fence *fence;
-	struct lwis_pending_transaction_id *pending_transaction_id;
-	int ret = 0;
+	struct lwis_transaction_info *info;
+	struct lwis_device *lwis_dev;
+	int i, ret;
 
-	pending_transaction_id = kmalloc(sizeof(struct lwis_pending_transaction_id), GFP_ATOMIC);
-	if (!pending_transaction_id)
-		return -ENOMEM;
+	memset(prep, 0, sizeof(*prep));
 
-	fence = lwis_dma_fence_get(fence_fd);
-	if (IS_ERR_OR_NULL(fence)) {
-		kfree(pending_transaction_id);
-		dev_err(client->lwis_dev->dev, "Unable to get fence with error fd=%d\n", fence_fd);
-		return -EBADF;
+	if (!transaction || !client)
+		return -EINVAL;
+
+	info = &transaction->info;
+	lwis_dev = client->lwis_dev;
+
+	ret = lwis_add_completion_fences_to_transaction(client, transaction);
+	if (ret)
+		return ret;
+
+	if (!lwis_triggered_by_condition(transaction))
+		return 0;
+
+	if (info->trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
+		dev_err(lwis_dev->dev,
+			"Trigger condition contains %lu node, more than the limit of %d\n",
+			info->trigger_condition.num_nodes, LWIS_TRIGGER_NODES_MAX_NUM);
+		return -EINVAL;
 	}
 
-	pending_transaction_id->id = transaction->info.id;
-	pending_transaction_id->fence = fence;
-	pending_transaction_id->owner = client;
+	for (i = 0; i < info->trigger_condition.num_nodes; i++) {
+		if (info->trigger_condition.trigger_nodes[i].type == LWIS_TRIGGER_EVENT) {
+			struct lwis_transaction_trigger_event *event =
+				&info->trigger_condition.trigger_nodes[i].event;
+			struct lwis_transaction *weak_tx;
 
-	ret = dma_fence_add_callback(fence, &pending_transaction_id->fence_cb,
-				     fence_signal_transaction_cb);
-	if (ret == -ENOENT) {
-		/* If we are here, the fence was already signaled. */
-		int status = dma_fence_get_status(fence);
+			weak_tx = kzalloc_obj(*weak_tx, GFP_KERNEL);
+			if (!weak_tx) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+			prep->nodes[i].weak_tx = weak_tx;
 
-		lwis_debug_dev_info(
-			client->lwis_dev->dev,
-			"lwis_fence=%p fd=%d not added to transaction id %llu, fence already signaled with error code %d\n",
-			fence, fence_fd, transaction->info.id, status);
+			if (event->precondition_fence_fd >= 0) {
+				struct dma_fence *fence =
+					lwis_dma_fence_get(event->precondition_fence_fd);
 
-		if (!transaction->info.is_level_triggered) {
-			/* If level triggering is disabled, return an error. */
-			kfree(pending_transaction_id);
-			dma_fence_put(fence);
-			return -EINVAL;
+				if (IS_ERR_OR_NULL(fence)) {
+					dev_err(lwis_dev->dev, "Unable to get fence with fd=%d\n",
+						event->precondition_fence_fd);
+					ret = -EBADF;
+					goto err_cleanup;
+				}
+				dma_fence_enable_signaling(fence);
+				prep->nodes[i].fence = fence;
+			}
+		} else {
+			int fence_fd = info->trigger_condition.trigger_nodes[i].fence_fd;
+			struct lwis_pending_transaction_id *pend_id;
+			struct dma_fence *fence;
+
+			pend_id = kmalloc_obj(*pend_id, GFP_KERNEL);
+			if (!pend_id) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+
+			fence = lwis_dma_fence_get(fence_fd);
+			if (IS_ERR_OR_NULL(fence)) {
+				kfree(pend_id);
+				dev_err(lwis_dev->dev, "Unable to get fence with error fd=%d\n",
+					fence_fd);
+				ret = -EBADF;
+				goto err_cleanup;
+			}
+
+			pend_id->fence = fence;
+			pend_id->owner = client;
+			prep->nodes[i].pend_id = pend_id;
 		}
-
-		/* Add it to the list of trigger fences so the transaction put it once it's done
-		 * with it.
-		 */
-		list_add(&pending_transaction_id->node, &transaction->trigger_fences);
-		/* If the transaction's trigger_condition evaluates to true, queue the
-		 * transaction to be executed immediately.
-		 */
-		if (lwis_fence_triggered_condition_ready(transaction, status)) {
-			if (status != LWIS_FENCE_STATUS_SUCCESSFULLY_SIGNALED)
-				transaction->resp->error_code = -ECANCELED;
-			transaction->queue_immediately = true;
-		}
-	} else {
-		list_add(&pending_transaction_id->node, &transaction->trigger_fences);
-		lwis_debug_dev_info(
-			client->lwis_dev->dev,
-			"lwis_fence transaction id %llu added to its trigger fence=%p fd %d ",
-			transaction->info.id, fence, fence_fd);
 	}
 
 	return 0;
+
+err_cleanup:
+	lwis_cleanup_prepared_triggers(transaction, prep);
+	return ret;
+}
+
+void lwis_cleanup_prepared_triggers(struct lwis_transaction *transaction,
+				    struct lwis_prepared_triggers *prep)
+{
+	int i;
+
+	if (!lwis_triggered_by_condition(transaction))
+		return;
+
+	for (i = 0; i < transaction->info.trigger_condition.num_nodes; i++) {
+		if (transaction->info.trigger_condition.trigger_nodes[i].type ==
+		    LWIS_TRIGGER_EVENT) {
+			if (prep->nodes[i].fence) {
+				dma_fence_put(prep->nodes[i].fence);
+				prep->nodes[i].fence = NULL;
+			}
+			if (prep->nodes[i].weak_tx) {
+				kfree(prep->nodes[i].weak_tx);
+				prep->nodes[i].weak_tx = NULL;
+			}
+		} else if (prep->nodes[i].pend_id) {
+			dma_fence_put(prep->nodes[i].pend_id->fence);
+			kfree(prep->nodes[i].pend_id);
+			prep->nodes[i].pend_id = NULL;
+		}
+	}
 }
 
 bool lwis_triggered_by_condition(struct lwis_transaction *transaction)
@@ -564,7 +575,7 @@ bool lwis_event_triggered_condition_ready(struct lwis_transaction *transaction,
 			struct dma_fence *fence = weak_transaction->precondition_fence;
 
 			is_node_signaled = (weak_transaction->precondition_fence != NULL &&
-					    dma_fence_get_status(fence) ==
+					    lwis_dma_fence_get_status_lockless(fence) ==
 						    LWIS_FENCE_STATUS_SUCCESSFULLY_SIGNALED);
 			lwis_debug_info(
 				"TransactionId %lld: event 0x%llx (%lld), precondition fence %d %s signaled",
@@ -633,42 +644,6 @@ bool lwis_fence_triggered_condition_ready(struct lwis_transaction *transaction, 
 	return false;
 }
 
-int lwis_parse_trigger_condition(struct lwis_client *client, struct lwis_transaction *transaction)
-{
-	struct lwis_transaction_info *info;
-	struct lwis_device *lwis_dev;
-	int i, ret;
-
-	if (!transaction || !client)
-		return -EINVAL;
-
-	info = &transaction->info;
-	lwis_dev = client->lwis_dev;
-
-	if (info->trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
-		dev_err(lwis_dev->dev,
-			"Trigger condition contains %lu node, more than the limit of %d\n",
-			info->trigger_condition.num_nodes, LWIS_TRIGGER_NODES_MAX_NUM);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < info->trigger_condition.num_nodes; i++) {
-		if (info->trigger_condition.trigger_nodes[i].type == LWIS_TRIGGER_EVENT) {
-			ret = trigger_event_add_transaction(
-				client, transaction,
-				&info->trigger_condition.trigger_nodes[i].event);
-		} else {
-			ret = trigger_fence_add_transaction(
-				info->trigger_condition.trigger_nodes[i].fence_fd, client,
-				transaction);
-		}
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
 int lwis_initialize_transaction_fences(struct lwis_client *client,
 				       struct lwis_transaction *transaction)
 {
@@ -730,7 +705,7 @@ int lwis_initialize_transaction_fences(struct lwis_client *client,
 static struct lwis_fence_pending_signal *fence_pending_signal_create(struct dma_fence *fence)
 {
 	struct lwis_fence_pending_signal *pending_fence_signal =
-		kmalloc(sizeof(struct lwis_fence_pending_signal), GFP_ATOMIC);
+		kmalloc_obj(*pending_fence_signal, GFP_KERNEL);
 	if (!pending_fence_signal)
 		return NULL;
 

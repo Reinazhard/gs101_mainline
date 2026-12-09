@@ -64,6 +64,20 @@ struct lwis_fence_pending_signal {
 	struct list_head node;
 };
 
+struct lwis_prepared_trigger_node {
+	struct dma_fence *fence;
+	union {
+		struct lwis_transaction *weak_tx;
+		struct lwis_pending_transaction_id *pend_id;
+	};
+	int fence_status;
+	bool already_signaled;
+};
+
+struct lwis_prepared_triggers {
+	struct lwis_prepared_trigger_node nodes[LWIS_TRIGGER_NODES_MAX_NUM];
+};
+
 /*
  * lwis_fence_create: Create a new lwis_fence. Returns `lwis_fence_fds` with new
  * file descriptors and error information.
@@ -104,11 +118,18 @@ bool lwis_event_triggered_condition_ready(struct lwis_transaction *transaction,
 
 bool lwis_fence_triggered_condition_ready(struct lwis_transaction *transaction, int fence_status);
 
+int lwis_dma_fence_get_status_lockless(struct dma_fence *fence);
+
 /*
- *  lwis_parse_trigger_condition: Add the transaction to the associated trigger
- *  fence and event lists.
+ * Prepare and clean up trigger/completion fences outside
+ * client->transaction_lock so fence->lock is never acquired under it.
  */
-int lwis_parse_trigger_condition(struct lwis_client *client, struct lwis_transaction *transaction);
+int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
+					     struct lwis_transaction *transaction,
+					     struct lwis_prepared_triggers *prep);
+void lwis_cleanup_prepared_triggers(struct lwis_transaction *transaction,
+				    struct lwis_prepared_triggers *prep);
+void lwis_fence_signal_transaction_cb(struct dma_fence *dma_fence, struct dma_fence_cb *cb);
 
 /*
  *  lwis_add_completion_fences_to_transaction: Prepares the transaction completion fence list.
