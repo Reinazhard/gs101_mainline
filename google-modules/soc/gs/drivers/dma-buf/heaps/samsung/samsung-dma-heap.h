@@ -87,6 +87,8 @@ int samsung_heap_add(struct device *dev, void *priv,
 struct dma_buf *samsung_export_dmabuf(struct samsung_dma_buffer *buffer,
 				      u32 fd_flags);
 void samsung_track_buffer_destroyed(struct samsung_dma_buffer *buffer);
+int __init dma_iova_cache_init(void);
+void dma_iova_cache_exit(void);
 
 #define DMA_HEAP_VIDEO_PADDING (512)
 #define dma_heap_add_video_padding(len) (PAGE_ALIGN((len) + DMA_HEAP_VIDEO_PADDING))
