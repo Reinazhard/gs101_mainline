@@ -5,19 +5,19 @@
 
 obj-$(CONFIG_BIGWAVE) += bigwave.o
 bigwave-$(CONFIG_BIGWAVE) += bigo.o bigo_pm.o bigo_io.o bigo_of.o bigo_iommu.o bigo_prioq.o
-bigwave-$(ENABLE_SLC) += bigo_slc.o
+ifneq ($(CONFIG_SLC_PARTITION_MANAGER),)
+bigwave-$(CONFIG_BIGWAVE) += bigo_slc.o
+endif
 bigwave-$(CONFIG_DEBUG_FS) += bigo_debug.o
 
 KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
 M ?= $(shell pwd)
 
-KBUILD_OPTIONS += CONFIG_BIGWAVE=m ENABLE_SLC=y
+KBUILD_OPTIONS += CONFIG_BIGWAVE=m
 
 include $(ROOT_DIR)/private/google-modules/soc/gs/Makefile.include
 
-ccflags-y += -I$(srctree)/google-modules/video/gchips/include -DENABLE_SLC=1
-CFLAGS_MODULE += -I$(ROOT_DIR)/private/google-modules/video/gchips/include
-CFLAGS_MODULE += -DENABLE_SLC=1
+ccflags-y += -I$(srctree)/google-modules/video/gchips/include
 
 modules modules_install headers_install clean compile_commands.json:
 	$(MAKE) -C $(KERNEL_SRC) M=$(M) \
