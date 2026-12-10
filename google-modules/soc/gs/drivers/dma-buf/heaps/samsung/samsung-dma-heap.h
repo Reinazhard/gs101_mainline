@@ -44,6 +44,8 @@ struct samsung_dma_buffer {
 	struct list_head attachments;
 	/* Manage buffer resource of attachments and vaddr, vmap_cnt */
 	struct mutex lock;
+	atomic_t noncoherent_mapcnt;
+	atomic_t swiotlb_mapcnt;
 	unsigned long len;
 	struct sg_table sg_table;
 	void *vaddr;

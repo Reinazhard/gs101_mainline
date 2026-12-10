@@ -36,6 +36,8 @@ struct dma_iovm_map {
 	unsigned long attrs;
 	unsigned int mapcnt;
 	enum dma_data_direction dir;
+	bool noncoherent;
+	bool is_swiotlb;
 };
 
 static struct dma_iovm_map *dma_iova_create(struct dma_buf_attachment *a,
@@ -129,6 +131,28 @@ static struct dma_iovm_map *dma_find_iovm_map(struct dma_buf_attachment *a,
 	return NULL;
 }
 
+static void dma_iovm_map_inc(struct samsung_dma_buffer *buffer,
+			     struct dma_iovm_map *iovm_map)
+{
+	if (!iovm_map->mapcnt++) {
+		if (iovm_map->is_swiotlb)
+			atomic_inc(&buffer->swiotlb_mapcnt);
+		else if (iovm_map->noncoherent)
+			atomic_inc(&buffer->noncoherent_mapcnt);
+	}
+}
+
+static void dma_iovm_map_dec(struct samsung_dma_buffer *buffer,
+			     struct dma_iovm_map *iovm_map)
+{
+	if (!--iovm_map->mapcnt) {
+		if (iovm_map->is_swiotlb)
+			atomic_dec(&buffer->swiotlb_mapcnt);
+		else if (iovm_map->noncoherent)
+			atomic_dec(&buffer->noncoherent_mapcnt);
+	}
+}
+
 static struct dma_iovm_map *dma_put_iovm_map(struct dma_buf_attachment *a,
 					     enum dma_data_direction dir)
 {
@@ -138,7 +162,7 @@ static struct dma_iovm_map *dma_put_iovm_map(struct dma_buf_attachment *a,
 	mutex_lock(&buffer->lock);
 	iovm_map = dma_find_iovm_map(a, dir);
 	if (iovm_map) {
-		iovm_map->mapcnt--;
+		dma_iovm_map_dec(buffer, iovm_map);
 
 		if (!iovm_map->mapcnt && (a->dma_map_attrs & DMA_ATTR_SKIP_LAZY_UNMAP)) {
 			list_del(&iovm_map->list);
@@ -168,7 +192,7 @@ static struct dma_iovm_map *dma_get_iovm_map(struct dma_buf_attachment *a,
 	mutex_lock(&buffer->lock);
 	iovm_map = dma_find_iovm_map(a, direction);
 	if (iovm_map) {
-		iovm_map->mapcnt++;
+		dma_iovm_map_inc(buffer, iovm_map);
 		mutex_unlock(&buffer->lock);
 		return iovm_map;
 	}
@@ -194,6 +218,13 @@ static struct dma_iovm_map *dma_get_iovm_map(struct dma_buf_attachment *a,
 		}
 	}
 
+	if (!dev_is_dma_coherent(iovm_map->dev)) {
+		if (sg_dma_is_swiotlb(iovm_map->table.sgl))
+			iovm_map->is_swiotlb = true;
+		else
+			iovm_map->noncoherent = true;
+	}
+
 	mutex_lock(&buffer->lock);
 	dup_iovm_map = dma_find_iovm_map(a, direction);
 	if (!dup_iovm_map) {
@@ -202,7 +233,7 @@ static struct dma_iovm_map *dma_get_iovm_map(struct dma_buf_attachment *a,
 		to_free = iovm_map;
 		iovm_map = dup_iovm_map;
 	}
-	iovm_map->mapcnt++;
+	dma_iovm_map_inc(buffer, iovm_map);
 	mutex_unlock(&buffer->lock);
 
 	if (to_free) {
@@ -257,30 +288,34 @@ static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return;
 
-	dev = dma_heap_get_dev(buffer->heap->dma_heap);
+	if (likely(!atomic_read(&buffer->swiotlb_mapcnt))) {
+		need_sync = atomic_read(&buffer->noncoherent_mapcnt) > 0;
+	} else {
+		mutex_lock(&buffer->lock);
+		list_for_each_entry(iovm_map, &buffer->attachments, list) {
+			if (!iovm_map->mapcnt || dev_is_dma_coherent(iovm_map->dev))
+				continue;
 
-	mutex_lock(&buffer->lock);
-	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (!iovm_map->mapcnt || dev_is_dma_coherent(iovm_map->dev))
-			continue;
-
-		if (sg_dma_is_swiotlb(iovm_map->table.sgl)) {
-			if (for_device)
-				dma_sync_sgtable_for_device(iovm_map->dev,
-							    &iovm_map->table,
-							    direction);
-			else
-				dma_sync_sgtable_for_cpu(iovm_map->dev,
-							 &iovm_map->table,
-							 direction);
-		} else {
-			need_sync = true;
+			if (iovm_map->is_swiotlb) {
+				if (for_device)
+					dma_sync_sgtable_for_device(iovm_map->dev,
+								    &iovm_map->table,
+								    direction);
+				else
+					dma_sync_sgtable_for_cpu(iovm_map->dev,
+								 &iovm_map->table,
+								 direction);
+			} else {
+				need_sync = true;
+			}
 		}
+		mutex_unlock(&buffer->lock);
 	}
-	mutex_unlock(&buffer->lock);
 
 	if (!need_sync)
 		return;
+
+	dev = dma_heap_get_dev(buffer->heap->dma_heap);
 
 	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
 		dma_addr_t dma_addr = phys_to_dma(dev, sg_phys(sg));
@@ -313,8 +348,6 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 {
 	struct samsung_dma_buffer *buffer = dmabuf->priv;
 	struct device *dev;
-	struct dma_iovm_map *iovm_map;
-	bool need_sync = false;
 	struct scatterlist *sg;
 	int i;
 	unsigned int size;
@@ -322,16 +355,8 @@ static void dma_sync_sg_partial(struct dma_buf *dmabuf, enum dma_data_direction 
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return;
 
-	mutex_lock(&buffer->lock);
-	list_for_each_entry(iovm_map, &buffer->attachments, list) {
-		if (iovm_map->mapcnt && !dev_is_dma_coherent(iovm_map->dev)) {
-			need_sync = true;
-			break;
-		}
-	}
-	mutex_unlock(&buffer->lock);
-
-	if (!need_sync)
+	if (!atomic_read(&buffer->noncoherent_mapcnt) &&
+	    !atomic_read(&buffer->swiotlb_mapcnt))
 		return;
 
 	dev = dma_heap_get_dev(buffer->heap->dma_heap);
