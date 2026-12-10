@@ -8,8 +8,8 @@
 #ifndef _BIGO_PRIV_H_
 #define _BIGO_PRIV_H_
 
+#include <linux/atomic.h>
 #include <linux/cdev.h>
-#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/platform_device.h>
@@ -135,7 +135,7 @@ struct bigo_core {
 	wait_queue_head_t worker_stop_wq;
 	wait_queue_head_t worker;
 	struct bigo_prio_array prioq;
-	u32 qos_dirty;
+	atomic_t qos_dirty;
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 	struct notifier_block itmon_nb;
 #endif
