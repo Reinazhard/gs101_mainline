@@ -5,6 +5,7 @@
  * Author: Sidath Senanayake <sidaths@google.com>
  */
 
+#include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/of.h>
 #include <linux/slab.h>
@@ -76,7 +77,7 @@ static int pcm_scheduler_priority_check(struct priority_control_manager_device *
 {
 	int ret;
 	struct device *dev = pcm_dev->data;
-	kuid_t uid = task->cred->uid;
+	kuid_t uid = task_uid(task);
 
 	switch (requested_priority)
 	{
