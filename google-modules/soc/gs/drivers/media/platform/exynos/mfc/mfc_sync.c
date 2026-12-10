@@ -49,11 +49,11 @@ void mfc_get_corelock_ctx(struct mfc_ctx *ctx)
 	mfc_debug(2, "[CORELOCK] get_corelock: cnt %d, migrate %d\n",
 			ctx->corelock.cnt, ctx->corelock.migrate);
 
-	if (ctx->corelock.migrate) {
+	while (ctx->corelock.migrate) {
 		spin_unlock_irqrestore(&ctx->corelock.lock, flags);
 		mfc_debug(2, "[CORELOCK] now migration... start waiting corelock\n");
 		ret = wait_event_timeout(ctx->corelock.migrate_wq,
-				(ctx->corelock.migrate == 0),
+				(READ_ONCE(ctx->corelock.migrate) == 0),
 				msecs_to_jiffies(timeout));
 		if (ret == 0)
 			mfc_ctx_err("[CORELOCK] waiting corelock for migration timed out\n");
@@ -61,6 +61,8 @@ void mfc_get_corelock_ctx(struct mfc_ctx *ctx)
 			mfc_debug(2, "[CORELOCK] finished waiting corelock for migration\n");
 
 		spin_lock_irqsave(&ctx->corelock.lock, flags);
+		if (ret == 0 && ctx->corelock.migrate)
+			break;
 	}
 
 	ctx->corelock.cnt++;
@@ -76,7 +78,7 @@ void mfc_release_corelock_ctx(struct mfc_ctx *ctx)
 
 	ctx->corelock.cnt--;
 	if (ctx->corelock.cnt == 0)
-		wake_up(&ctx->corelock.wq);
+		wake_up_all(&ctx->corelock.wq);
 	else if (ctx->corelock.cnt < 0)
 		mfc_ctx_err("[CORELOCK] wrong corelock cnt %d\n", ctx->corelock.cnt);
 
@@ -121,7 +123,7 @@ void mfc_release_corelock_migrate(struct mfc_ctx *ctx)
 
 	ctx->corelock.migrate = 0;
 	mfc_debug(2, "[CORELOCK] wakeup migration wait\n");
-	wake_up(&ctx->corelock.migrate_wq);
+	wake_up_all(&ctx->corelock.migrate_wq);
 
 	spin_unlock_irqrestore(&ctx->corelock.lock, flags);
 }
@@ -151,9 +153,12 @@ void mfc_wake_up_ctx_migrate(struct mfc_ctx *ctx)
 	wake_up(&ctx->migrate_wq);
 }
 
-#define wait_condition(x, c) (x->int_condition &&		\
-		(R2H_BIT(x->int_reason) & __mfc_r2h_bit_mask(c)))
-#define is_err_cond(x)	((x->int_condition) && (x->int_reason == MFC_REG_R2H_CMD_ERR_RET))
+/* Pair with smp_store_release() in mfc_wake_up_core{,_ctx}(). */
+#define wait_condition(x, c) (smp_load_acquire(&(x)->int_condition) &&	\
+		(R2H_BIT(READ_ONCE((x)->int_reason)) & __mfc_r2h_bit_mask(c)))
+/* Pair with smp_store_release() in mfc_wake_up_core{,_ctx}(). */
+#define is_err_cond(x)	(smp_load_acquire(&(x)->int_condition) &&	\
+		(READ_ONCE((x)->int_reason) == MFC_REG_R2H_CMD_ERR_RET))
 
 /*
  * Return value description
@@ -270,8 +275,8 @@ void mfc_wake_up_core(struct mfc_core *core, unsigned int reason,
 {
 	core->int_reason = reason;
 	core->int_err = err;
-	smp_wmb();
-	WRITE_ONCE(core->int_condition, 1);
+	/* Order int_reason and int_err stores before int_condition = 1. */
+	smp_store_release(&core->int_condition, 1);
 	wake_up(&core->cmd_wq);
 }
 
@@ -281,8 +286,8 @@ void mfc_wake_up_core_ctx(struct mfc_core_ctx *core_ctx, unsigned int reason,
 {
 	core_ctx->int_reason = reason;
 	core_ctx->int_err = err;
-	smp_wmb();
-	WRITE_ONCE(core_ctx->int_condition, 1);
+	/* Order int_reason and int_err stores before int_condition = 1. */
+	smp_store_release(&core_ctx->int_condition, 1);
 	wake_up(&core_ctx->cmd_wq);
 }
 

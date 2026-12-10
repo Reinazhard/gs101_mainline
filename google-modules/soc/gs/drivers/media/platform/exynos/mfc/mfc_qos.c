@@ -43,13 +43,12 @@ static unsigned long framerate_table[][2] = {
 static inline unsigned long __mfc_qos_timespec64_diff(struct timespec64 *to,
 					struct timespec64 *from)
 {
-	unsigned long interval_nsec = (to->tv_sec * NSEC_PER_SEC + to->tv_nsec)
-		- (from->tv_sec * NSEC_PER_SEC + from->tv_nsec);
+	s64 interval_nsec = timespec64_to_ns(to) - timespec64_to_ns(from);
 
 	if (interval_nsec <= 0)
-		interval_nsec = MFC_MAX_INTERVAL * 1000;
+		interval_nsec = (s64)MFC_MAX_INTERVAL * 1000;
 
-	return interval_nsec / 1000;
+	return div_s64(interval_nsec, 1000);
 }
 
 static int __mfc_qos_ts_sort(const void *p0, const void *p1)

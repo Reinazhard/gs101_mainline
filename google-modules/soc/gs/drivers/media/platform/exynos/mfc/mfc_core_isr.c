@@ -1810,7 +1810,10 @@ irqreturn_t mfc_core_top_half_irq(int irq, void *priv)
 	unsigned int err;
 	unsigned int reason;
 
-	core_ctx = core->core_ctx[core->curr_core_ctx];
+	if (core->curr_core_ctx < 0 || core->curr_core_ctx >= MFC_NUM_CONTEXTS)
+		core_ctx = NULL;
+	else
+		core_ctx = core->core_ctx[core->curr_core_ctx];
 	if (!core_ctx) {
 		mfc_core_err("no mfc context to run\n");
 		return IRQ_WAKE_THREAD;
@@ -2117,7 +2120,10 @@ irqreturn_t mfc_core_irq(int irq, void *priv)
 	if (!ret)
 		goto irq_end;
 
-	core_ctx = core->core_ctx[core->curr_core_ctx];
+	if (core->curr_core_ctx < 0 || core->curr_core_ctx >= MFC_NUM_CONTEXTS)
+		core_ctx = NULL;
+	else
+		core_ctx = core->core_ctx[core->curr_core_ctx];
 	if (!core_ctx) {
 		mfc_core_err("no mfc context to run\n");
 		mfc_core_clear_int();
@@ -2134,8 +2140,10 @@ irqreturn_t mfc_core_irq(int irq, void *priv)
 	}
 
 	ret = __mfc_irq_ctx(core, ctx, reason, err);
-	if (!ret)
+	if (!ret) {
+		mfc_release_core_intlock(core_ctx);
 		goto irq_end;
+	}
 
 	/* clean-up interrupt */
 	mfc_core_clear_int();
