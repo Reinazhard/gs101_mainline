@@ -162,17 +162,20 @@ static irqreturn_t trusty_irq_handler(int irq, void *data)
 		if (trusty_irq->percpu) {
 			disable_percpu_irq(irq);
 			irqset = this_cpu_ptr(is->percpu_irqs);
+			if (trusty_irq->enable) {
+				hlist_del(&trusty_irq->node);
+				hlist_add_head(&trusty_irq->node, &irqset->pending);
+			}
 		} else {
 			disable_irq_nosync(irq);
 			irqset = &is->normal_irqs;
+			spin_lock(&is->normal_irqs_lock);
+			if (trusty_irq->enable) {
+				hlist_del(&trusty_irq->node);
+				hlist_add_head(&trusty_irq->node, &irqset->pending);
+			}
+			spin_unlock(&is->normal_irqs_lock);
 		}
-
-		spin_lock(&is->normal_irqs_lock);
-		if (trusty_irq->enable) {
-			hlist_del(&trusty_irq->node);
-			hlist_add_head(&trusty_irq->node, &irqset->pending);
-		}
-		spin_unlock(&is->normal_irqs_lock);
 	}
 
 	trusty_enqueue_nop(is->trusty_dev, NULL);
@@ -487,7 +490,8 @@ static void trusty_irq_free_irqs(struct trusty_irq_state *is)
 		kfree(irq);
 	}
 	hlist_for_each_entry_safe(irq, n,
-				  &this_cpu_ptr(is->percpu_irqs)->inactive,
+				  &per_cpu_ptr(is->percpu_irqs,
+					       cpumask_first(cpu_possible_mask))->inactive,
 				  node) {
 		struct trusty_irq __percpu *trusty_irq_handler_data;
 
@@ -596,7 +600,7 @@ static const struct of_device_id trusty_test_of_match[] = {
 	{},
 };
 
-MODULE_DEVICE_TABLE(trusty, trusty_test_of_match);
+MODULE_DEVICE_TABLE(of, trusty_test_of_match);
 
 static struct platform_driver trusty_irq_driver = {
 	.probe = trusty_irq_probe,
