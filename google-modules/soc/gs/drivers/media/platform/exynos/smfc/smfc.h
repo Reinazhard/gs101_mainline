@@ -10,8 +10,8 @@
 #ifndef _MEDIA_EXYNOS_SMFC_H_
 #define _MEDIA_EXYNOS_SMFC_H_
 
-#include <linux/ktime.h>
 #include <linux/pm_qos.h>
+#include <linux/workqueue.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-mem2mem.h>
@@ -89,9 +89,7 @@ struct smfc_device_data {
 
 /* Set when H/W starts, cleared in irq/timeout handler */
 #define SMFC_DEV_RUNNING	BIT(0)
-/* Set when suspend handler is called, cleared before irq handler returns. */
-#define SMFC_DEV_SUSPENDING	BIT(1)
-/* Set when timeout handler is called, cleared before the handler returns. */
+/* Set when timeout handler is called, cleared before job finishes. */
 #define SMFC_DEV_TIMEDOUT	BIT(3)
 /* Set if HWFC is enabled in device_run, cleared in irq/timeout handler */
 #define SMFC_DEV_OTF_EMUMODE	BIT(4)
@@ -106,6 +104,9 @@ struct smfc_dev {
 	spinlock_t flag_lock; /* lock for updates to @flags */
 	struct mutex video_device_mutex;
 	struct timer_list timer;
+	struct work_struct finish_work;
+	int irq;
+	bool iommu_fault_registered;
 	int device_id;
 	u32 hwver;
 	u32 flags;
@@ -116,9 +117,6 @@ struct smfc_dev {
 	struct exynos_pm_qos_request qosreq_int;
 	struct exynos_pm_qos_request qosreq_mif;
 #endif
-	int bts_id;
-	int core_clk;
-	int bpc;
 	s32 qosreq_int_level;
 	s32 qosreq_mif_level;
 
@@ -198,7 +196,6 @@ struct smfc_ctx {
 	struct v4l2_fh fh;
 	struct v4l2_ctrl_handler v4l2_ctrlhdlr;
 	struct smfc_dev *smfc;
-	ktime_t ktime_beg;
 	u32 flags;
 	/* uncomressed image description */
 	const struct smfc_image_format *img_fmt;
