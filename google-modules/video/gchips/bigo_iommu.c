@@ -57,7 +57,10 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 {
 	struct bufinfo *binfo, *existing;
 	struct dma_buf *dmabuf;
-	unsigned int len;
+	struct scatterlist *sg;
+	dma_addr_t next_iova;
+	u64 total_len = 0;
+	unsigned int i;
 	int rc = 0;
 
 	dmabuf = dma_buf_get(mapping->fd);
@@ -103,14 +106,31 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 		pr_err("failed to dma_buf_map_attachment_unlocked: %d\n", rc);
 		goto fail_map_attachment;
 	}
-	if (!binfo->sgt->sgl || binfo->sgt->nents != 1) {
+	if (!binfo->sgt->sgl || !binfo->sgt->nents) {
+		pr_err("invalid scatterlist for dma buf(%d)\n", mapping->fd);
 		rc = -EINVAL;
 		goto fail_validate_sgt;
 	}
 
 	binfo->iova = sg_dma_address(binfo->sgt->sgl);
-	len = sg_dma_len(binfo->sgt->sgl);
-	if (binfo->iova > U32_MAX || (len && len - 1 > U32_MAX - binfo->iova)) {
+	next_iova = binfo->iova;
+	for_each_sgtable_dma_sg(binfo->sgt, sg, i) {
+		unsigned int seg_len = sg_dma_len(sg);
+
+		if (sg_dma_address(sg) != next_iova) {
+			pr_err("non-contiguous DMA sg for dma buf(%d)\n",
+			       mapping->fd);
+			rc = -EINVAL;
+			goto fail_validate_sgt;
+		}
+		next_iova += seg_len;
+		total_len += seg_len;
+	}
+
+	if (binfo->iova > U32_MAX ||
+	    (total_len && total_len - 1 > U32_MAX - binfo->iova)) {
+		pr_err("IOVA out of 32-bit range for dma buf(%d)\n",
+		       mapping->fd);
 		rc = -ERANGE;
 		goto fail_validate_sgt;
 	}
