@@ -253,7 +253,9 @@ const struct smfc_image_format smfc_image_formats[] = {
 	}
 };
 
-static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc, __u32 v4l2_pixfmt)
+static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc,
+							__u32 v4l2_pixfmt,
+							__u32 type)
 {
 	size_t i;
 
@@ -261,15 +263,16 @@ static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc, _
 		if (smfc_image_formats[i].v4l2_pixfmt == v4l2_pixfmt)
 			return &smfc_image_formats[i];
 
-	dev_warn(smfc->dev, "Pixel format '%08X' not found, YUYV is forced.\n", v4l2_pixfmt);
+	dev_warn(smfc->dev, "Pixel format '%08X' not found, default is forced.\n",
+		 v4l2_pixfmt);
 
-	return V4L2_TYPE_IS_OUTPUT(v4l2_pixfmt) ? SMFC_DEFAULT_OUTPUT_FORMAT
-						: SMFC_DEFAULT_CAPTURE_FORMAT;
+	return V4L2_TYPE_IS_OUTPUT(type) ? SMFC_DEFAULT_OUTPUT_FORMAT
+					 : SMFC_DEFAULT_CAPTURE_FORMAT;
 }
 
 static const char *buf_type_name(__u32 type)
 {
-	return V4L2_TYPE_IS_OUTPUT(type) ? "capture" : "output";
+	return V4L2_TYPE_IS_OUTPUT(type) ? "output" : "capture";
 }
 
 static int smfc_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -285,14 +288,25 @@ static int smfc_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_JPEG_SEC_COMP_QUALITY:
 		ctx->thumb_quality_factor = (unsigned char)ctrl->val;
 		break;
-	case V4L2_CID_JPEG_HWFC_ENABLE:
+	case V4L2_CID_JPEG_HWFC_ENABLE: {
+		struct vb2_queue *src_vq = v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
+		struct vb2_queue *dst_vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+
 		if (!smfc_is_capable(ctx->smfc, V4L2_CAP_EXYNOS_JPEG_HWFC)) {
 			dev_err(ctx->smfc->dev, "HWFC(OTF mode) not supported (ver.%08X)",
 				ctx->smfc->hwver);
 			return -EINVAL;
 		}
+		if ((bool)ctrl->val != (bool)ctx->enable_hwfc &&
+		    ((src_vq && vb2_is_busy(src_vq)) ||
+		     (dst_vq && vb2_is_busy(dst_vq)))) {
+			dev_err(ctx->smfc->dev,
+				"Changing HWFC after REQBUFS is prohibited\n");
+			return -EBUSY;
+		}
 		ctx->enable_hwfc = (unsigned char)ctrl->val;
 		break;
+	}
 	case V4L2_CID_JPEG_RESTART_INTERVAL:
 		ctx->restart_interval = (unsigned char)ctrl->val;
 		break;
@@ -516,27 +530,39 @@ static int smfc_v4l2_g_fmt_mplane(struct file *filp, void *priv,
 				  struct v4l2_format *f)
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
+	bool b2b = !!(ctx->flags & SMFC_CTX_B2B_COMPRESS);
 
-	f->fmt.pix_mp.width = ctx->width;
-	f->fmt.pix_mp.height = ctx->height;
+	f->fmt.pix_mp.width = b2b ? ((ctx->thumb_width << 16) | ctx->width) : ctx->width;
+	f->fmt.pix_mp.height = b2b ? ((ctx->thumb_height << 16) | ctx->height) : ctx->height;
 
 	if (!smfc_is_compressed_type(ctx, f->type)) {
-		int i;
+		unsigned int i, num_bufs = ctx->img_fmt->num_buffers;
+
 		/* uncompressed image */
 		f->fmt.pix_mp.pixelformat = ctx->img_fmt->v4l2_pixfmt;
-		f->fmt.pix_mp.num_planes = ctx->img_fmt->num_buffers;
-		for (i = 0; i < ctx->img_fmt->num_buffers; i++) {
+		f->fmt.pix_mp.num_planes = b2b ? num_bufs * 2 : num_bufs;
+		for (i = 0; i < num_bufs; i++) {
 			f->fmt.pix_mp.plane_fmt[i].bytesperline =
-				(f->fmt.pix_mp.width * ctx->img_fmt->bpp_buf[i]) / 8;
+				(ctx->width * ctx->img_fmt->bpp_buf[i]) / 8;
 			f->fmt.pix_mp.plane_fmt[i].sizeimage =
-					f->fmt.pix_mp.plane_fmt[i].bytesperline;
-			f->fmt.pix_mp.plane_fmt[i].sizeimage *= f->fmt.pix_mp.height;
+				f->fmt.pix_mp.plane_fmt[i].bytesperline * ctx->height;
+			if (b2b) {
+				f->fmt.pix_mp.plane_fmt[num_bufs + i].bytesperline =
+					(ctx->thumb_width * ctx->img_fmt->bpp_buf[i]) / 8;
+				f->fmt.pix_mp.plane_fmt[num_bufs + i].sizeimage =
+					f->fmt.pix_mp.plane_fmt[num_bufs + i].bytesperline *
+					ctx->thumb_height;
+			}
 		}
 	} else {
 		f->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_JPEG;
-		f->fmt.pix_mp.num_planes = 1;
+		f->fmt.pix_mp.num_planes = b2b ? 2 : 1;
 		f->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
 		f->fmt.pix_mp.plane_fmt[0].sizeimage = 0;
+		if (b2b) {
+			f->fmt.pix_mp.plane_fmt[1].bytesperline = 0;
+			f->fmt.pix_mp.plane_fmt[1].sizeimage = 0;
+		}
 	}
 
 	f->fmt.pix_mp.field = 0;
@@ -718,50 +744,10 @@ static bool smfc_v4l2_init_fmt_mplane(const struct smfc_ctx *ctx,
 			pix_mp->plane_fmt[i + j].sizeimage = pix_mp->plane_fmt[i + j].bytesperline;
 			pix_mp->plane_fmt[i + j].sizeimage *= SMFC_FMT_SEC_SIZE(pix_mp->height);
 		}
+		pix_mp->num_planes = smfc_fmt->num_buffers * 2;
 	}
 
 	return true;
-}
-
-static int smfc_v4l2_try_fmt_mplane(struct file *filp, void *priv, struct v4l2_format *f)
-{
-	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
-	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
-								    f->fmt.pix_mp.pixelformat);
-
-	return smfc_v4l2_init_fmt_mplane(ctx, smfc_fmt, f->type, &f->fmt.pix_mp) ? 0 : -EINVAL;
-}
-
-static int smfc_v4l2_prepare_s_fmt(struct smfc_ctx *ctx,
-				   const struct smfc_image_format *smfc_fmt,
-				   __u32 type)
-{
-	enum v4l2_buf_type othertype = V4L2_TYPE_IS_OUTPUT(type) ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
-								   V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	struct vb2_queue *thisvq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, type);
-	struct vb2_queue *othervq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, othertype);
-	u32 flags;
-
-	if (vb2_is_busy(thisvq)) {
-		dev_err(ctx->smfc->dev, "S_FMT after REQBUFS is not allowed\n");
-		return -EBUSY;
-	}
-
-	flags = smfc_config_ctxflag(ctx, SMFC_CTX_COMPRESS,
-				    is_jpeg(smfc_fmt) != V4L2_TYPE_IS_OUTPUT(type));
-
-	if (vb2_is_busy(othervq)) { /* REQBUFSed on other vq */
-		if ((flags & SMFC_CTX_COMPRESS) != (ctx->flags & SMFC_CTX_COMPRESS)) {
-			dev_err(ctx->smfc->dev, "Changing mode is prohibited after reqbufs\n");
-			ctx->flags = flags;
-			return -EBUSY;
-		}
-	}
-
-	/* reset the buf type of vq with the given buf type */
-	thisvq->type = type;
-
-	return 0;
 }
 
 static __u32 v4l2_to_multiplane_type(__u32 type)
@@ -770,18 +756,92 @@ static __u32 v4l2_to_multiplane_type(__u32 type)
 	return V4L2_TYPE_IS_MULTIPLANAR(type) ? type : type + 8;
 }
 
+static int smfc_v4l2_try_fmt_mplane(struct file *filp, void *priv, struct v4l2_format *f)
+{
+	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
+	const struct smfc_image_format *smfc_fmt =
+		smfc_find_format(ctx->smfc, f->fmt.pix_mp.pixelformat, f->type);
+
+	return smfc_v4l2_init_fmt_mplane(ctx, smfc_fmt, f->type, &f->fmt.pix_mp) ? 0 : -EINVAL;
+}
+
+static int smfc_v4l2_prepare_s_fmt(struct smfc_ctx *ctx,
+				   const struct smfc_image_format *smfc_fmt,
+				   __u32 type, bool want_b2b)
+{
+	enum v4l2_buf_type othertype = V4L2_TYPE_IS_OUTPUT(type) ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
+								   V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	struct vb2_queue *thisvq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, type);
+	struct vb2_queue *othervq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, othertype);
+	bool want_compress = is_jpeg(smfc_fmt) != V4L2_TYPE_IS_OUTPUT(type);
+
+	if (!thisvq || !othervq)
+		return -EINVAL;
+
+	if (vb2_is_busy(thisvq)) {
+		dev_err(ctx->smfc->dev, "S_FMT after REQBUFS is not allowed\n");
+		return -EBUSY;
+	}
+
+	if (want_b2b && !smfc_is_capable(ctx->smfc, V4L2_CAP_EXYNOS_JPEG_B2B_COMPRESSION)) {
+		dev_err(ctx->smfc->dev, "back-to-back mode not supported (ver.%08X)",
+			ctx->smfc->hwver);
+		return -EINVAL;
+	}
+
+	if (vb2_is_busy(othervq)) { /* REQBUFSed on other vq */
+		if (want_compress != !!(ctx->flags & SMFC_CTX_COMPRESS) ||
+		    want_b2b != !!(ctx->flags & SMFC_CTX_B2B_COMPRESS) ||
+		    (want_b2b && othervq->type != v4l2_to_multiplane_type(othervq->type))) {
+			dev_err(ctx->smfc->dev, "Changing mode is prohibited after reqbufs\n");
+			return -EBUSY;
+		}
+	}
+
+	return 0;
+}
+
+static void smfc_v4l2_commit_s_fmt(struct smfc_ctx *ctx,
+				   const struct smfc_image_format *smfc_fmt,
+				   __u32 type, bool want_b2b)
+{
+	enum v4l2_buf_type othertype = V4L2_TYPE_IS_OUTPUT(type) ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
+								   V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	struct vb2_queue *thisvq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, type);
+	struct vb2_queue *othervq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, othertype);
+
+	smfc_config_ctxflag(ctx, SMFC_CTX_COMPRESS,
+			    is_jpeg(smfc_fmt) != V4L2_TYPE_IS_OUTPUT(type));
+	smfc_config_ctxflag(ctx, SMFC_CTX_B2B_COMPRESS, want_b2b);
+
+	/* reset the buf type of vq with the given buf type */
+	thisvq->type = type;
+	if (want_b2b)
+		othervq->type = v4l2_to_multiplane_type(othervq->type);
+}
+
 static int smfc_v4l2_s_fmt_mplane(struct file *filp, void *priv, struct v4l2_format *f)
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
-	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
-								    f->fmt.pix_mp.pixelformat);
-	int ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type);
-
-	if (ret)
-		return ret;
+	const struct smfc_image_format *smfc_fmt =
+		smfc_find_format(ctx->smfc, f->fmt.pix_mp.pixelformat, f->type);
+	bool want_b2b;
+	int ret;
 
 	if (!smfc_v4l2_init_fmt_mplane(ctx, smfc_fmt, f->type, &f->fmt.pix_mp))
 		return -EINVAL;
+
+	if (!is_jpeg(smfc_fmt))
+		want_b2b = !!(SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.width) &&
+			      SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.height));
+	else
+		want_b2b = !!(ctx->thumb_width && ctx->thumb_height);
+
+	ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type, want_b2b);
+	if (ret)
+		return ret;
+
+	smfc_v4l2_commit_s_fmt(ctx, smfc_fmt, f->type, want_b2b);
 
 	if (!is_jpeg(smfc_fmt)) {
 		ctx->width = SMFC_FMT_MAIN_SIZE(f->fmt.pix_mp.width);
@@ -795,31 +855,8 @@ static int smfc_v4l2_s_fmt_mplane(struct file *filp, void *priv, struct v4l2_for
 		ctx->crop.height = ctx->height;
 	}
 
-	if (ctx->thumb_width && ctx->thumb_height) {
-		if (!smfc_is_capable(ctx->smfc, V4L2_CAP_EXYNOS_JPEG_B2B_COMPRESSION)) {
-			dev_err(ctx->smfc->dev, "back-to-back mode not supported (ver.%08X)",
-				ctx->smfc->hwver);
-			return -EINVAL;
-		}
-		ctx->flags |= SMFC_CTX_B2B_COMPRESS;
-	} else {
-		ctx->flags &= ~SMFC_CTX_B2B_COMPRESS;
-	}
-
 	if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_JPEG)
 		ctx->img_fmt = smfc_fmt;
-
-	if (ctx->flags & SMFC_CTX_B2B_COMPRESS) {
-		enum v4l2_buf_type buftype =
-			V4L2_TYPE_IS_OUTPUT(f->type) ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
-						       V4L2_BUF_TYPE_VIDEO_OUTPUT;
-		struct vb2_queue *othervq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, buftype);
-		/*
-		 * type change of the current queue is completed in
-		 * smfc_v4l2_prepare_s_fmt()
-		 */
-		othervq->type = v4l2_to_multiplane_type(othervq->type);
-	}
 
 	return 0;
 }
@@ -837,12 +874,13 @@ static bool smfc_v4l2_init_fmt(const struct smfc_ctx *ctx,
 	if (!smfc_check_capable_of_decompression(ctx->smfc, smfc_fmt, type))
 		return false;
 
-	if (!smfc_check_image_size(ctx->smfc->dev, type, smfc_fmt, pix->width, pix->height))
+	if (!__smfc_check_image_size(ctx->smfc->dev, type, smfc_fmt,
+				     pix->width, pix->height))
 		return false;
 	/* informs the user that the format might be changed to the default */
 	pix->pixelformat = smfc_fmt->v4l2_pixfmt;
 	/* JPEG format has zero in smfc_fmt->bpp_buf[0] */
-	pix->bytesperline = (pix->width *  smfc_fmt->bpp_buf[0]) / 8;
+	pix->bytesperline = (pix->width * smfc_fmt->bpp_buf[0]) / 8;
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->field = 0;
 
@@ -852,8 +890,8 @@ static bool smfc_v4l2_init_fmt(const struct smfc_ctx *ctx,
 static int smfc_v4l2_try_fmt(struct file *filp, void *priv, struct v4l2_format *f)
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
-	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
-								    f->fmt.pix.pixelformat);
+	const struct smfc_image_format *smfc_fmt =
+		smfc_find_format(ctx->smfc, f->fmt.pix.pixelformat, f->type);
 
 	return smfc_v4l2_init_fmt(ctx, smfc_fmt, f->type, &f->fmt.pix) ? 0 : -EINVAL;
 }
@@ -861,15 +899,18 @@ static int smfc_v4l2_try_fmt(struct file *filp, void *priv, struct v4l2_format *
 static int smfc_v4l2_s_fmt(struct file *filp, void *priv, struct v4l2_format *f)
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
-	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
-								    f->fmt.pix.pixelformat);
-	int ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type);
-
-	if (ret)
-		return ret;
+	const struct smfc_image_format *smfc_fmt =
+		smfc_find_format(ctx->smfc, f->fmt.pix.pixelformat, f->type);
+	int ret;
 
 	if (!smfc_v4l2_init_fmt(ctx, smfc_fmt, f->type, &f->fmt.pix))
 		return -EINVAL;
+
+	ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type, false);
+	if (ret)
+		return ret;
+
+	smfc_v4l2_commit_s_fmt(ctx, smfc_fmt, f->type, false);
 
 	if (!is_jpeg(smfc_fmt)) {
 		ctx->width = SMFC_FMT_MAIN_SIZE(f->fmt.pix.width);
@@ -894,7 +935,15 @@ static int smfc_v4l2_s_selection(struct file *filp, void *priv, struct v4l2_sele
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
 	unsigned int i;
-	int ret = 0;
+
+	if (s->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+
+	if (!(ctx->flags & SMFC_CTX_COMPRESS) || !V4L2_TYPE_IS_OUTPUT(s->type)) {
+		v4l2_err(&ctx->smfc->v4l2_dev,
+			 "Cropping is only supported on the compression output queue\n");
+		return -EINVAL;
+	}
 
 	if (s->r.left < 0 || s->r.top < 0 || s->r.width < 16 || s->r.height < 16) {
 		v4l2_err(&ctx->smfc->v4l2_dev, "Invalid crop region (%d,%d):%dx%d\n",
@@ -902,63 +951,64 @@ static int smfc_v4l2_s_selection(struct file *filp, void *priv, struct v4l2_sele
 		return -EINVAL;
 	}
 
-	if ((s->r.left + s->r.width) > ctx->width || (s->r.top + s->r.height) > ctx->height) {
+	if ((u64)s->r.left + s->r.width > ctx->width ||
+	    (u64)s->r.top + s->r.height > ctx->height) {
 		v4l2_err(&ctx->smfc->v4l2_dev, "Crop (%d,%d):%dx%d overflows the image %dx%d\n",
 			 s->r.left, s->r.top, s->r.width, s->r.height, ctx->width, ctx->height);
-		return -EINVAL;
-	}
-
-	if (!V4L2_TYPE_IS_OUTPUT(s->type)) {
-		v4l2_err(&ctx->smfc->v4l2_dev, "Cropping on the capture buffer is not supported\n");
 		return -EINVAL;
 	}
 
 	ctx->crop.width = s->r.width;
 	ctx->crop.height = s->r.height;
 
-	for (i = 0 ; i < SMFC_MAX_NUM_COMP; i++) {
+	for (i = 0; i < SMFC_MAX_NUM_COMP; i++) {
 		ctx->crop.po[i] = 0;
 		ctx->crop.so[i] = 0;
 	}
 
-	if (!!smfc_calc_crop(ctx, s))
-		return -EINVAL;
-
-	return ret;
+	return smfc_calc_crop(ctx, s) ? -EINVAL : 0;
 }
 
 static int v4l2_smfc_qbuf(struct file *filp, void *priv, struct v4l2_buffer *buf)
 {
 	struct smfc_ctx *ctx = v4l2_file_to_smfc_ctx(filp);
 	struct vb2_queue *vq;
-	unsigned int index;
+	struct vb2_buffer *vb;
+	struct vb2_v4l2_buffer *vbuf;
+	struct v4l2_m2m_buffer *mbuf;
+	struct vb2_smfc_buffer *sbuf;
+	unsigned int plane;
 
 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, buf->type);
-
-	/*
-	 * sbuf->offset[] holds SMFC_MAX_PLANES entries, and this bounds
-	 * the writes below to that. The read needs its own bound:
-	 * buf->m.planes is a kvmalloc() of buf->length entries sized
-	 * from userspace (v4l2-ioctl.c check_array_args()), indexed here
-	 * by the queue's buffer count. A buf->length of 0 is worse than
-	 * merely short -- the core then allocates no array at all and
-	 * leaves buf->m.planes holding the userspace pointer.
-	 */
-	if (vb2_get_num_buffers(vq) > SMFC_MAX_PLANES) {
+	if (!vq)
 		return -EINVAL;
-	}
 
-	for (index = 0; index < vb2_get_num_buffers(vq); index++) {
-		struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vq->bufs[index]);
-		struct v4l2_m2m_buffer *mbuf = container_of(vbuf, typeof(*mbuf), vb);
-		struct vb2_smfc_buffer *sbuf = container_of(mbuf, typeof(*sbuf), mb);
+	vb = vb2_get_buffer(vq, buf->index);
+	if (!vb)
+		return -EINVAL;
 
-		if (!V4L2_TYPE_IS_OUTPUT(buf->type) &&
-		    V4L2_TYPE_IS_MULTIPLANAR(buf->type) &&
-		    index < buf->length)
-			sbuf->offset[index] = buf->m.planes[index].data_offset;
-		else
-			sbuf->offset[index] = 0;
+	vbuf = to_vb2_v4l2_buffer(vb);
+	mbuf = container_of(vbuf, typeof(*mbuf), vb);
+	sbuf = container_of(mbuf, typeof(*sbuf), mb);
+
+	memset(sbuf->offset, 0, sizeof(sbuf->offset));
+
+	if (!V4L2_TYPE_IS_OUTPUT(buf->type) &&
+	    V4L2_TYPE_IS_MULTIPLANAR(buf->type)) {
+		if (!buf->length || buf->length > SMFC_MAX_PLANES ||
+		    buf->length > vb->num_planes || !buf->m.planes)
+			return -EINVAL;
+
+		for (plane = 0; plane < buf->length; plane++) {
+			unsigned int len = vb->planes[plane].length ?
+					   vb->planes[plane].length :
+					   buf->m.planes[plane].length;
+
+			if (len && buf->m.planes[plane].data_offset >= len)
+				return -EINVAL;
+
+			sbuf->offset[plane] = buf->m.planes[plane].data_offset;
+		}
 	}
 
 	return v4l2_m2m_qbuf(filp, ctx->fh.m2m_ctx, buf);
