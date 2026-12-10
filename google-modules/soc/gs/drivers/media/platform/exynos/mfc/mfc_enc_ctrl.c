@@ -1131,37 +1131,58 @@ static void __mfc_enc_store_buf_ctrls_temporal_svc(int id,
 		struct mfc_enc_params *p,
 		struct temporal_layer_info *temporal_LC)
 {
-	unsigned int num_layer = temporal_LC->temporal_layer_count;
+	unsigned int num_layer = temporal_LC->temporal_layer_count & 0x7;
 	int i;
 
 	switch (id) {
 	case V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_LAYER_CH:
-		p->codec.h264.num_hier_layer = num_layer & 0x7;
-		for (i = 0; i < (num_layer & 0x7); i++)
+		num_layer = min_t(unsigned int, num_layer,
+				  ARRAY_SIZE(p->codec.h264.hier_bit_layer));
+		p->codec.h264.num_hier_layer = num_layer;
+		for (i = 0; i < num_layer; i++)
 			p->codec.h264.hier_bit_layer[i] =
 				temporal_LC->temporal_layer_bitrate[i];
 		break;
 	case V4L2_CID_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_LAYER_CH:
-		p->codec.hevc.num_hier_layer = num_layer & 0x7;
-		for (i = 0; i < (num_layer & 0x7); i++)
+		num_layer = min_t(unsigned int, num_layer,
+				  ARRAY_SIZE(p->codec.hevc.hier_bit_layer));
+		p->codec.hevc.num_hier_layer = num_layer;
+		for (i = 0; i < num_layer; i++)
 			p->codec.hevc.hier_bit_layer[i] =
 				temporal_LC->temporal_layer_bitrate[i];
 		break;
 	case V4L2_CID_MPEG_VIDEO_VP8_HIERARCHICAL_CODING_LAYER_CH:
-		p->codec.vp8.num_hier_layer = num_layer & 0x7;
-		for (i = 0; i < (num_layer & 0x7); i++)
+		num_layer = min_t(unsigned int, num_layer,
+				  ARRAY_SIZE(p->codec.vp8.hier_bit_layer));
+		p->codec.vp8.num_hier_layer = num_layer;
+		for (i = 0; i < num_layer; i++)
 			p->codec.vp8.hier_bit_layer[i] =
 				temporal_LC->temporal_layer_bitrate[i];
 		break;
 	case V4L2_CID_MPEG_VIDEO_VP9_HIERARCHICAL_CODING_LAYER_CH:
-		p->codec.vp9.num_hier_layer = num_layer & 0x7;
-		for (i = 0; i < (num_layer & 0x7); i++)
+		num_layer = min_t(unsigned int, num_layer,
+				  ARRAY_SIZE(p->codec.vp9.hier_bit_layer));
+		p->codec.vp9.num_hier_layer = num_layer;
+		for (i = 0; i < num_layer; i++)
 			p->codec.vp9.hier_bit_layer[i] =
 				temporal_LC->temporal_layer_bitrate[i];
 		break;
 	default:
 		break;
 	}
+}
+
+static bool __mfc_enc_valid_temporal_layer_cnt(int id, unsigned int count)
+{
+	if (count < 1 || count > 7)
+		return false;
+
+	if ((id == V4L2_CID_MPEG_VIDEO_VP8_HIERARCHICAL_CODING_LAYER_CH ||
+	     id == V4L2_CID_MPEG_VIDEO_VP9_HIERARCHICAL_CODING_LAYER_CH) &&
+	    count > 3)
+		return false;
+
+	return true;
 }
 
 static void __mfc_core_enc_set_buf_ctrls_temporal_svc(struct mfc_core *core,
@@ -1181,16 +1202,19 @@ static void __mfc_core_enc_set_buf_ctrls_temporal_svc(struct mfc_core *core,
 		== V4L2_CID_MPEG_VIDEO_VP9_HIERARCHICAL_CODING_LAYER_CH ||
 		buf_ctrl->id
 		== V4L2_CID_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_LAYER_CH) {
+		if (!enc->sh_handle_svc.vaddr) {
+			value = MFC_CORE_READL(buf_ctrl->flag_addr);
+			value &= ~(1 << 10);
+			MFC_CORE_WRITEL(value, buf_ctrl->flag_addr);
+			mfc_ctx_err("[HIERARCHICAL] SVC shared buffer is NULL\n");
+			return;
+		}
+
 		memcpy(&temporal_LC,
 			enc->sh_handle_svc.vaddr, sizeof(struct temporal_layer_info));
 
-		/* Store temporal layer information */
-		__mfc_enc_store_buf_ctrls_temporal_svc(buf_ctrl->id, p,
-				&temporal_LC);
-
-		if(((temporal_LC.temporal_layer_count & 0x7) < 1) ||
-			((temporal_LC.temporal_layer_count > 3) && IS_VP8_ENC(ctx)) ||
-			((temporal_LC.temporal_layer_count > 3) && IS_VP9_ENC(ctx))) {
+		if (!__mfc_enc_valid_temporal_layer_cnt(buf_ctrl->id,
+					temporal_LC.temporal_layer_count)) {
 			/* clear NUM_T_LAYER_CHANGE */
 			value = MFC_CORE_READL(buf_ctrl->flag_addr);
 			value &= ~(1 << 10);
@@ -1199,6 +1223,10 @@ static void __mfc_core_enc_set_buf_ctrls_temporal_svc(struct mfc_core *core,
 					temporal_LC.temporal_layer_count);
 			return;
 		}
+
+		/* Store temporal layer information */
+		__mfc_enc_store_buf_ctrls_temporal_svc(buf_ctrl->id, p,
+				&temporal_LC);
 
 		/* enable RC_BIT_RATE_CHANGE */
 		value = MFC_CORE_READL(buf_ctrl->flag_addr);
@@ -1355,7 +1383,9 @@ static void __mfc_core_enc_set_buf_ctrls_exception(struct mfc_core *core,
 		value |= (p->rc_frame_delta & 0xFFFF);
 		MFC_CORE_WRITEL(value, MFC_REG_E_RC_FRAME_RATE);
 		mfc_debug(3, "[DROPCTRL] fps %d -> %ld, delta: %d, reg: %#x\n",
-				p->rc_framerate, USEC_PER_SEC / ctx->ts_last_interval,
+				p->rc_framerate,
+				ctx->ts_last_interval ?
+				USEC_PER_SEC / ctx->ts_last_interval : 0,
 				p->rc_frame_delta, value);
 	}
 
@@ -1610,21 +1640,26 @@ static int mfc_enc_set_buf_ctrls_val_nal_q(struct mfc_ctx *ctx,
 		case V4L2_CID_MPEG_VIDEO_VP8_HIERARCHICAL_CODING_LAYER_CH:
 		case V4L2_CID_MPEG_VIDEO_VP9_HIERARCHICAL_CODING_LAYER_CH:
 		case V4L2_CID_MPEG_VIDEO_HEVC_HIERARCHICAL_CODING_LAYER_CH:
+			if (!enc->sh_handle_svc.vaddr) {
+				mfc_ctx_err("[NALQ][HIERARCHICAL] SVC shared buffer is NULL\n");
+				buf_ctrl->has_new = 0;
+				continue;
+			}
+
 			memcpy(&temporal_LC,
 				enc->sh_handle_svc.vaddr, sizeof(struct temporal_layer_info));
+
+			if (!__mfc_enc_valid_temporal_layer_cnt(buf_ctrl->id,
+						temporal_LC.temporal_layer_count)) {
+				mfc_ctx_err("[NALQ][HIERARCHICAL] layer count(%d) is invalid\n",
+						temporal_LC.temporal_layer_count);
+				buf_ctrl->has_new = 0;
+				continue;
+			}
 
 			/* Store temporal layer information */
 			__mfc_enc_store_buf_ctrls_temporal_svc(buf_ctrl->id, p,
 					&temporal_LC);
-
-			if (((temporal_LC.temporal_layer_count & 0x7) < 1) ||
-				((temporal_LC.temporal_layer_count > 3) && IS_VP8_ENC(ctx)) ||
-				((temporal_LC.temporal_layer_count > 3) && IS_VP9_ENC(ctx))) {
-				/* claer NUM_T_LAYER_CHANGE */
-				mfc_ctx_err("[NALQ][HIERARCHICAL] layer count(%d) is invalid\n",
-						temporal_LC.temporal_layer_count);
-				return 0;
-			}
 
 			/* enable RC_BIT_RATE_CHANGE */
 			if (temporal_LC.temporal_layer_bitrate[0] > 0 || p->hier_bitrate_ctrl)
@@ -1738,7 +1773,8 @@ static int mfc_enc_set_buf_ctrls_val_nal_q(struct mfc_ctx *ctx,
 			break;
 		case V4L2_CID_MPEG_VIDEO_DROP_CONTROL:
 			if (!ctx->ts_last_interval) {
-				p->rc_frame_delta = p->rc_framerate_res / p->rc_framerate;
+				p->rc_frame_delta = p->rc_framerate ?
+					(p->rc_framerate_res / p->rc_framerate) : 0;
 				mfc_debug(3, "[NALQ][DROPCTRL] default delta: %d\n", p->rc_frame_delta);
 			} else {
 				/*
@@ -1757,7 +1793,9 @@ static int mfc_enc_set_buf_ctrls_val_nal_q(struct mfc_ctx *ctx,
 			pInStr->RcFrameRate |=
 				(p->rc_frame_delta & buf_ctrl->mask) << buf_ctrl->shft;
 			mfc_debug(3, "[NALQ][DROPCTRL] fps %d -> %ld, delta: %d, reg: %#x\n",
-					p->rc_framerate, USEC_PER_SEC / ctx->ts_last_interval,
+					p->rc_framerate,
+					ctx->ts_last_interval ?
+					USEC_PER_SEC / ctx->ts_last_interval : 0,
 					p->rc_frame_delta, pInStr->RcFrameRate);
 			break;
 		case V4L2_CID_MPEG_VIDEO_MV_HOR_POSITION_L0:

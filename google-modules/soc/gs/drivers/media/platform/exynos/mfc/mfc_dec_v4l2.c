@@ -31,15 +31,16 @@
 #define MAX_FRAME_SIZE		(2*1024*1024)
 
 /* Find selected format description */
-static struct mfc_fmt *__mfc_dec_find_format(struct mfc_ctx *ctx,
-		unsigned int pixelformat)
+static struct mfc_fmt *__mfc_dec_find_format_type(struct mfc_ctx *ctx,
+		unsigned int pixelformat, unsigned int type)
 {
 	struct mfc_dev *dev = ctx->dev;
 	struct mfc_fmt *fmt = NULL;
 	unsigned long i;
 
 	for (i = 0; i < NUM_FORMATS; i++) {
-		if (dec_formats[i].fourcc == pixelformat) {
+		if (dec_formats[i].fourcc == pixelformat &&
+		    (dec_formats[i].type & type)) {
 			fmt = (struct mfc_fmt *)&dec_formats[i];
 			break;
 		}
@@ -63,6 +64,12 @@ static struct mfc_fmt *__mfc_dec_find_format(struct mfc_ctx *ctx,
 	}
 
 	return fmt;
+}
+
+static struct mfc_fmt *__mfc_dec_find_format(struct mfc_ctx *ctx,
+		unsigned int pixelformat)
+{
+	return __mfc_dec_find_format_type(ctx, pixelformat, MFC_FMT_FRAME);
 }
 
 static struct v4l2_query_ext_ctrl *__mfc_dec_get_ctrl(int id)
@@ -671,8 +678,16 @@ static int mfc_dec_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
 	struct mfc_fmt *fmt;
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
+	unsigned int fmt_type;
 
-	fmt = __mfc_dec_find_format(ctx, pix_fmt_mp->pixelformat);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		fmt_type = MFC_FMT_STREAM;
+	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		fmt_type = MFC_FMT_FRAME;
+	else
+		return -EINVAL;
+
+	fmt = __mfc_dec_find_format_type(ctx, pix_fmt_mp->pixelformat, fmt_type);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for %s\n",
 				V4L2_TYPE_IS_OUTPUT(f->type) ? "source" : "destination");
@@ -692,12 +707,13 @@ static int mfc_dec_s_fmt_vid_cap_mplane(struct file *file, void *priv,
 
 	mfc_debug_enter();
 
-	if (ctx->vq_dst.streaming) {
+	if (vb2_is_busy(&ctx->vq_dst)) {
 		mfc_ctx_err("queue busy\n");
 		return -EBUSY;
 	}
 
-	fmt = __mfc_dec_find_format(ctx, pix_fmt_mp->pixelformat);
+	fmt = __mfc_dec_find_format_type(ctx, pix_fmt_mp->pixelformat,
+					 MFC_FMT_FRAME);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for destination\n");
 		return -EINVAL;
@@ -725,12 +741,13 @@ static int mfc_dec_s_fmt_vid_out_mplane(struct file *file, void *priv,
 
 	mfc_debug_enter();
 
-	if (ctx->vq_src.streaming) {
+	if (vb2_is_busy(&ctx->vq_src)) {
 		mfc_ctx_err("queue busy\n");
 		return -EBUSY;
 	}
 
-	fmt = __mfc_dec_find_format(ctx, pix_fmt_mp->pixelformat);
+	fmt = __mfc_dec_find_format_type(ctx, pix_fmt_mp->pixelformat,
+					 MFC_FMT_STREAM);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for source\n");
 		return -EINVAL;
@@ -818,6 +835,9 @@ static int mfc_dec_reqbufs(struct file *file, void *priv,
 			}
 
 			ctx->output_state = QUEUE_BUFS_REQUESTED;
+		} else {
+			mfc_ctx_err("Invalid state for dec src reqbufs\n");
+			return -EINVAL;
 		}
 	} else if (reqbufs->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		mfc_debug(4, "dec dst reqbuf(%d)\n", reqbufs->count);
@@ -873,6 +893,10 @@ static int mfc_dec_reqbufs(struct file *file, void *priv,
 				ret = mfc_alloc_codec_buffers(core_ctx);
 				if (ret) {
 					mfc_ctx_err("Failed to allocate decoding buffers\n");
+					while (--i >= 0) {
+						core = dev->core[ctx->op_core_num[i]];
+						mfc_release_codec_buffers(core->core_ctx[ctx->num]);
+					}
 					reqbufs->count = 0;
 					vb2_reqbufs(&ctx->vq_dst, reqbufs);
 					return -ENOMEM;
@@ -883,6 +907,9 @@ static int mfc_dec_reqbufs(struct file *file, void *priv,
 		ctx->capture_state = QUEUE_BUFS_REQUESTED;
 
 		mfc_rm_request_work(dev, MFC_WORK_TRY, ctx);
+	} else {
+		mfc_ctx_err("Invalid buffer type (%d)\n", reqbufs->type);
+		return -EINVAL;
 	}
 
 	mfc_debug_leave();
