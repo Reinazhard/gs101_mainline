@@ -10,17 +10,43 @@
 #include <linux/kernel.h>
 #include <linux/dma-buf.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include <media/videobuf2-core.h>
 
 #include "smfc.h"
+
+struct smfc_stream {
+	union {
+		const u8 __user *uaddr;
+		const u8 *kaddr;
+	};
+	size_t size;
+	bool is_user;
+};
+
+static int smfc_stream_read(const struct smfc_stream *s, size_t off,
+			    void *dst, size_t len)
+{
+	if (off > s->size || len > s->size - off)
+		return -EINVAL;
+
+	if (s->is_user) {
+		if (copy_from_user(dst, s->uaddr + off, len))
+			return -EFAULT;
+	} else {
+		memcpy(dst, s->kaddr + off, len);
+	}
+
+	return 0;
+}
 
 static bool smfc_alloc_tables(struct smfc_ctx *ctx)
 {
 	int i;
 
 	if (!ctx->quantizer_tables) {
-		ctx->quantizer_tables = kmalloc(sizeof(*ctx->quantizer_tables), GFP_KERNEL);
+		ctx->quantizer_tables = kmalloc_obj(*ctx->quantizer_tables);
 		if (!ctx->quantizer_tables)
 			return false;
 	}
@@ -29,7 +55,7 @@ static bool smfc_alloc_tables(struct smfc_ctx *ctx)
 		ctx->quantizer_tables->compsel[i] = INVALID_QTBLIDX;
 
 	if (!ctx->huffman_tables) {
-		ctx->huffman_tables = kmalloc(sizeof(*ctx->huffman_tables), GFP_KERNEL);
+		ctx->huffman_tables = kmalloc_obj(*ctx->huffman_tables);
 		if (!ctx->huffman_tables)
 			return false;
 	}
@@ -38,31 +64,27 @@ static bool smfc_alloc_tables(struct smfc_ctx *ctx)
 	return true;
 }
 
-union jpeg_hword_t {
-	u16 hword;
-	u8 byte[2];
-};
-
 static int smfc_get_segment_length(struct smfc_ctx *ctx,
-				   unsigned long addr, u8 marker, u16 *length)
+				   const struct smfc_stream *s,
+				   size_t off, u8 marker, u16 *length)
 {
-	union jpeg_hword_t len;
+	u8 buf[2];
 	int ret;
 
-	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
-		ret = get_user(len.byte[0], (u16 *)addr++);
-		ret |= get_user(len.byte[1], (u16 *)addr);
-	} else {
-		ret = get_user(len.byte[1], (u16 *)addr++);
-		ret |= get_user(len.byte[0], (u16 *)addr);
-	}
+	ret = smfc_stream_read(s, off, buf, sizeof(buf));
 	if (ret) {
 		dev_err(ctx->smfc->dev,
 			"Failed to read length 0xFF%02X\n", marker);
-		return -EFAULT;
+		return ret;
 	}
 
-	*length = len.hword;
+	*length = ((u16)buf[0] << 8) | buf[1];
+	if (*length < 2 || *length > s->size - off) {
+		dev_err(ctx->smfc->dev,
+			"Invalid segment 0xFF%02X length %u\n",
+			marker, *length);
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -92,32 +114,35 @@ unsigned int smfc_get_num_huffval(u8 *hufflen)
 	return num;
 }
 
-static int smfc_parse_dht(struct smfc_ctx *ctx, unsigned long *cursor)
+static int smfc_parse_dht(struct smfc_ctx *ctx, const struct smfc_stream *s,
+			  size_t *cursor)
 {
-	u8 __user *pcursor = (u8 __user *)*cursor;
-	unsigned long segend;
+	size_t pos = *cursor;
+	size_t segend;
 	int ret;
 	u16 len;
 
-	ret = smfc_get_segment_length(ctx, *cursor, 0xc4, &len);
+	ret = smfc_get_segment_length(ctx, s, pos, 0xc4, &len);
 	if (ret)
 		return ret;
 
-	segend = *cursor + len;
-	pcursor += 2;
+	segend = pos + len;
+	pos += 2;
 
 	/* 17 : TcTh, L1...L16 */
-	while (((unsigned long)pcursor) < (segend - 17)) {
+	while (segend - pos >= 17) {
 		u8 *table;
 		unsigned int num_values;
 		u8 tcth;
 		bool dc;
 
-		ret = get_user(tcth, pcursor++);
+		ret = smfc_stream_read(s, pos, &tcth, 1);
 		if (ret) {
 			dev_err(ctx->smfc->dev, "Failed to read TcTh in DHT\n");
 			return ret;
-		} else if (__halfbytes_larger_than(tcth, 1)) {
+		}
+		pos++;
+		if (__halfbytes_larger_than(tcth, 1)) {
 			dev_err(ctx->smfc->dev, "Unsupported TcTh %#x in DHT\n", tcth);
 			return -EINVAL;
 		}
@@ -126,13 +151,13 @@ static int smfc_parse_dht(struct smfc_ctx *ctx, unsigned long *cursor)
 		dc = (((tcth >> 4) & 0xF) == 0);
 		table = dc ? ctx->huffman_tables->dc[tcth & 1].code
 			   : ctx->huffman_tables->ac[tcth & 1].code;
-		ret = copy_from_user(table, pcursor, SMFC_NUM_HCODE);
-		pcursor += SMFC_NUM_HCODE;
+		ret = smfc_stream_read(s, pos, table, SMFC_NUM_HCODE);
 		if (ret) {
 			dev_err(ctx->smfc->dev,
 				"Failed to read HUFFLEN of %d,%d\n", tcth >> 4, tcth & 1);
 			return ret;
 		}
+		pos += SMFC_NUM_HCODE;
 
 		num_values = smfc_get_num_huffval(table);
 		if ((dc && num_values > SMFC_NUM_DC_HVAL) ||
@@ -143,74 +168,86 @@ static int smfc_parse_dht(struct smfc_ctx *ctx, unsigned long *cursor)
 			return -EINVAL;
 		}
 
-		if (((unsigned long)pcursor + num_values) > segend)
-			break;
+		if (num_values > segend - pos) {
+			dev_err(ctx->smfc->dev,
+				"Truncated huffman table %d,%d\n", tcth >> 4, tcth & 1);
+			return -EINVAL;
+		}
 
 		/* HUFFVAL */
 		table = dc ? ctx->huffman_tables->dc[tcth & 1].value
 			   : ctx->huffman_tables->ac[tcth & 1].value;
-		ret = copy_from_user(table, pcursor, num_values);
-		pcursor += (unsigned long)num_values;
+		ret = smfc_stream_read(s, pos, table, num_values);
 		if (ret) {
 			dev_err(ctx->smfc->dev,
 				"Failed to read huffval of %d,%d\n", tcth >> 4, tcth & 1);
-			return -EINVAL;
+			return ret;
 		}
+		pos += num_values;
 	}
 
-	if ((*cursor + len) != (unsigned long)pcursor) {
+	if (pos != segend) {
 		dev_err(ctx->smfc->dev, "Incorrect DHT length %d\n", len);
 		return -EINVAL;
 	}
 
-	*cursor += len;
+	*cursor = segend;
 
 	return 0;
 }
 
-static int smfc_parse_dqt(struct smfc_ctx *ctx, unsigned long *cursor)
+static int smfc_parse_dqt(struct smfc_ctx *ctx, const struct smfc_stream *s,
+			  size_t *cursor)
 {
-	u8 __user *pcursor = (u8 __user *)*cursor;
-	unsigned long segend;
+	size_t pos = *cursor;
+	size_t segend;
 	int ret;
 	u16 len;
 
-	ret = smfc_get_segment_length(ctx, *cursor, 0xdb, &len);
+	ret = smfc_get_segment_length(ctx, s, pos, 0xdb, &len);
 	if (ret)
 		return ret;
 
-	segend = *cursor + len;
-	pcursor += 2;
+	segend = pos + len;
+	pos += 2;
 
-	/* 17 : TcTh, L1...L16 */
-	while ((unsigned long)pcursor < segend) {
+	while (pos < segend) {
 		u8 pqtq;
 
-		ret = get_user(pqtq, pcursor++);
-		if (ret) {
-			dev_err(ctx->smfc->dev, "Failed to read PqTq in DQT\n");
-			return ret;
-		} else if (pqtq >= SMFC_MAX_QTBL_COUNT) {
-			/* Pq should be 0, Tq should be < 4 */
-			dev_err(ctx->smfc->dev, "Invalid PqTq %02xin DQT\n", pqtq);
+		if (segend - pos < 1 + SMFC_MCU_SIZE) {
+			dev_err(ctx->smfc->dev, "Incorrect DQT length %d\n", len);
 			return -EINVAL;
 		}
 
-		ret = copy_from_user(ctx->quantizer_tables->table[pqtq], pcursor, SMFC_MCU_SIZE);
-		pcursor += (unsigned long)SMFC_MCU_SIZE;
+		ret = smfc_stream_read(s, pos, &pqtq, 1);
+		if (ret) {
+			dev_err(ctx->smfc->dev, "Failed to read PqTq in DQT\n");
+			return ret;
+		}
+		pos++;
+		if (pqtq >= SMFC_MAX_QTBL_COUNT) {
+			/* Pq should be 0, Tq should be < 4 */
+			dev_err(ctx->smfc->dev, "Invalid PqTq %02x in DQT\n", pqtq);
+			return -EINVAL;
+		}
+
+		ret = smfc_stream_read(s, pos, ctx->quantizer_tables->table[pqtq],
+				       SMFC_MCU_SIZE);
 		if (ret) {
 			dev_err(ctx->smfc->dev, "Failed to read %dth Q-Table\n", pqtq);
 			return ret;
 		}
+		pos += SMFC_MCU_SIZE;
 	}
 
-	*cursor += len;
+	*cursor = segend;
 
 	return 0;
 }
 
 #define SOF0_LENGTH 17 /* Lf+P+Y+X+Nf+Nf*Comp */
-static int smfc_parse_frameheader(struct smfc_ctx *ctx, unsigned long *cursor)
+static int smfc_parse_frameheader(struct smfc_ctx *ctx,
+				  const struct smfc_stream *s, size_t *cursor)
 {
 	u8 *pos;
 	int i, ret;
@@ -218,7 +255,7 @@ static int smfc_parse_frameheader(struct smfc_ctx *ctx, unsigned long *cursor)
 
 	pos = sof0;
 
-	ret = copy_from_user(sof0, (void __user *)*cursor, sizeof(sof0));
+	ret = smfc_stream_read(s, *cursor, sof0, sizeof(sof0));
 	if (ret) {
 		dev_err(ctx->smfc->dev, "Failed to read SOF0\n");
 		return ret;
@@ -226,7 +263,7 @@ static int smfc_parse_frameheader(struct smfc_ctx *ctx, unsigned long *cursor)
 
 	if (__get_u16(pos) != SOF0_LENGTH) {
 		dev_err(ctx->smfc->dev, "Unsupported data in SOF0\n");
-		return ret;
+		return -EINVAL;
 	}
 
 	if (*pos != 8) { /* bits per sample */
@@ -258,7 +295,8 @@ static int smfc_parse_frameheader(struct smfc_ctx *ctx, unsigned long *cursor)
 		u8 h = (pos[1] >> 4) & 0xF;
 		u8 v = pos[1] & 0xF;
 
-		if (pos[0] < 1 || pos[0] > 4 || pos[2] > 4 || h > 4 || v > 4) {
+		if (pos[0] < 1 || pos[0] > SMFC_MAX_NUM_COMP ||
+		    pos[2] >= SMFC_MAX_QTBL_COUNT || h > 4 || v > 4) {
 			dev_err(ctx->smfc->dev, "Invalid component data in SOF0 %02x%02x%02x",
 				pos[0], pos[1], pos[2]);
 			return -EINVAL;
@@ -282,7 +320,7 @@ static int smfc_parse_frameheader(struct smfc_ctx *ctx, unsigned long *cursor)
 
 #define SOS_LENGTH 12 /* Ls+Ns+Ns*Comp+Ss+Se+AhAl */
 static int smfc_parse_scanheader(struct smfc_ctx *ctx,
-				 unsigned long streambase, unsigned long *cursor)
+				 const struct smfc_stream *s, size_t *cursor)
 {
 	u8 *pos;
 	int i, ret;
@@ -290,9 +328,9 @@ static int smfc_parse_scanheader(struct smfc_ctx *ctx,
 
 	pos = sos;
 
-	ctx->offset_of_sos = (unsigned int)(*cursor - streambase - SMFC_JPEG_MARKER_LEN);
+	ctx->offset_of_sos = (unsigned int)(*cursor - SMFC_JPEG_MARKER_LEN);
 
-	ret = copy_from_user(sos, (void __user *)*cursor, sizeof(sos));
+	ret = smfc_stream_read(s, *cursor, sos, sizeof(sos));
 	if (ret) {
 		dev_err(ctx->smfc->dev, "Failed to read SOS\n");
 		return ret;
@@ -300,7 +338,7 @@ static int smfc_parse_scanheader(struct smfc_ctx *ctx,
 
 	if (__get_u16(pos) != SOS_LENGTH) {
 		dev_err(ctx->smfc->dev, "Unsupported length of SOS segment.\n");
-		return ret;
+		return -EINVAL;
 	}
 
 	if (*pos != 3 && *pos != 1) { /* Ns: number of components */
@@ -320,7 +358,8 @@ static int smfc_parse_scanheader(struct smfc_ctx *ctx,
 	pos++;
 
 	for (i = 0; i < ctx->num_components; i++, pos += 2) {
-		if (pos[0] > 3 || __halfbytes_larger_than(pos[1], 1)) {
+		if (pos[0] < 1 || pos[0] > SMFC_MAX_NUM_COMP ||
+		    __halfbytes_larger_than(pos[1], 1)) {
 			dev_err(ctx->smfc->dev, "Invalid component %d data %02x%02x in SOS\n",
 				i, pos[0], pos[1]);
 			return -EINVAL;
@@ -345,78 +384,107 @@ static int smfc_parse_scanheader(struct smfc_ctx *ctx,
 int smfc_parse_jpeg_header(struct smfc_ctx *ctx, struct vb2_buffer *vb)
 {
 	int ret;
-	union jpeg_hword_t marker;
+	u8 marker[SMFC_JPEG_MARKER_LEN];
 	u16 len;
-	unsigned long streambase = vb->planes[0].m.userptr;
-	unsigned long cursor = streambase;
-	unsigned long streamend = streambase + vb2_get_plane_payload(vb, 0);
+	struct smfc_stream s;
+	size_t cursor = 0;
+	size_t payload = vb2_get_plane_payload(vb, 0);
+	bool found_sof0 = false;
 
 	ctx->num_components = 0;
+
+	if (payload < SMFC_JPEG_MARKER_LEN) {
+		dev_err(ctx->smfc->dev, "Stream payload %zu too small\n",
+			payload);
+		return -EINVAL;
+	}
 
 	if (!smfc_alloc_tables(ctx))
 		return -ENOMEM;
 
+	s.size = payload;
+	if (vb->vb2_queue->memory == VB2_MEMORY_USERPTR) {
+		s.is_user = true;
+		s.uaddr = (const u8 __user *)vb->planes[0].m.userptr;
+	} else {
+		s.is_user = false;
+		s.kaddr = vb2_plane_vaddr(vb, 0);
+		if (!s.kaddr) {
+			dev_err(ctx->smfc->dev,
+				"No kernel mapping for JPEG stream buffer\n");
+			return -EINVAL;
+		}
+	}
+
 	/* the buffer in vb the entire JPEG stream from SOI */
 
-	/* userptr: get_user/copy_from_user to read stream headers */
-	/* dmabuf: map the buffer in the kernelspace to read stream headers */
-
 	/* SOI */
-	ret = get_user(marker.byte[0], (u16 *)cursor++);
-	ret |= get_user(marker.byte[1], (u16 *)cursor++);
-	if (ret || marker.byte[0] != 0xFF || marker.byte[1] != 0xD8) {
-		dev_err(ctx->smfc->dev, "SOS maker is not found\n");
+	ret = smfc_stream_read(&s, cursor, marker, SMFC_JPEG_MARKER_LEN);
+	cursor += SMFC_JPEG_MARKER_LEN;
+	if (ret)
+		return ret;
+	if (marker[0] != 0xFF || marker[1] != 0xD8) {
+		dev_err(ctx->smfc->dev, "SOI marker is not found\n");
 		return -EINVAL;
 	}
 
-	while (cursor < streamend - SMFC_JPEG_MARKER_LEN) {
-		ret = get_user(marker.byte[0], (u16 *)cursor++);
-		ret |= get_user(marker.byte[1], (u16 *)cursor++);
+	while (s.size - cursor >= SMFC_JPEG_MARKER_LEN) {
+		ret = smfc_stream_read(&s, cursor, marker,
+				       SMFC_JPEG_MARKER_LEN);
+		cursor += SMFC_JPEG_MARKER_LEN;
 		if (ret) {
-			dev_err(ctx->smfc->dev, "Failed to read JPEG maker\n");
-			return -EFAULT;
+			dev_err(ctx->smfc->dev, "Failed to read JPEG marker\n");
+			return ret;
 		}
 
-		if (marker.byte[0] != 0xFF) {
+		if (marker[0] != 0xFF) {
 			dev_err(ctx->smfc->dev, "Error found in JPEG stream\n");
 			return -EINVAL;
 		}
 
-		switch (marker.byte[1]) {
+		switch (marker[1]) {
 		case 0xC4: /* DHT */
-			ret = smfc_parse_dht(ctx, &cursor);
+			ret = smfc_parse_dht(ctx, &s, &cursor);
 			if (ret)
 				return ret;
 			break;
 		case 0xDB: /* DQT */
-			ret = smfc_parse_dqt(ctx, &cursor);
+			ret = smfc_parse_dqt(ctx, &s, &cursor);
 			if (ret)
 				return ret;
 			break;
 		case 0xC0: /* SOF0 */
-			ret = smfc_parse_frameheader(ctx, &cursor);
+			ret = smfc_parse_frameheader(ctx, &s, &cursor);
 			if (ret)
 				return ret;
+			found_sof0 = true;
 			break;
 		case 0xDA: /**** SOS - THE END OF HEADER PARSING ****/
-			return smfc_parse_scanheader(ctx, streambase, &cursor);
+			if (!found_sof0) {
+				dev_err(ctx->smfc->dev,
+					"SOS found before SOF0\n");
+				return -EINVAL;
+			}
+			return smfc_parse_scanheader(ctx, &s, &cursor);
 		case 0xD9: /* EOI */
 			dev_err(ctx->smfc->dev,
 				"EOI found during header parsing\n");
 			return -EINVAL;
 		default: /* error checking */
-			if ((marker.byte[1] & 0xF0) == 0xC0) {
+			if ((marker[1] & 0xF0) == 0xC0) {
 				dev_err(ctx->smfc->dev, "Unsupported marker 0xFF%02X found\n",
-					marker.byte[1]);
+					marker[1]);
 				return -EINVAL;
 			}
 
 			/* Ignores all other markers */
-			ret = smfc_get_segment_length(ctx, cursor, marker.byte[1], &len);
+			ret = smfc_get_segment_length(ctx, &s, cursor,
+						      marker[1], &len);
 			if (ret)
 				return ret;
 
 			cursor += len;
+			break;
 		}
 	}
 
