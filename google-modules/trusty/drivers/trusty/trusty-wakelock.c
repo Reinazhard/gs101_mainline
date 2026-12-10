@@ -3,11 +3,13 @@
  * Copyright (C) 2026 Google, Inc.
  */
 
+#include <linux/completion.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/trusty/trusty.h>
 #include <linux/trusty/trusty_ipc.h>
 #include <linux/workqueue.h>
@@ -22,6 +24,9 @@ struct trusty_wakelock_state {
 	struct device *dev;
 	struct tipc_chan *chan;
 	struct workqueue_struct *wq;
+	spinlock_t wq_lock;
+	bool closing;
+	struct completion chan_released;
 };
 
 /* Work queue item for sending responses */
@@ -41,9 +46,11 @@ static void trusty_wakelock_handle_event(void *cb_arg, int event)
 		break;
 	case TIPC_CHANNEL_DISCONNECTED:
 		dev_err(s->dev, "connection lost: disconnected from trusty suspendservice\n");
+		pm_relax(s->dev);
 		break;
 	case TIPC_CHANNEL_SHUTDOWN:
 		dev_err(s->dev, "connection lost: channel shutdown\n");
+		pm_relax(s->dev);
 		break;
 	}
 }
@@ -86,6 +93,8 @@ static struct tipc_msg_buf *trusty_wakelock_handle_msg(void *cb_arg,
 	struct trusty_wakelock_work *tw_work;
 	size_t msg_len = mb_avail_data(rx_buf);
 	uint32_t error = SUSPENDSERVICE_ERR_OK;
+	unsigned long flags;
+	bool queued = false;
 
 	dev_dbg(s->dev, "received message, length: %zu\n", msg_len);
 
@@ -131,7 +140,12 @@ static struct tipc_msg_buf *trusty_wakelock_handle_msg(void *cb_arg,
 	tw_work->rsp.error = error;
 	INIT_WORK(&tw_work->work, trusty_wakelock_response_work);
 
-	if (!queue_work(s->wq, &tw_work->work)) {
+	spin_lock_irqsave(&s->wq_lock, flags);
+	if (!s->closing)
+		queued = queue_work(s->wq, &tw_work->work);
+	spin_unlock_irqrestore(&s->wq_lock, flags);
+
+	if (!queued) {
 		dev_err(s->dev, "failed to queue response work\n");
 		kfree(tw_work);
 	}
@@ -145,6 +159,7 @@ static void trusty_wakelock_handle_release(void *cb_arg)
 
 	dev_dbg(s->dev, "channel released, releasing wakelock\n");
 	pm_relax(s->dev);
+	complete(&s->chan_released);
 }
 
 static const struct tipc_chan_ops trusty_wakelock_ops = {
@@ -153,16 +168,38 @@ static const struct tipc_chan_ops trusty_wakelock_ops = {
 	.handle_release = trusty_wakelock_handle_release,
 };
 
+static void trusty_wakelock_teardown_chan(struct trusty_wakelock_state *s)
+{
+	unsigned long flags;
+
+	if (s->chan)
+		tipc_chan_shutdown(s->chan);
+
+	spin_lock_irqsave(&s->wq_lock, flags);
+	s->closing = true;
+	spin_unlock_irqrestore(&s->wq_lock, flags);
+
+	if (s->wq)
+		destroy_workqueue(s->wq);
+
+	if (s->chan) {
+		tipc_chan_destroy(s->chan);
+		wait_for_completion(&s->chan_released);
+	}
+}
+
 static int trusty_wakelock_probe(struct platform_device *pdev)
 {
 	struct trusty_wakelock_state *s;
 	int ret;
 
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	s = kzalloc_obj(*s, GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 
 	s->dev = &pdev->dev;
+	spin_lock_init(&s->wq_lock);
+	init_completion(&s->chan_released);
 
 	ret = device_init_wakeup(s->dev, true);
 	if (ret) {
@@ -203,7 +240,8 @@ static int trusty_wakelock_probe(struct platform_device *pdev)
 	return 0;
 
 err_connect:
-	tipc_chan_destroy(s->chan);
+	trusty_wakelock_teardown_chan(s);
+	goto err_alloc_wq;
 err_create_channel:
 	destroy_workqueue(s->wq);
 err_alloc_wq:
@@ -219,17 +257,7 @@ static void trusty_wakelock_remove(struct platform_device *pdev)
 
 	dev_dbg(&pdev->dev, "removing trusty-wakelock\n");
 
-	/* Stop the channel so no more messages can be received */
-	if (s->chan)
-		tipc_chan_shutdown(s->chan);
-
-	/* Drain and destroy workqueue - send any pending responses */
-	if (s->wq)
-		destroy_workqueue(s->wq);
-
-	/* Finally completely destroy the channel */
-	if (s->chan)
-		tipc_chan_destroy(s->chan);
+	trusty_wakelock_teardown_chan(s);
 
 	device_init_wakeup(s->dev, false);
 
@@ -240,7 +268,7 @@ static const struct of_device_id trusty_wakelock_of_match[] = {
 	{ .compatible = "android,trusty-wakelock", },
 	{},
 };
-MODULE_DEVICE_TABLE(trusty, trusty_wakelock_of_match);
+MODULE_DEVICE_TABLE(of, trusty_wakelock_of_match);
 
 static struct platform_driver trusty_wakelock_driver = {
 	.probe = trusty_wakelock_probe,
