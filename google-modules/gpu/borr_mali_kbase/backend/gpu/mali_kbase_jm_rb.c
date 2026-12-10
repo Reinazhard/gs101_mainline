@@ -134,6 +134,8 @@ struct kbase_jd_atom *kbase_backend_inspect_tail(struct kbase_device *kbdev, uns
 {
 	struct slot_rb *rb = &kbdev->hwaccess.backend.slot_rb[js];
 
+	lockdep_assert_held(&kbdev->hwaccess_lock);
+
 	if (SLOT_RB_EMPTY(rb))
 		return NULL;
 
@@ -178,17 +180,11 @@ u32 kbase_backend_nr_atoms_submitted(struct kbase_device *kbdev, unsigned int js
 
 int kbase_backend_nr_atoms_on_slot(struct kbase_device *kbdev, unsigned int js)
 {
-	int nr = 0;
-	int i;
+	struct slot_rb *rb = &kbdev->hwaccess.backend.slot_rb[js];
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 
-	for (i = 0; i < SLOT_RB_SIZE; i++) {
-		if (kbase_gpu_inspect(kbdev, js, i))
-			nr++;
-	}
-
-	return nr;
+	return SLOT_RB_ENTRIES(rb);
 }
 
 static int kbase_gpu_nr_atoms_on_slot_min(struct kbase_device *kbdev, unsigned int js,
@@ -1720,12 +1716,12 @@ bool kbase_backend_soft_hard_stop_slot(struct kbase_device *kbdev, struct kbase_
 	}
 
 	if (stop_x_dep_idx0 != -1)
-		kbase_backend_soft_hard_stop_slot(kbdev, kctx, (unsigned int)stop_x_dep_idx0, NULL,
-						  action);
+		kbase_backend_soft_hard_stop_slot(kbdev, kctx ? kctx : kctx_idx0,
+						  (unsigned int)stop_x_dep_idx0, NULL, action);
 
 	if (stop_x_dep_idx1 != -1)
-		kbase_backend_soft_hard_stop_slot(kbdev, kctx, (unsigned int)stop_x_dep_idx1, NULL,
-						  action);
+		kbase_backend_soft_hard_stop_slot(kbdev, kctx ? kctx : kctx_idx1,
+						  (unsigned int)stop_x_dep_idx1, NULL, action);
 
 	return ret;
 }
@@ -1753,11 +1749,10 @@ void kbase_backend_complete_wq_post_sched(struct kbase_device *kbdev, base_jd_co
 {
 	CSTD_UNUSED(core_req);
 
-	if (!kbdev->pm.active_count) {
-		kbase_pm_lock(kbdev);
+	kbase_pm_lock(kbdev);
+	if (!kbdev->pm.active_count)
 		kbase_pm_update_active(kbdev);
-		kbase_pm_unlock(kbdev);
-	}
+	kbase_pm_unlock(kbdev);
 }
 
 void kbase_gpu_dump_slots(struct kbase_device *kbdev)

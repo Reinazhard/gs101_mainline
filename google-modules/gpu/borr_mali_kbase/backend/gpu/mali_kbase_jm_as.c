@@ -72,18 +72,15 @@ static void assign_and_activate_kctx_addr_space(struct kbase_device *kbdev,
 bool kbase_backend_use_ctx_sched(struct kbase_device *kbdev, struct kbase_context *kctx,
 				 unsigned int js)
 {
-	int i;
-
 	if (kbdev->hwaccess.active_kctx[js] == kctx) {
 		/* Context is already active */
 		return true;
 	}
 
-	for (i = 0; i < kbdev->nr_hw_address_spaces; i++) {
-		if (kbdev->as_to_kctx[i] == kctx) {
-			/* Context already has ASID - mark as active */
-			return true;
-		}
+	if (kctx->as_nr >= 0 && kctx->as_nr < kbdev->nr_hw_address_spaces &&
+	    kbdev->as_to_kctx[kctx->as_nr] == kctx) {
+		/* Context already has ASID - mark as active */
+		return true;
 	}
 
 	/* Context does not have address space assigned */
@@ -139,6 +136,9 @@ int kbase_backend_find_and_release_free_address_space(struct kbase_device *kbdev
 		struct kbase_context *as_kctx;
 
 		as_kctx = kbdev->as_to_kctx[i];
+		if (!as_kctx)
+			continue;
+
 		as_js_kctx_info = &as_kctx->jctx.sched_info;
 
 		/* Don't release privileged or active contexts, or contexts with
@@ -147,7 +147,7 @@ int kbase_backend_find_and_release_free_address_space(struct kbase_device *kbdev
 		 * was previously taken by kbasep_js_schedule_ctx()) until
 		 * descheduled.
 		 */
-		if (as_kctx && !kbase_ctx_flag(as_kctx, KCTX_PRIVILEGED) &&
+		if (!kbase_ctx_flag(as_kctx, KCTX_PRIVILEGED) &&
 		    atomic_read(&as_kctx->refcount) == 1) {
 			if (!kbase_ctx_sched_inc_refcount_nolock(as_kctx)) {
 				WARN(1, "Failed to retain active context\n");
