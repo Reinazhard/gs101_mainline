@@ -679,7 +679,7 @@ int bts_add_scenario(unsigned int index)
 		return -EINVAL;
 	}
 
-	mutex_lock(&btsdev->scen_lock);
+	rt_mutex_lock(&btsdev->scen_lock);
 
 	spin_lock(&btsdev->lock);
 
@@ -712,7 +712,7 @@ int bts_add_scenario(unsigned int index)
 				     raw_smp_processor_id());
 	}
 
-	mutex_unlock(&btsdev->scen_lock);
+	rt_mutex_unlock(&btsdev->scen_lock);
 
 	return 0;
 }
@@ -732,7 +732,7 @@ int bts_del_scenario(unsigned int index)
 		return -EINVAL;
 	}
 
-	mutex_lock(&btsdev->scen_lock);
+	rt_mutex_lock(&btsdev->scen_lock);
 
 	spin_lock(&btsdev->lock);
 
@@ -782,7 +782,7 @@ int bts_del_scenario(unsigned int index)
 				     raw_smp_processor_id());
 	}
 out:
-	mutex_unlock(&btsdev->scen_lock);
+	rt_mutex_unlock(&btsdev->scen_lock);
 
 	return 0;
 }
@@ -2259,7 +2259,7 @@ static int bts_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 	spin_lock_init(&btsdev->lock);
-	mutex_init(&btsdev->scen_lock);
+	rt_mutex_init(&btsdev->scen_lock);
 	rt_mutex_init(&btsdev->mutex_lock);
 	INIT_LIST_HEAD(&btsdev->scen_node);
 
