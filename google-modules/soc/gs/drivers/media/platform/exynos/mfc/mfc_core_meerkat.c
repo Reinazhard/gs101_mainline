@@ -27,6 +27,23 @@
 #include "mfc_sync.h"
 #include "mfc_queue.h"
 
+static void __mfc_dump_iomem_hex(const char *prefix, void __iomem *base,
+				 size_t len)
+{
+	u32 buf[8];
+	size_t off;
+
+	for (off = 0; off < len; off += sizeof(buf)) {
+		size_t chunk = min(sizeof(buf), len - off);
+		size_t i;
+
+		for (i = 0; i < chunk / sizeof(u32); i++)
+			buf[i] = __raw_readl(base + off + i * sizeof(u32));
+		print_hex_dump(KERN_ERR, prefix, DUMP_PREFIX_NONE, 32, 4,
+			       buf, chunk, false);
+	}
+}
+
 #define MFC_SFR_AREA_COUNT	22
 static void __mfc_dump_regs(struct mfc_core *core)
 {
@@ -69,12 +86,12 @@ static void __mfc_dump_regs(struct mfc_core *core)
 
 	for (i = 0; i < MFC_SFR_AREA_COUNT; i++) {
 		printk("[%04X .. %04X]\n", addr[i][0], addr[i][0] + addr[i][1]);
-		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4, core->regs_base + addr[i][0],
-				addr[i][1], false);
+		__mfc_dump_iomem_hex("", core->regs_base + addr[i][0],
+				     addr[i][1]);
 		printk("...\n");
 	}
 
-	if (dbg_enable) {
+	if (dbg_enable && core->dbg_info_buf.vaddr) {
 		buf_size = core->dev->variant->buf_size->ctx_buf;
 		printk("[DBG INFO dump]\n");
 		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4, core->dbg_info_buf.vaddr,
@@ -82,10 +99,9 @@ static void __mfc_dump_regs(struct mfc_core *core)
 		printk("...\n");
 	}
 
-	if (core->has_mfc_votf) {
+	if (core->has_mfc_votf && core->votf_base) {
 		printk("[MFC vOTF dump]\n");
-		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4, core->votf_base,
-			0x1000, false);
+		__mfc_dump_iomem_hex("", core->votf_base, 0x1000);
 		printk("...\n");
 	}
 }
@@ -238,7 +254,8 @@ static int __mfc_get_curr_ctx(struct mfc_core *core)
 		}
 	}
 
-	core_ctx = core->core_ctx[curr_ctx];
+	if (curr_ctx >= 0 && curr_ctx < MFC_NUM_CONTEXTS)
+		core_ctx = core->core_ctx[curr_ctx];
 	if (!core_ctx) {
 		for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
 			if (core->core_ctx[i]) {
@@ -458,8 +475,9 @@ void __mfc_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ctx)
 				ctx->raw_buf.plane_size[0], ctx->raw_buf.plane_size[1],
 				ctx->raw_buf.plane_size[2]);
 		if (ctx->mv_size)
-			print_hex_dump(KERN_ERR, "MV buffer ", DUMP_PREFIX_OFFSET, 32, 4,
-					core->regs_base + MFC_REG_D_MV_BUFFER0, 0x100, false);
+			__mfc_dump_iomem_hex("MV buffer ",
+					     core->regs_base + MFC_REG_D_MV_BUFFER0,
+					     0x100);
 	} else if (ctx->type == MFCINST_ENCODER) {
 		dev_err(core->device, "Encoder scratch:%#x++%#x, recon[0]:++%#lx, [1]:++%#lx, ME:++%#lx\n",
 				MFC_CORE_READL(MFC_REG_E_SCRATCH_BUFFER_ADDR),
@@ -471,8 +489,8 @@ void __mfc_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ctx)
 				MFC_CORE_READL(MFC_REG_E_STREAM_BUFFER_SIZE),
 				ctx->raw_buf.plane_size[0], ctx->raw_buf.plane_size[1],
 				ctx->raw_buf.plane_size[2]);
-		print_hex_dump(KERN_ERR, "ME buffer ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_E_ME_BUFFER, 0x44, false);
+		__mfc_dump_iomem_hex("ME buffer ",
+				     core->regs_base + MFC_REG_E_ME_BUFFER, 0x44);
 	} else {
 		dev_err(core->device, "invalid MFC instance type(%d)\n", ctx->type);
 	}
@@ -518,7 +536,7 @@ void __mfc_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ctx)
 					pDecOut->DecodedAddr[1], pDecOut->DecodedFrameType);
 		else if (pEncOut->StartCode == NAL_Q_ENCODER_MARKER)
 			dev_err(core->device, "[%d] Out ENC[ctx:%d] id %d frame [0]%#x [1]%#x stream %#x type %d recon [0]%#x [1]%#x\n",
-					cnt, pEncIn->InstanceId, pEncOut->CommandId,
+					cnt, pEncOut->InstanceId, pEncOut->CommandId,
 					pEncOut->EncodedFrameAddr[0], pEncOut->EncodedFrameAddr[1],
 					pEncOut->StreamBufferAddr, pEncOut->SliceType,
 					pEncOut->ReconLumaDpbAddr, pEncOut->ReconChromaDpbAddr);
@@ -546,7 +564,7 @@ void __mfc_dump_buffer_info(struct mfc_core *core)
 			core->drm_common_ctx_buf.daddr + PAGE_ALIGN(0x7800));
 #endif
 
-	if (curr_ctx < 0)
+	if (curr_ctx < 0 || !core->core_ctx[curr_ctx])
 		return;
 
 	core_ctx = core->core_ctx[curr_ctx];
@@ -574,17 +592,16 @@ void __mfc_dump_buffer_info(struct mfc_core *core)
 		dev_err(core->device, "DPB [0]plane:++%#x, [1]plane:++%#x, [2]plane:++%#x, MV buffer:++%#lx\n",
 				ctx->raw_buf.plane_size[0], ctx->raw_buf.plane_size[1],
 				ctx->raw_buf.plane_size[2], ctx->mv_size);
-		print_hex_dump(KERN_ERR, "[0] plane ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_D_FIRST_PLANE_DPB0, 0x100, false);
-		print_hex_dump(KERN_ERR, "[1] plane ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_D_SECOND_PLANE_DPB0, 0x100, false);
+		__mfc_dump_iomem_hex("[0] plane ",
+				     core->regs_base + MFC_REG_D_FIRST_PLANE_DPB0, 0x100);
+		__mfc_dump_iomem_hex("[1] plane ",
+				     core->regs_base + MFC_REG_D_SECOND_PLANE_DPB0, 0x100);
 		if (ctx->dst_fmt->num_planes == 3)
-			print_hex_dump(KERN_ERR, "[2] plane ", DUMP_PREFIX_OFFSET, 32, 4,
-					core->regs_base + MFC_REG_D_THIRD_PLANE_DPB0,
-					0x100, false);
+			__mfc_dump_iomem_hex("[2] plane ",
+					     core->regs_base + MFC_REG_D_THIRD_PLANE_DPB0, 0x100);
 		if (ctx->mv_size)
-			print_hex_dump(KERN_ERR, "MV buffer ", DUMP_PREFIX_OFFSET, 32, 4,
-					core->regs_base + MFC_REG_D_MV_BUFFER0, 0x100, false);
+			__mfc_dump_iomem_hex("MV buffer ",
+					     core->regs_base + MFC_REG_D_MV_BUFFER0, 0x100);
 	} else if (ctx->type == MFCINST_ENCODER) {
 		dev_err(core->device, "Encoder SRC %dplane, [0]:%#x++%#x, [1]:%#x++%#x, [2]:%#x++%#x\n",
 				ctx->src_fmt->num_planes,
@@ -603,12 +620,12 @@ void __mfc_dump_buffer_info(struct mfc_core *core)
 				ctx->enc_priv->luma_dpb_size,
 				ctx->enc_priv->chroma_dpb_size,
 				ctx->enc_priv->me_buffer_size);
-		print_hex_dump(KERN_ERR, "[0] plane ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_E_LUMA_DPB, 0x44, false);
-		print_hex_dump(KERN_ERR, "[1] plane ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_E_CHROMA_DPB, 0x44, false);
-		print_hex_dump(KERN_ERR, "ME buffer ", DUMP_PREFIX_OFFSET, 32, 4,
-				core->regs_base + MFC_REG_E_ME_BUFFER, 0x44, false);
+		__mfc_dump_iomem_hex("[0] plane ",
+				     core->regs_base + MFC_REG_E_LUMA_DPB, 0x44);
+		__mfc_dump_iomem_hex("[1] plane ",
+				     core->regs_base + MFC_REG_E_CHROMA_DPB, 0x44);
+		__mfc_dump_iomem_hex("ME buffer ",
+				     core->regs_base + MFC_REG_E_ME_BUFFER, 0x44);
 	} else {
 		dev_err(core->device, "invalid MFC instnace type(%d)\n", ctx->type);
 	}
@@ -703,13 +720,18 @@ static void __mfc_dump_info(struct mfc_core *core)
 static void __mfc_store_dump_buf(char *buf, int *idx, int size, const char *fmt, ...)
 {
 	va_list args;
+	size_t avail;
+	size_t max_write;
 	int ret;
 
-	if ((*idx + size) > MFC_DUMP_BUF_SIZE)
+	if (*idx < 0 || *idx >= MFC_DUMP_BUF_SIZE || size <= 0)
 		return;
 
+	avail = MFC_DUMP_BUF_SIZE - *idx;
+	max_write = min_t(size_t, size, avail);
+
 	va_start(args, fmt);
-	ret = vsnprintf((buf + *idx), size, fmt, args);
+	ret = vscnprintf(buf + *idx, max_write, fmt, args);
 	va_end(args);
 
 	*idx += ret;
@@ -774,26 +796,56 @@ static int __mfc_store_dump_trace(struct mfc_core *core, int idx)
 	return idx;
 }
 
+static void __mfc_store_dump_hex_line(char *buf, int *idx, int off,
+					const u8 *chunk, int linelen)
+{
+	char line[128];
+	int ret;
+
+	if (*idx < 0 || *idx >= MFC_DUMP_BUF_SIZE)
+		return;
+
+	ret = scnprintf(line, sizeof(line), "%.8x: ", off);
+	ret += hex_dump_to_buffer(chunk, linelen, 32, 4,
+				  line + ret, sizeof(line) - ret, false);
+	if (ret + 2 > sizeof(line))
+		return;
+	line[ret++] = '\n';
+	line[ret] = '\0';
+
+	if (*idx + ret + 1 > MFC_DUMP_BUF_SIZE)
+		return;
+
+	memcpy(buf + *idx, line, ret + 1);
+	*idx += ret;
+}
+
 static void __mfc_store_dump_hex(char *buf, int *idx, void *data_buf, size_t len)
 {
 	const u8 *ptr = data_buf;
 	int i, linelen, remaining = len;
-	int rowsize = 32, groupsize = 4;
-	int ret;
 
-	for (i = 0; i < len; i += rowsize) {
-		linelen = min(remaining, rowsize);
-		remaining -= rowsize;
+	for (i = 0; i < len; i += 32) {
+		linelen = min(remaining, 32);
+		remaining -= 32;
+		__mfc_store_dump_hex_line(buf, idx, i, ptr + i, linelen);
+	}
+}
 
-		if ((*idx + linelen + 15) > MFC_DUMP_BUF_SIZE)
-			return;
+static void __mfc_store_dump_iomem_hex(char *buf, int *idx,
+				       void __iomem *base, size_t len)
+{
+	u32 words[8];
+	size_t off;
 
-		ret = snprintf((buf + *idx), 12, "%.8x: ", i);
-		ret += hex_dump_to_buffer((ptr + i), linelen, rowsize, groupsize,
-				(buf + *idx + ret), (rowsize * groupsize + 3), false);
-		ret += snprintf((buf + *idx + ret), 3, "\n");
+	for (off = 0; off < len; off += sizeof(words)) {
+		size_t chunk = min(sizeof(words), len - off);
+		size_t j;
 
-		*idx += ret;
+		for (j = 0; j < chunk / sizeof(u32); j++)
+			words[j] = __raw_readl(base + off + j * sizeof(u32));
+		__mfc_store_dump_hex_line(buf, idx, off,
+					  (const u8 *)words, chunk);
 	}
 }
 
@@ -824,8 +876,9 @@ static int __mfc_store_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ct
 				ctx->raw_buf.plane_size[2]);
 		if (ctx->mv_size) {
 			__mfc_store_dump_buf(buf, &idx, 25, "MV buffer\n");
-			__mfc_store_dump_hex(buf, &idx,
-					(core->regs_base + MFC_REG_D_MV_BUFFER0), 0x100);
+			__mfc_store_dump_iomem_hex(buf, &idx,
+						   core->regs_base + MFC_REG_D_MV_BUFFER0,
+						   0x100);
 		}
 		__mfc_store_dump_buf(buf, &idx, 300, "NALQ In(in%d-exe%d): ID CPB DPBFlag DPB0 DPB1\
 		/ Out(%d): ID dispstat diap0 disp1 used decstat dec0 dec1 type\n",
@@ -861,8 +914,9 @@ static int __mfc_store_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ct
 				ctx->raw_buf.plane_size[0], ctx->raw_buf.plane_size[1],
 				ctx->raw_buf.plane_size[2]);
 		__mfc_store_dump_buf(buf, &idx, 25, "ME buffer\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_E_ME_BUFFER), 0x44);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_E_ME_BUFFER,
+					   0x44);
 		__mfc_store_dump_buf(buf, &idx, 300, "NALQ In: ID src0 src1 dst\
 			/ Out: ID enc0 enc1 strm recon0 recon1 type\n");
 		for (i = MFC_TRACE_NAL_QUEUE_PRINT - 1; i >= 0; i--) {
@@ -926,7 +980,7 @@ static int __mfc_store_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ct
 		else if (pEncOut->StartCode == NAL_Q_ENCODER_MARKER)
 			__mfc_store_dump_buf(buf, &idx, 300,
 					"[%d] Out ENC[ctx:%d] id %d frame[0] %#x [1] %#x stream %#x type %d recon[0] %#x [1] %#x\n",
-					cnt, pEncIn->InstanceId, pEncOut->CommandId,
+					cnt, pEncOut->InstanceId, pEncOut->CommandId,
 					pEncOut->EncodedFrameAddr[0], pEncOut->EncodedFrameAddr[1],
 					pEncOut->StreamBufferAddr, pEncOut->SliceType,
 					pEncOut->ReconLumaDpbAddr, pEncOut->ReconChromaDpbAddr);
@@ -957,7 +1011,7 @@ static int __mfc_store_dump_buffer_info(struct mfc_core *core, int idx)
 			core->drm_common_ctx_buf.daddr + PAGE_ALIGN(0x7800));
 #endif
 
-	if (curr_ctx < 0)
+	if (curr_ctx < 0 || !core->core_ctx[curr_ctx])
 		return idx;
 
 	core_ctx = core->core_ctx[curr_ctx];
@@ -970,8 +1024,7 @@ static int __mfc_store_dump_buffer_info(struct mfc_core *core, int idx)
 			core_ctx->codec_buf.daddr + core_ctx->codec_buf.size);
 
 	if (core->nal_q_handle && (core->nal_q_handle->nal_q_state == NAL_Q_STATE_STARTED)) {
-		idx += __mfc_store_dump_nal_q_buffer_info(core, curr_ctx, idx);
-		return idx;
+		return __mfc_store_dump_nal_q_buffer_info(core, curr_ctx, idx);
 	}
 
 	if (ctx->type == MFCINST_DECODER) {
@@ -988,21 +1041,25 @@ static int __mfc_store_dump_buffer_info(struct mfc_core *core, int idx)
 				ctx->raw_buf.plane_size[0], ctx->raw_buf.plane_size[1],
 				ctx->raw_buf.plane_size[2], ctx->mv_size);
 		__mfc_store_dump_buf(buf, &idx, 25, "[0] plane:\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_D_FIRST_PLANE_DPB0), 0x100);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_D_FIRST_PLANE_DPB0,
+					   0x100);
 		__mfc_store_dump_buf(buf, &idx, 25, "[1] plane:\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_D_SECOND_PLANE_DPB0), 0x100);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_D_SECOND_PLANE_DPB0,
+					   0x100);
 
 		if (ctx->dst_fmt->num_planes == 3) {
 			__mfc_store_dump_buf(buf, &idx, 25, "[2] plane:\n");
-			__mfc_store_dump_hex(buf, &idx,
-					(core->regs_base + MFC_REG_D_THIRD_PLANE_DPB0), 0x100);
+			__mfc_store_dump_iomem_hex(buf, &idx,
+						   core->regs_base + MFC_REG_D_THIRD_PLANE_DPB0,
+						   0x100);
 		}
 		if (ctx->mv_size) {
 			__mfc_store_dump_buf(buf, &idx, 25, "MV buffer\n");
-			__mfc_store_dump_hex(buf, &idx,
-					(core->regs_base + MFC_REG_D_MV_BUFFER0), 0x100);
+			__mfc_store_dump_iomem_hex(buf, &idx,
+						   core->regs_base + MFC_REG_D_MV_BUFFER0,
+						   0x100);
 		}
 	} else if (ctx->type == MFCINST_ENCODER) {
 		__mfc_store_dump_buf(buf, &idx, 300,
@@ -1026,16 +1083,19 @@ static int __mfc_store_dump_buffer_info(struct mfc_core *core, int idx)
 				ctx->enc_priv->me_buffer_size);
 
 		__mfc_store_dump_buf(buf, &idx, 25, "[0] plane:\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_E_LUMA_DPB), 0x44);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_E_LUMA_DPB,
+					   0x44);
 
 		__mfc_store_dump_buf(buf, &idx, 25, "[1] plane:\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_E_CHROMA_DPB), 0x44);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_E_CHROMA_DPB,
+					   0x44);
 
 		__mfc_store_dump_buf(buf, &idx, 25, "ME buffer\n");
-		__mfc_store_dump_hex(buf, &idx,
-				(core->regs_base + MFC_REG_E_ME_BUFFER), 0x44);
+		__mfc_store_dump_iomem_hex(buf, &idx,
+					   core->regs_base + MFC_REG_E_ME_BUFFER,
+					   0x44);
 	}
 
 	return idx;
@@ -1077,7 +1137,7 @@ static int __mfc_store_dump_regs(struct mfc_core *core, int idx)
 	if (!mfc_core_pm_get_pwr_ref_cnt(core)) {
 		dev_err(core->device, "Power(%d) is not enabled\n",
 				mfc_core_pm_get_pwr_ref_cnt(core));
-		return 0;
+		return idx;
 	}
 
 	mfc_core_enable_all_clocks(core);
@@ -1086,7 +1146,7 @@ static int __mfc_store_dump_regs(struct mfc_core *core, int idx)
 
 	for (i = 0; i < MFC_SFR_AREA_COUNT; i++) {
 		__mfc_store_dump_buf(buf, &idx, 25, "[%04X .. %04X]\n", addr[i][0], addr[i][0] + addr[i][1]);
-		__mfc_store_dump_hex(buf, &idx, (core->regs_base + addr[i][0]), addr[i][1]);
+		__mfc_store_dump_iomem_hex(buf, &idx, core->regs_base + addr[i][0], addr[i][1]);
 		__mfc_store_dump_buf(buf, &idx, 5, "...\n");
 	}
 
@@ -1101,7 +1161,7 @@ static int __mfc_store_dump_regs(struct mfc_core *core, int idx)
 
 	/* dump INSTANCE context */
 	curr_ctx = __mfc_get_curr_ctx(core);
-	if (curr_ctx < 0)
+	if (curr_ctx < 0 || !core->core_ctx[curr_ctx])
 		goto nal_q;
 	core_ctx = core->core_ctx[curr_ctx];
 	if (core_ctx->instance_ctx_buf.vaddr) {
@@ -1141,11 +1201,12 @@ static int __mfc_store_debug_info(struct mfc_core *core)
 	if (!buf)
 		return -EINVAL;
 
+	memset(buf, 0, core->dbg_info.size);
 	dev_err(core->device, "[COREDUMP] -----------store MFC info\n");
-	idx += __mfc_store_dump_state(core, idx);
-	idx += __mfc_store_dump_trace(core, idx);
-	idx += __mfc_store_dump_buffer_info(core, idx);
-	idx += __mfc_store_dump_regs(core, idx);
+	idx = __mfc_store_dump_state(core, idx);
+	idx = __mfc_store_dump_trace(core, idx);
+	idx = __mfc_store_dump_buffer_info(core, idx);
+	idx = __mfc_store_dump_regs(core, idx);
 
 	return idx;
 }
@@ -1195,7 +1256,7 @@ static void __mfc_dump_info_and_stop_hw(struct mfc_core *core)
 	__mfc_dump_info(core);
 
 	/* Broadcast meerkat to multi mode core */
-	if (curr_ctx < 0)
+	if (curr_ctx < 0 || curr_ctx >= MFC_NUM_CONTEXTS || !dev->ctx[curr_ctx])
 		goto panic;
 
 	ctx = dev->ctx[curr_ctx];
@@ -1209,7 +1270,8 @@ static void __mfc_dump_info_and_stop_hw(struct mfc_core *core)
 		else
 			/* issued subcore, dump maincore also */
 			core = main_core;
-		__mfc_dump_info(core);
+		if (core)
+			__mfc_dump_info(core);
 	}
 
 	if (dev->otf_inst_bits) {
@@ -1273,9 +1335,11 @@ void mfc_core_meerkat_worker(struct work_struct *work)
 	curr_ctx = __mfc_get_curr_ctx(core);
 	if (curr_ctx >= 0) {
 		core_ctx = core->core_ctx[curr_ctx];
-		if ((core_ctx->state == MFCINST_ERROR) || (core->state == MFCCORE_ERROR)) {
+		if ((core_ctx && core_ctx->state == MFCINST_ERROR) ||
+		    (core->state == MFCCORE_ERROR)) {
 			mfc_core_info("[MSR] It's Error state: core_ctx %d core %d\n",
-					core_ctx->state, core->state);
+					core_ctx ? core_ctx->state : -1,
+					core->state);
 			mfc_core_meerkat_stop_tick(core);
 			return;
 		}
