@@ -45,8 +45,10 @@ void mfc_sysevent_crash_shutdown(const struct sysevent_desc *desc)
 static int mfc_core_sysevent_notifier_cb(struct notifier_block *this, unsigned long code,
 								void *_cmd)
 {
-	struct notif_data *notifdata = NULL;
-	notifdata = (struct notif_data *) _cmd;
+	struct notif_data *notifdata = _cmd;
+
+	if (!notifdata || !notifdata->pdev)
+		return NOTIFY_DONE;
 
 	switch (code) {
 	case SYSTEM_EVENT_BEFORE_SHUTDOWN:
@@ -62,17 +64,10 @@ static int mfc_core_sysevent_notifier_cb(struct notifier_block *this, unsigned l
 				__stringify(SYSTEM_EVENT_RAMDUMP_NOTIFICATION));
 		break;
 	case SYSTEM_EVENT_BEFORE_POWERUP:
-		if (_cmd) {
-			notifdata = (struct notif_data *) _cmd;
-			pr_info("%s: %s: %s, crash_status:%d, enable_ramdump:%d\n",
-				__func__, notifdata->pdev->name,
-				__stringify(SYSTEM_EVENT_BEFORE_POWERUP),
-				notifdata->crashed, notifdata->enable_ramdump);
-		} else {
-			pr_info("%s: %s: %s\n", __func__,
-				notifdata->pdev->name,
-				__stringify(SYSTEM_EVENT_BEFORE_POWERUP));
-		}
+		pr_info("%s: %s: %s, crash_status:%d, enable_ramdump:%d\n",
+			__func__, notifdata->pdev->name,
+			__stringify(SYSTEM_EVENT_BEFORE_POWERUP),
+			notifdata->crashed, notifdata->enable_ramdump);
 		break;
 	case SYSTEM_EVENT_AFTER_POWERUP:
 		pr_info("%s: %s: %s\n", __func__, notifdata->pdev->name,

@@ -14,10 +14,11 @@
 void mfc_slc_enable(struct mfc_core *core)
 {
 	int i;
+	int ptid;
 
 	mfc_core_debug_enter();
 
-	if (slc_disable)
+	if (slc_disable || !core->pt_handle)
 		goto done;
 
 	/*
@@ -37,9 +38,13 @@ void mfc_slc_enable(struct mfc_core *core)
 	}
 
 	/* default use 512KB for internal buffers */
+	ptid = pt_client_enable(core->pt_handle, MFC_SLC_PARTITION_512KB);
+	if (ptid == PT_PTID_INVALID) {
+		mfc_core_err("[SLC] failed to enable internal partition\n");
+		goto done;
+	}
 	core->curr_slc_pt_idx[MFC_SLC_INTERNAL] = MFC_SLC_PARTITION_512KB;
-	core->ptid[MFC_SLC_INTERNAL] = pt_client_enable(core->pt_handle,
-							core->curr_slc_pt_idx[MFC_SLC_INTERNAL]);
+	core->ptid[MFC_SLC_INTERNAL] = ptid;
 	core->curr_slc_option = MFC_SLC_OPTION_INTERNAL;
 
 	/*
@@ -62,7 +67,7 @@ void mfc_slc_enable(struct mfc_core *core)
 	MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_INTERNAL], 0x200 + 0x4 * 13);
 
 	core->slc_on_status = 1;
-	mfc_core_info("[SLC] enabled ptid: %d for internal buffers \n",
+	mfc_core_info("[SLC] enabled ptid: %d for internal buffers\n",
 			core->ptid[MFC_SLC_INTERNAL]);
 	MFC_TRACE_CORE("[SLC] enabled\n");
 
@@ -75,6 +80,9 @@ void mfc_slc_disable(struct mfc_core *core)
 	int i;
 	mfc_core_debug_enter();
 
+	if (!core->pt_handle)
+		goto out;
+
 	for (i = 0; i < MFC_MAX_SLC_PARTITIONS; i++) {
 		if (core->ptid[i] != PT_PTID_INVALID) {
 			pt_client_disable(core->pt_handle, core->curr_slc_pt_idx[i]);
@@ -82,6 +90,7 @@ void mfc_slc_disable(struct mfc_core *core)
 			core->curr_slc_pt_idx[i] = MFC_SLC_PARTITION_INVALID;
 		}
 	}
+out:
 	core->slc_on_status = 0;
 
 	mfc_core_info("[SLC] disabled\n");
@@ -126,17 +135,21 @@ void mfc_pt_resize_callback(void *data, int id, size_t resize_allocated)
 void mfc_client_pt_register(struct mfc_core *core)
 {
 	int i;
+	int num_pt;
+
 	mfc_core_debug_enter();
+
+	for (i = 0; i < MFC_MAX_SLC_PARTITIONS; i++) {
+		core->ptid[i] = PT_PTID_INVALID;
+		core->curr_slc_pt_idx[i] = MFC_SLC_PARTITION_INVALID;
+	}
 
 	core->pt_handle = pt_client_register(core->device->of_node, (void *)core,
 		mfc_pt_resize_callback);
-	if (!IS_ERR(core->pt_handle)) {
+	if (!IS_ERR_OR_NULL(core->pt_handle)) {
 		core->has_slc = 1;
-		core->num_slc_pt = of_property_count_strings(core->device->of_node, "pt_id");
-		for (i = 0; i < MFC_MAX_SLC_PARTITIONS; i++) {
-			core->ptid[i] = PT_PTID_INVALID;
-			core->curr_slc_pt_idx[i] = MFC_SLC_PARTITION_INVALID;
-		}
+		num_pt = of_property_count_strings(core->device->of_node, "pt_id");
+		core->num_slc_pt = max(num_pt, 0);
 		mfc_core_debug(2, "[SLC] PT Client Register success\n");
 	} else {
 		core->pt_handle = NULL;
@@ -153,8 +166,10 @@ void mfc_client_pt_unregister(struct mfc_core *core)
 	mfc_core_debug_enter();
 
 	if (core->pt_handle) {
+		mfc_slc_disable(core);
 		core->has_slc = 0;
 		pt_client_unregister(core->pt_handle);
+		core->pt_handle = NULL;
 
 		mfc_core_info("[SLC] PT Client Unregister.\n");
 	}
@@ -166,7 +181,7 @@ void mfc_slc_update_partition(struct mfc_core *core, struct mfc_ctx *ctx)
 {
 	mfc_core_debug_enter();
 
-	if (slc_disable)
+	if (slc_disable || !core->pt_handle)
 		goto done;
 
 	mfc_slc_check_options(core, ctx);
@@ -181,6 +196,7 @@ void mfc_slc_update_partition(struct mfc_core *core, struct mfc_ctx *ctx)
 
 			if (core->ptid[MFC_SLC_INTERNAL] == PT_PTID_INVALID) {
 				mfc_core_err("[SLC] Resizing SLC partition fail");
+				core->curr_slc_pt_idx[MFC_SLC_INTERNAL] = MFC_SLC_PARTITION_INVALID;
 				mfc_slc_disable(core);
 			} else {
 				mfc_core_debug(2, "[SLC] Resizing SLC partition success\n");
@@ -228,10 +244,13 @@ void mfc_slc_check_options(struct mfc_core *core, struct mfc_ctx *ctx) {
 	mfc_core_debug_leave();
 }
 
-void mfc_slc_disable_particular_partition(struct mfc_core *core, int partition) {
+void mfc_slc_disable_particular_partition(struct mfc_core *core, int partition)
+{
 	mfc_core_debug_enter();
 
-	if (core->ptid[partition] == PT_PTID_INVALID)
+	if (!core->pt_handle || partition < 0 ||
+	    partition >= MFC_MAX_SLC_PARTITIONS ||
+	    core->ptid[partition] == PT_PTID_INVALID)
 		goto done;
 
 	pt_client_disable(core->pt_handle, core->curr_slc_pt_idx[partition]);
@@ -241,67 +260,85 @@ done:
 	mfc_core_debug_leave();
 }
 
-void mfc_slc_enable_more_partitions(struct mfc_core *core, struct mfc_ctx *ctx) {
+void mfc_slc_enable_more_partitions(struct mfc_core *core, struct mfc_ctx *ctx)
+{
+	int ptid;
+	int pt_idx;
+
 	mfc_core_debug_enter();
+
+	if (!core->pt_handle)
+		goto done;
 
 	if (!IS_SLC_PARTITION_INTERNAL_NEED(core->curr_slc_option))
 		mfc_slc_disable_particular_partition(core, MFC_SLC_INTERNAL);
 
 	if (IS_SLC_PARTITION_DPB_W_NEED(core->curr_slc_option)) {
 		if (core->ptid[MFC_SLC_DPB_W] == PT_PTID_INVALID) {
-		        if (UNDER_HD_RES(ctx)) /* limited 3MB for resolution under 720p */
-				core->curr_slc_pt_idx[MFC_SLC_DPB_W] = MFC_SLC_PARTITION_REF_W_3MB;
-		        else if (UNDER_FHD_RES(ctx)) /* limited 6MB for resolution under 1080p */
-				core->curr_slc_pt_idx[MFC_SLC_DPB_W] = MFC_SLC_PARTITION_REF_W_6MB;
-		        else
-				core->curr_slc_pt_idx[MFC_SLC_DPB_W] = MFC_SLC_PARTITION_REF_W_12MB;
+			if (UNDER_HD_RES(ctx)) /* limited 3MB for resolution under 720p */
+				pt_idx = MFC_SLC_PARTITION_REF_W_3MB;
+			else if (UNDER_FHD_RES(ctx)) /* limited 6MB for resolution under 1080p */
+				pt_idx = MFC_SLC_PARTITION_REF_W_6MB;
+			else
+				pt_idx = MFC_SLC_PARTITION_REF_W_12MB;
 
-			core->ptid[MFC_SLC_DPB_W] = pt_client_enable(core->pt_handle,
-							core->curr_slc_pt_idx[MFC_SLC_DPB_W]);
-			/*
-			 * SSMT PID settings for reference write
-			 * stream AXI ID: 10(D0) / 3(D1)
-			 * WRITE: base + 0x200 + (0x4 * ID)
-			 */
-			MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_DPB_W], 0x200 + 0x4 * 10);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_DPB_W], 0x200 + 0x4 * 3);
-			mfc_core_info("[SLC] enabled ptid: %d for DPB reference write \n",
-					core->ptid[MFC_SLC_DPB_W]);
+			ptid = pt_client_enable(core->pt_handle, pt_idx);
+			if (ptid == PT_PTID_INVALID) {
+				mfc_core_err("[SLC] failed to enable DPB_W partition\n");
+			} else {
+				core->curr_slc_pt_idx[MFC_SLC_DPB_W] = pt_idx;
+				core->ptid[MFC_SLC_DPB_W] = ptid;
+				/*
+				 * SSMT PID settings for reference write
+				 * stream AXI ID: 10(D0) / 3(D1)
+				 * WRITE: base + 0x200 + (0x4 * ID)
+				 */
+				MFC_SSMT0_WRITEL(ptid, 0x200 + 0x4 * 10);
+				MFC_SSMT1_WRITEL(ptid, 0x200 + 0x4 * 3);
+				mfc_core_info("[SLC] enabled ptid: %d for DPB reference write\n",
+					      ptid);
+			}
 		}
 	} else {
 		mfc_slc_disable_particular_partition(core, MFC_SLC_DPB_W);
 	}
 
 	if (IS_SLC_PARTITION_REF_R_NEED(core->curr_slc_option)) {
-		if(core->ptid[MFC_SLC_REF_R] == PT_PTID_INVALID) {
+		if (core->ptid[MFC_SLC_REF_R] == PT_PTID_INVALID) {
 			/* use 512KB for Reference frame read */
+			ptid = pt_client_enable(core->pt_handle,
+						MFC_SLC_PARTITION_REF_R_512KB);
+			if (ptid == PT_PTID_INVALID) {
+				mfc_core_err("[SLC] failed to enable REF_R partition\n");
+				goto done;
+			}
 			core->curr_slc_pt_idx[MFC_SLC_REF_R] = MFC_SLC_PARTITION_REF_R_512KB;
-			core->ptid[MFC_SLC_REF_R] = pt_client_enable(core->pt_handle,
-							core->curr_slc_pt_idx[MFC_SLC_REF_R]);
+			core->ptid[MFC_SLC_REF_R] = ptid;
 			/*
 			 * SSMT PID settings for DPB reference read
 			 * stream AXI ID: 0, 1, 2, 3 (D0) / 0, 1, 2, 3, 4, 5, 6, 7 (D1)
 			 * READ: base + 0x000 + (0x4 * ID)
 			 */
-			MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 0);
-			MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 1);
-			MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 2);
-			MFC_SSMT0_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 3);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 0);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 1);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 2);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 3);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 4);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 5);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 6);
-			MFC_SSMT1_WRITEL(core->ptid[MFC_SLC_REF_R], 0x4 * 7);
-			mfc_core_info("[SLC] enabled ptid: %d for DPB reference read \n",
-				core->ptid[MFC_SLC_REF_R]);
+			MFC_SSMT0_WRITEL(ptid, 0x4 * 0);
+			MFC_SSMT0_WRITEL(ptid, 0x4 * 1);
+			MFC_SSMT0_WRITEL(ptid, 0x4 * 2);
+			MFC_SSMT0_WRITEL(ptid, 0x4 * 3);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 0);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 1);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 2);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 3);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 4);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 5);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 6);
+			MFC_SSMT1_WRITEL(ptid, 0x4 * 7);
+			mfc_core_info("[SLC] enabled ptid: %d for DPB reference read\n",
+				      ptid);
 		}
 	} else {
 		mfc_slc_disable_particular_partition(core, MFC_SLC_REF_R);
 	}
 
+done:
 	mfc_core_debug_leave();
 }
 #endif
