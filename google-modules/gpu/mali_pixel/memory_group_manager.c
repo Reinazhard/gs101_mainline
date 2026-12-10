@@ -8,6 +8,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/completion.h>
 #ifdef CONFIG_MALI_MEMORY_GROUP_MANAGER_DEBUG_FS
 #include <linux/debugfs.h>
 #endif
@@ -111,7 +112,10 @@ struct mgm_group {
 struct mgm_groups {
 	struct mgm_group groups[MEMORY_GROUP_MANAGER_NR_GROUPS];
 	struct device *dev;
+#ifdef CONFIG_MALI_PIXEL_STATS
 	struct kobject kobj;
+	struct completion kobj_released;
+#endif
 #ifdef CONFIG_MALI_MEMORY_GROUP_MANAGER_DEBUG_FS
 	struct dentry *mgm_debugfs_root;
 #endif
@@ -329,7 +333,9 @@ ATTRIBUTE_GROUPS(mgm);
 
 static void mgm_kobj_release(struct kobject *kobj)
 {
-	/* Nothing to be done */
+	struct mgm_groups *data = container_of(kobj, struct mgm_groups, kobj);
+
+	complete(&data->kobj_released);
 }
 
 static struct kobj_type mgm_ktype = {
@@ -343,11 +349,14 @@ static int mgm_sysfs_init(struct mgm_groups *data)
 	int ret;
 	struct kobject *pixel_gpu_stat = pixel_stat_gpu_kobj;
 
-	WARN_ON(pixel_gpu_stat == NULL);
+	if (!pixel_gpu_stat)
+		return -ENODEV;
 
+	init_completion(&data->kobj_released);
 	ret = kobject_init_and_add(&data->kobj, &mgm_ktype, pixel_gpu_stat, "mem");
 	if (ret) {
 		kobject_put(&data->kobj);
+		wait_for_completion(&data->kobj_released);
 		return ret;
 	}
 
@@ -356,7 +365,9 @@ static int mgm_sysfs_init(struct mgm_groups *data)
 
 static void mgm_sysfs_term(struct mgm_groups *data)
 {
+	kobject_del(&data->kobj);
 	kobject_put(&data->kobj);
+	wait_for_completion(&data->kobj_released);
 }
 
 #else /* CONFIG_MALI_PIXEL_STATS */
@@ -396,16 +407,16 @@ static void update_size(struct memory_group_manager_device *mgm_dev, unsigned in
 	atomic_t* size = get_size_counter(mgm_dev, group_id, order);
 
 	if (alloc) {
+		s64 total = atomic64_add_return(1ULL << order, &total_gpu_pages);
+
 		atomic_inc(size);
-		atomic64_add(1 << order, &total_gpu_pages);
+		if (total >= (4LL << (30 - PAGE_SHIFT)) &&
+		    __ratelimit(&gpu_alloc_rs))
+			pr_warn("total_gpu_pages %lld\n", total);
 	} else {
 		WARN_ON(atomic_dec_return(size) < 0);
-		atomic64_sub(1 << order, &total_gpu_pages);
+		atomic64_sub(1ULL << order, &total_gpu_pages);
 	}
-
-	if (atomic64_read(&total_gpu_pages) >= (4 << (30 - PAGE_SHIFT)) &&
-			  __ratelimit(&gpu_alloc_rs))
-		pr_warn("total_gpu_pages %lld\n", atomic64_read(&total_gpu_pages));
 }
 
 static struct page *mgm_alloc_page(
@@ -467,11 +478,11 @@ static int mgm_get_import_memory_id(
 {
 	struct mgm_groups *const data = mgm_dev->data;
 
-	dev_dbg(data->dev, "%s(mgm_dev=%p, import_data=%p (type=%d)\n",
-		__func__, (void *)mgm_dev, (void *)import_data,
-		(int)import_data->type);
-
 	if (!WARN_ON(!import_data)) {
+		dev_dbg(data->dev, "%s(mgm_dev=%p, import_data=%p (type=%d)\n",
+			__func__, (void *)mgm_dev, (void *)import_data,
+			(int)import_data->type);
+
 		WARN_ON(!import_data->u.dma_buf);
 
 		WARN_ON(import_data->type !=
@@ -599,13 +610,17 @@ static int mgm_initialize_data(struct mgm_groups *mgm_data)
 
 
 	if ((ret = mgm_debugfs_init(mgm_data)))
-		goto out_err;
+		goto err_debugfs;
 
 	if ((ret = mgm_sysfs_init(mgm_data)))
-		goto out_err;
+		goto err_sysfs;
 
-	return ret;
+	return 0;
 
+err_sysfs:
+	mgm_debugfs_term(mgm_data);
+err_debugfs:
+	slc_term_data(&mgm_data->slc_data);
 out_err:
 	return ret;
 }
@@ -641,7 +656,7 @@ static int memory_group_manager_probe(struct platform_device *pdev)
 	struct mgm_groups *mgm_data;
 	int ret;
 
-	mgm_dev = kzalloc(sizeof(*mgm_dev), GFP_KERNEL);
+	mgm_dev = kzalloc_obj(*mgm_dev, GFP_KERNEL);
 	if (!mgm_dev)
 		return -ENOMEM;
 
@@ -655,7 +670,7 @@ static int memory_group_manager_probe(struct platform_device *pdev)
 		.mgm_vmf_insert_pfn_prot = mgm_vmf_insert_pfn_prot,
 	};
 
-	mgm_data = kzalloc(sizeof(*mgm_data), GFP_KERNEL);
+	mgm_data = kzalloc_obj(*mgm_data, GFP_KERNEL);
 	if (!mgm_data) {
 		kfree(mgm_dev);
 		return -ENOMEM;
