@@ -14,11 +14,17 @@ int mali_pixel_init_pixel_stats(void)
 	struct kobject *pixel_stat = pixel_stat_kobj;
 
 	if (pixel_stat_kobj == NULL)
-		return -EPROBE_DEFER;
+		return -ENODEV;
 
 	pixel_stat_gpu_kobj = kobject_create_and_add("gpu", pixel_stat);
 	if (!pixel_stat_gpu_kobj)
 		return -ENOMEM;
 
 	return 0;
+}
+
+void mali_pixel_term_pixel_stats(void)
+{
+	kobject_put(pixel_stat_gpu_kobj);
+	pixel_stat_gpu_kobj = NULL;
 }

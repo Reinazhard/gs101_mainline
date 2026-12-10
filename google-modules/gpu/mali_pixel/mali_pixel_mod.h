@@ -16,4 +16,5 @@ extern struct platform_driver protected_memory_allocator_driver;
 
 #ifdef CONFIG_MALI_PIXEL_STATS
 extern int mali_pixel_init_pixel_stats(void);
+extern void mali_pixel_term_pixel_stats(void);
 #endif

@@ -52,9 +52,12 @@ fail_pcm:
 	platform_driver_unregister(&memory_group_manager_driver);
 #endif
 
-fail_pixel_stats:
-	/* nothing to clean up here */
 fail_mgm:
+#ifdef CONFIG_MALI_PIXEL_STATS
+	mali_pixel_term_pixel_stats();
+#endif
+
+fail_pixel_stats:
 	/* nothing to clean up here */
 
 exit:
@@ -72,6 +75,9 @@ static void __exit mali_pixel_exit(void)
 #endif
 #ifdef CONFIG_MALI_MEMORY_GROUP_MANAGER
 	platform_driver_unregister(&memory_group_manager_driver);
+#endif
+#ifdef CONFIG_MALI_PIXEL_STATS
+	mali_pixel_term_pixel_stats();
 #endif
 }
 module_exit(mali_pixel_exit);
