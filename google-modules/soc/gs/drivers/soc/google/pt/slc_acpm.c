@@ -201,7 +201,7 @@ static bool slc_version_check(struct slc_acpm_driver_data *driver_data)
 	of_node_get(driver_data->pdev->dev.of_node);
 	sub_node = of_find_node_by_name(driver_data->pdev->dev.of_node,
 					"async");
-	if (IS_ERR(sub_node) || (driver_data->version < PT_VERSION_ASYNC)) {
+	if (!sub_node || (driver_data->version < PT_VERSION_ASYNC)) {
 		dev_err(&driver_data->pdev->dev, "No asynchronous node");
 		of_node_put(sub_node);
 		return true;
@@ -218,7 +218,7 @@ static bool slc_version_check(struct slc_acpm_driver_data *driver_data)
 	dev_info(&driver_data->pdev->dev,
 			"Asynchronous notification enabled");
 
-	/* FIXME: this leaks sub_node */
+	of_node_put(sub_node);
 
 	return true;
 }
