@@ -26,6 +26,11 @@
 #include <trace/events/sched.h>
 #include <trace/events/workqueue.h>
 
+static bool enable_vh_log;
+module_param(enable_vh_log, bool, 0444);
+MODULE_PARM_DESC(enable_vh_log,
+		 "Register sched_switch and workqueue tracepoints (default: false)");
+
 struct dbg_snapshot_log_item dss_log_items[] = {
 	[DSS_LOG_TASK_ID]	= {DSS_LOG_TASK,	{0, 0, 0, true}, },
 	[DSS_LOG_WORK_ID]	= {DSS_LOG_WORK,	{0, 0, 0, true}, },
@@ -842,6 +847,9 @@ void dbg_snapshot_init_log(void)
 
 void dbg_snapshot_register_vh_log(void)
 {
+	if (!enable_vh_log)
+		return;
+
 	if (dss_log_items[DSS_LOG_TASK_ID].entry.enabled) {
 		if (register_trace_sched_switch(dbg_snapshot_sched_switch, NULL))
 			pr_err("dss task log VH register failed\n");
