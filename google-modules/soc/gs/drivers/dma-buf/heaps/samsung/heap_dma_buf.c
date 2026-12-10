@@ -40,6 +40,19 @@ struct dma_iovm_map {
 	bool is_swiotlb;
 };
 
+static struct kmem_cache *dma_iovm_map_cache;
+
+int __init dma_iova_cache_init(void)
+{
+	dma_iovm_map_cache = KMEM_CACHE(dma_iovm_map, 0);
+	return dma_iovm_map_cache ? 0 : -ENOMEM;
+}
+
+void dma_iova_cache_exit(void)
+{
+	kmem_cache_destroy(dma_iovm_map_cache);
+}
+
 static struct dma_iovm_map *dma_iova_create(struct dma_buf_attachment *a,
 					    enum dma_data_direction dir)
 {
@@ -49,12 +62,12 @@ static struct dma_iovm_map *dma_iova_create(struct dma_buf_attachment *a,
 	struct sg_table *table = &buffer->sg_table;
 	int i;
 
-	iovm_map = kzalloc(sizeof(*iovm_map), GFP_KERNEL);
+	iovm_map = kmem_cache_zalloc(dma_iovm_map_cache, GFP_KERNEL);
 	if (!iovm_map)
 		return NULL;
 
 	if (sg_alloc_table(&iovm_map->table, table->orig_nents, GFP_KERNEL)) {
-		kfree(iovm_map);
+		kmem_cache_free(dma_iovm_map_cache, iovm_map);
 		return NULL;
 	}
 
@@ -75,7 +88,7 @@ static struct dma_iovm_map *dma_iova_create(struct dma_buf_attachment *a,
 static void dma_iova_remove(struct dma_iovm_map *iovm_map)
 {
 	sg_free_table(&iovm_map->table);
-	kfree(iovm_map);
+	kmem_cache_free(dma_iovm_map_cache, iovm_map);
 }
 
 static void dma_iova_release(struct dma_buf *dmabuf)

@@ -372,11 +372,15 @@ static int __init samsung_dma_heap_init(void)
 {
 	int ret;
 
+	ret = dma_iova_cache_init();
+	if (ret)
+		return ret;
+
 	trusty_register_dma_buf_callbacks();
 
 	ret = chunk_dma_heap_init();
 	if (ret)
-		return ret;
+		goto err_chunk;
 
 	ret = cma_dma_heap_init();
 	if (ret)
@@ -403,8 +407,9 @@ err_carveout:
 	cma_dma_heap_exit();
 err_cma:
 	chunk_dma_heap_exit();
-
+err_chunk:
 	trusty_register_func_for_dma_buf(NULL, NULL);
+	dma_iova_cache_exit();
 
 	return ret;
 }
@@ -417,6 +422,7 @@ static void __exit samsung_dma_heap_exit(void)
 	cma_dma_heap_exit();
 	chunk_dma_heap_exit();
 	trusty_register_func_for_dma_buf(NULL, NULL);
+	dma_iova_cache_exit();
 }
 
 module_init(samsung_dma_heap_init);
