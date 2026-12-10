@@ -797,7 +797,6 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	spin_unlock_irqrestore(&channel->tx_lock, flags);
 
 	if (channel->polling && cfg->response) {
-		unsigned int saved_debug_log_level = acpm_debug->debug_log_level;
 retry:
 		timeout = sched_clock() + IPC_TIMEOUT;
 		timeout_flag = false;
@@ -833,6 +832,9 @@ retry:
 
 					cpu_irq_info_dump(retry_cnt);
 					if (retry_cnt == 1) {
+						unsigned int saved_debug_log_level =
+							acpm_debug->debug_log_level;
+
 						acpm_debug->ktop_cxt = NULL;
 						kernel_top_init(acpm_ipc->dev,
 								&acpm_debug->ktop_cxt);
@@ -862,7 +864,7 @@ retry:
 			}
 		} while (true);
 
-		if (timeout_flag) {
+		if (unlikely(timeout_flag)) {
 			pr_err("%s Timeout error! now = %llu timeout = %llu ch:%u s:%u bitmap:%lx\n",
 			       __func__, now, timeout, channel->id, seq_num,
 			       channel->bitmap_seqnum[0]);
@@ -872,11 +874,13 @@ retry:
 			dump_stack();
 			dbg_snapshot_do_dpm_policy(acpm_ipc->panic_action, "acpm_ipc timeout");
 		}
-		acpm_ktop_release();
-		spin_lock_irqsave(&acpm_debug->lock, flags);
-		kfree(irq_info);
-		irq_info = NULL;
-		spin_unlock_irqrestore(&acpm_debug->lock, flags);
+		if (unlikely(retry_cnt)) {
+			acpm_ktop_release();
+			spin_lock_irqsave(&acpm_debug->lock, flags);
+			kfree(irq_info);
+			irq_info = NULL;
+			spin_unlock_irqrestore(&acpm_debug->lock, flags);
+		}
 	}
 
 	return 0;
