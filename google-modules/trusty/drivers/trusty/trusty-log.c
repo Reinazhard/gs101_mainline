@@ -181,6 +181,7 @@ struct trusty_log_sink_state {
 	u32 get;
 	u32 last_successful_next;
 	bool trusty_panicked;
+	char line_buffer[TRUSTY_LINE_BUFFER_SIZE];
 
 	/* virtual file sink specific attributes */
 	struct seq_file *sfile;
@@ -207,13 +208,13 @@ struct trusty_log_state {
 
 	struct notifier_block call_notifier;
 	struct notifier_block panic_notifier;
-	char line_buffer[TRUSTY_LINE_BUFFER_SIZE];
 	wait_queue_head_t poll_waiters;
 	/* this lock protects access to wake_put */
 	spinlock_t wake_up_lock;
 	u32 last_wake_put;
 	bool have_first_reader;
 	bool registered;
+	bool reclaimed;
 };
 
 static inline u32 u32_add_overflow(u32 a, u32 b)
@@ -244,7 +245,8 @@ static inline u32 u32_sub_overflow(u32 a, u32 b)
 	return d;
 }
 
-static int log_read_line(struct trusty_log_state *s, u32 put, u32 get)
+static int log_read_line(struct trusty_log_state *s,
+			 struct trusty_log_sink_state *sink, u32 put, u32 get)
 {
 	struct log_rb *log = s->log;
 	int i;
@@ -252,15 +254,15 @@ static int log_read_line(struct trusty_log_state *s, u32 put, u32 get)
 	size_t max_to_read =
 		min_t(size_t,
 		      u32_sub_overflow(put, get),
-		      sizeof(s->line_buffer) - 1);
+		      sizeof(sink->line_buffer) - 1);
 	size_t mask = log->sz - 1;
 
 	for (i = 0; i < max_to_read && c != '\n';) {
 		c = log->data[get & mask];
-		s->line_buffer[i++] = c;
+		sink->line_buffer[i++] = c;
 		get = u32_add_overflow(get, 1);
 	}
-	s->line_buffer[i] = '\0';
+	sink->line_buffer[i] = '\0';
 
 	return i;
 }
@@ -335,7 +337,7 @@ static void trusty_log_show(struct trusty_log_state *s,
 	rmb();
 
 	/* Read a line from the log */
-	read_chars = log_read_line(s, put, get);
+	read_chars = log_read_line(s, sink, put, get);
 
 	/* Force the loads from log_read_line to complete. */
 	rmb();
@@ -370,11 +372,11 @@ static void trusty_log_show(struct trusty_log_state *s,
 	/* once a line is valid, ignore_overflow must be disabled */
 	sink->ignore_overflow = false;
 	if (sink->sfile) {
-		seq_printf(sink->sfile, "%s", s->line_buffer);
+		seq_printf(sink->sfile, "%s", sink->line_buffer);
 	} else {
 		if (sink->trusty_panicked ||
 		    __ratelimit(&trusty_log_rate_limit)) {
-			dev_info(s->dev, "%s", s->line_buffer);
+			dev_info(s->dev, "%s", sink->line_buffer);
 			/* next line after last successful get */
 			sink->last_successful_next = sink->get;
 		}
@@ -550,16 +552,19 @@ static int trusty_log_call_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	s = container_of(nb, struct trusty_log_state, call_notifier);
-	spin_lock_irqsave(&s->wake_up_lock, flags);
-	cur_put = s->log->put;
-	if (cur_put != s->last_wake_put) {
-		s->last_wake_put = cur_put;
-		wake_up_all(&s->poll_waiters);
+	if (READ_ONCE(s->log->put) != READ_ONCE(s->last_wake_put)) {
+		spin_lock_irqsave(&s->wake_up_lock, flags);
+		cur_put = READ_ONCE(s->log->put);
+		if (cur_put != s->last_wake_put) {
+			WRITE_ONCE(s->last_wake_put, cur_put);
+			wake_up_all(&s->poll_waiters);
+		}
+		spin_unlock_irqrestore(&s->wake_up_lock, flags);
 	}
-	spin_unlock_irqrestore(&s->wake_up_lock, flags);
-	if (log_to_dmesg_param == ALWAYS ||
-	    (log_to_dmesg_param == UNTIL_FIRST_READER &&
-	     !s->have_first_reader)) {
+	if ((log_to_dmesg_param == ALWAYS ||
+	     (log_to_dmesg_param == UNTIL_FIRST_READER &&
+	      !READ_ONCE(s->have_first_reader))) &&
+	    READ_ONCE(s->log->put) != READ_ONCE(s->klog_sink.get)) {
 		spin_lock_irqsave(&s->lock, flags);
 		trusty_dump_logs(s);
 		spin_unlock_irqrestore(&s->lock, flags);
@@ -631,8 +636,8 @@ static int trusty_log_sfile_dev_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static unsigned int trusty_log_sfile_dev_poll(struct file *filp,
-					      struct poll_table_struct *wait)
+static __poll_t trusty_log_sfile_dev_poll(struct file *filp,
+					   struct poll_table_struct *wait)
 {
 	struct seq_file *sfile;
 	struct trusty_log_sfile *lb;
@@ -650,7 +655,7 @@ static unsigned int trusty_log_sfile_dev_poll(struct file *filp,
 
 	if (!s->registered) {
 		dev_err(s->dev, "invalid poll fd\n");
-		return -EINVAL;
+		return EPOLLERR | EPOLLHUP;
 	}
 
 	poll_wait(filp, &s->poll_waiters, wait);
@@ -877,14 +882,14 @@ static int trusty_log_init(struct platform_device *pdev)
 		goto error_panic_notifier;
 	}
 
+	kref_init(&s->refcount);
+	platform_set_drvdata(pdev, s);
+
 	result = trusty_log_sfile_register(s);
 	if (result < 0) {
 		dev_err(&pdev->dev, "failed to register log_sfile\n");
 		goto error_log_sfile;
 	}
-
-	kref_init(&s->refcount);
-	platform_set_drvdata(pdev, s);
 
 	return 0;
 
@@ -936,20 +941,11 @@ static int trusty_log_probe(struct platform_device *pdev)
 static void trusty_log_remove(struct platform_device *pdev)
 {
 	struct trusty_log_state *s = platform_get_drvdata(pdev);
+	trusty_shared_mem_id_t mem_id = s->log_pages_shared_mem_id;
+	int result;
 
 	trusty_log_sfile_unregister(s);
-	kref_put(&s->refcount, trusty_log_cleanup);
-}
-
-static void trusty_log_cleanup(struct kref *ref)
-{
-	int result;
-	struct trusty_log_state *s;
-	trusty_shared_mem_id_t mem_id;
-
-	s = container_of(ref, struct trusty_log_state, refcount);
-	dev_info(s->dev, "log_cleanup\n");
-	mem_id = s->log_pages_shared_mem_id;
+	wake_up_all(&s->poll_waiters);
 
 	atomic_notifier_chain_unregister(&panic_notifier_list,
 					 &s->panic_notifier);
@@ -972,8 +968,19 @@ static void trusty_log_cleanup(struct kref *ref)
 		 * It is not safe to free this memory if trusty_revoke_memory
 		 * fails. Leak it in that case.
 		 */
-		vfree(s->log);
+		s->reclaimed = true;
 	}
+
+	kref_put(&s->refcount, trusty_log_cleanup);
+}
+
+static void trusty_log_cleanup(struct kref *ref)
+{
+	struct trusty_log_state *s;
+
+	s = container_of(ref, struct trusty_log_state, refcount);
+	if (s->reclaimed)
+		vfree(s->log);
 	kfree(s->sg);
 	kfree(s);
 }
@@ -983,7 +990,7 @@ static const struct of_device_id trusty_test_of_match[] = {
 	{},
 };
 
-MODULE_DEVICE_TABLE(trusty, trusty_test_of_match);
+MODULE_DEVICE_TABLE(of, trusty_test_of_match);
 
 static struct platform_driver trusty_log_driver = {
 	.probe = trusty_log_probe,
