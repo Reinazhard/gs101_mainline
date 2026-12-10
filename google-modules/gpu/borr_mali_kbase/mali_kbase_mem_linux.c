@@ -2866,6 +2866,8 @@ int kbase_context_mmap(struct kbase_context *const kctx, struct vm_area_struct *
 			}
 
 			if (reg->cpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM) {
+				struct dma_buf *dma_buf = reg->cpu_alloc->imported.umm.dma_buf;
+
 				if (0 != (vma->vm_pgoff - reg->start_pfn)) {
 					err = -EINVAL;
 					dev_warn(
@@ -2874,9 +2876,11 @@ int kbase_context_mmap(struct kbase_context *const kctx, struct vm_area_struct *
 						__FILE__, __LINE__);
 					goto out_unlock;
 				}
-				err = dma_buf_mmap(reg->cpu_alloc->imported.umm.dma_buf, vma,
-						   vma->vm_pgoff - reg->start_pfn);
-				goto out_unlock;
+				get_dma_buf(dma_buf);
+				kbase_gpu_vm_unlock_with_pmode_sync(kctx);
+				err = dma_buf_mmap(dma_buf, vma, 0);
+				dma_buf_put(dma_buf);
+				goto out;
 			}
 
 			if (reg->cpu_alloc->type == KBASE_MEM_TYPE_ALIAS) {
@@ -3242,15 +3246,26 @@ static int kbase_vmap_phy_pages(struct kbase_context *kctx, struct kbase_va_regi
 		return -ENOMEM;
 
 	/*
-	 * Fast path for cached single-page kernel mappings (e.g. JIT read/write):
+	 * Fast path for cached physically contiguous kernel mappings:
 	 * arm64 has no HIGHMEM so page_address() gives a Normal WB linear mapping
 	 * without vmap_area_lock or cross-CPU TLB shootdown IPIs. Uncached
 	 * (!KBASE_REG_CPU_CACHED) regions must still use write-combine vmap().
 	 */
-	if (page_count == 1 && (reg->flags & KBASE_REG_CPU_CACHED) && !track_vmap_count) {
-		cpu_addr = page_address(as_page(page_array[page_index]));
-		vmap_flags |= KBASE_VMAP_FLAG_DIRECT_MAP;
-		goto map_setup;
+	if (page_count > 0 && (reg->flags & KBASE_REG_CPU_CACHED) && !track_vmap_count) {
+		unsigned long base_pfn = PFN_DOWN(as_phys_addr_t(page_array[page_index]));
+		bool contig = true;
+
+		for (i = 1; i < page_count; i++) {
+			if (PFN_DOWN(as_phys_addr_t(page_array[page_index + i])) != base_pfn + i) {
+				contig = false;
+				break;
+			}
+		}
+		if (contig) {
+			cpu_addr = page_address(as_page(page_array[page_index]));
+			vmap_flags |= KBASE_VMAP_FLAG_DIRECT_MAP;
+			goto map_setup;
+		}
 	}
 
 	pages = kmalloc_array(page_count, sizeof(struct page *), GFP_KERNEL);
