@@ -510,7 +510,7 @@ static int trusty_virtio_add_device(struct trusty_ctx *tctx,
 	return 0;
 
 err_register:
-	kfree(tvdev);
+	put_device(&tvdev->vdev.dev);
 	return ret;
 }
 
@@ -639,8 +639,10 @@ static int trusty_virtio_add_devices(struct trusty_ctx *tctx)
 
 	/* load device descriptors */
 	ret = trusty_load_device_descr(tctx, descr_id, descr_buf_sz);
-	if (ret < 0) {
+	if (ret < 0 || (size_t)ret > descr_buf_sz) {
 		dev_err(tctx->dev, "failed (%d) to load device descr\n", ret);
+		if (ret >= 0)
+			ret = -EIO;
 		goto err_load_descr;
 	}
 
@@ -683,7 +685,9 @@ static int trusty_virtio_add_devices(struct trusty_ctx *tctx)
 err_start_virtio:
 	trusty_call_notifier_unregister(tctx->dev->parent,
 					&tctx->call_notifier);
+	mutex_unlock(&tctx->mlock);
 	cancel_work_sync(&tctx->check_vqs);
+	mutex_lock(&tctx->mlock);
 err_register_notifier:
 err_parse_descr:
 	_remove_devices_locked(tctx);
@@ -695,7 +699,7 @@ err_load_descr:
 					&tctx->shared_sg, 1);
 	if (WARN_ON(ret_tmp)) {
 		dev_err(tctx->dev, "trusty_revoke_memory failed: %d 0x%llx\n",
-			ret_tmp, tctx->shared_id);
+			ret_tmp, descr_id);
 		/*
 		 * It is not safe to free this memory if trusty_revoke_memory
 		 * fails. Leak it in that case.
