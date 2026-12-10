@@ -227,7 +227,7 @@ static void __mfc_set_enc_stride(struct mfc_ctx *ctx, struct mfc_raw_info *raw, 
 	case V4L2_PIX_FMT_YVU420M:
 	case V4L2_PIX_FMT_YVU420N:
 		/* use user stride */
-		for (i = 0; i < ctx->src_fmt->num_planes; i++) {
+		for (i = 0; i < fmt->num_planes; i++) {
 			raw->stride[i] = ctx->bytesperline[i];
 			if (!raw->stride[i])
 				raw->stride[i] = (i == 0) ? y_stride:
@@ -242,7 +242,7 @@ static void __mfc_set_enc_stride(struct mfc_ctx *ctx, struct mfc_raw_info *raw, 
 	case V4L2_PIX_FMT_NV16M:
 	case V4L2_PIX_FMT_NV61M:
 		/* use user stride */
-		for (i = 0; i < ctx->src_fmt->num_planes; i++) {
+		for (i = 0; i < fmt->num_planes; i++) {
 			raw->stride[i] = ctx->bytesperline[i];
 			if (!raw->stride[i])
 				raw->stride[i] = y_stride;
@@ -329,7 +329,7 @@ static void __mfc_set_enc_stride(struct mfc_ctx *ctx, struct mfc_raw_info *raw, 
 	else if (fmt->fourcc == V4L2_PIX_FMT_NV12N_P010)
 		stride_align = 128;
 
-	for (i = 0; i < ctx->src_fmt->num_planes; i++) {
+	for (i = 0; i < fmt->num_planes; i++) {
 		if ((raw->stride[i] % stride_align) != 0) {
 			mfc_ctx_err("[FRAME] Forced to change stride[%d] %d for %dbyte alignment\n",
 					i, raw->stride[i], stride_align);

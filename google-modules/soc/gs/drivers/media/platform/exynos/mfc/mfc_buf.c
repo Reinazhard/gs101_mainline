@@ -63,6 +63,7 @@ static int __mfc_alloc_common_context(struct mfc_core *core,
 		mfc_core_err("%s", core->crash_info);
 		MFC_TRACE_CORE("%s", core->crash_info);
 		call_dop(core, dump_and_stop_debug_mode, core);
+		mfc_mem_special_buf_free(dev, ctx_buf);
 		return -ENOMEM;
 	}
 
@@ -73,29 +74,6 @@ static int __mfc_alloc_common_context(struct mfc_core *core,
 	mfc_core_debug_leave();
 
 	return 0;
-}
-
-/* Wrapper : allocate context buffers for SYS_INIT */
-int mfc_alloc_common_context(struct mfc_core *core)
-{
-	int ret = 0;
-
-	ret = __mfc_alloc_common_context(core, MFCBUF_NORMAL);
-	if (ret)
-		return ret;
-	mfc_core_change_fw_state(core, 0, MFC_CTX_ALLOC, 1);
-
-#if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
-	ret = __mfc_alloc_common_context(core, MFCBUF_DRM);
-	if (ret) {
-		mfc_core_change_fw_state(core, 0, MFC_CTX_ALLOC, 0);
-		return ret;
-	}
-
-	mfc_core_change_fw_state(core, 1, MFC_CTX_ALLOC, 1);
-#endif
-
-	return ret;
 }
 
 /* Release context buffers for SYS_INIT */
@@ -117,6 +95,30 @@ static void __mfc_release_common_context(struct mfc_core *core,
 	ctx_buf->dma_buf = NULL;
 	ctx_buf->vaddr = NULL;
 	ctx_buf->daddr = 0;
+}
+
+/* Wrapper : allocate context buffers for SYS_INIT */
+int mfc_alloc_common_context(struct mfc_core *core)
+{
+	int ret = 0;
+
+	ret = __mfc_alloc_common_context(core, MFCBUF_NORMAL);
+	if (ret)
+		return ret;
+	mfc_core_change_fw_state(core, 0, MFC_CTX_ALLOC, 1);
+
+#if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
+	ret = __mfc_alloc_common_context(core, MFCBUF_DRM);
+	if (ret) {
+		__mfc_release_common_context(core, MFCBUF_NORMAL);
+		mfc_core_change_fw_state(core, 0, MFC_CTX_ALLOC, 0);
+		return ret;
+	}
+
+	mfc_core_change_fw_state(core, 1, MFC_CTX_ALLOC, 1);
+#endif
+
+	return ret;
 }
 
 /* Release context buffers for SYS_INIT */
@@ -446,6 +448,10 @@ int mfc_alloc_codec_buffers(struct mfc_core_ctx *core_ctx)
 	if (!ctx->mv_buffer_allocated && ctx->mv_buf.size > 0) {
 		if (mfc_mem_special_buf_alloc(dev, &ctx->mv_buf)) {
 			mfc_err("Allocating MV buffer failed\n");
+			if (core_ctx->codec_buf.dma_buf) {
+				mfc_mem_special_buf_free(dev, &core_ctx->codec_buf);
+				core_ctx->codec_buffer_allocated = 0;
+			}
 			return -ENOMEM;
 		}
 		ctx->mv_buffer_allocated = 1;
@@ -573,19 +579,22 @@ static int __mfc_alloc_enc_roi_buffer(struct mfc_core_ctx *core_ctx,
 	struct mfc_dev *dev = core->dev;
 	size_t old_size = roi_buf->size;
 
-	roi_buf->size = size;
 	roi_buf->buftype = MFCBUF_NORMAL;
 
 	if (roi_buf->dma_buf == NULL) {
+		roi_buf->size = size;
 		if (mfc_mem_special_buf_alloc(dev, roi_buf)) {
+			roi_buf->size = 0;
 			mfc_err("[ROI] Allocating ROI buffer failed\n");
 			return -ENOMEM;
 		}
-	} else if (old_size < roi_buf->size) {
+	} else if (old_size < size) {
 		mfc_core_debug(2, "[MEMINFO][ROI] roi buf ctx[%d] size is changed %zu -> %zu, try reallocate\n",
-			       core_ctx->num, old_size, roi_buf->size);
+			       core_ctx->num, old_size, size);
 		mfc_mem_special_buf_free(dev, roi_buf);
+		roi_buf->size = size;
 		if (mfc_mem_special_buf_alloc(dev, roi_buf)) {
+			roi_buf->size = 0;
 			mfc_err("[ROI] Re-allocating ROI buffer failed\n");
 			return -ENOMEM;
 		}
@@ -641,6 +650,7 @@ int mfc_alloc_enc_roi_buffer(struct mfc_core_ctx *core_ctx)
 					&enc->roi_buf[i]) < 0) {
 			mfc_err("[ROI] Allocating remapping buffer[%d] failed\n",
 							i);
+			mfc_release_enc_roi_buffer(core_ctx);
 			return -ENOMEM;
 		}
 	}
@@ -679,6 +689,8 @@ int mfc_otf_alloc_stream_buf(struct mfc_ctx *ctx)
 		buf->size = raw->total_plane_size;
 		if (mfc_mem_special_buf_alloc(dev, buf)) {
 			mfc_ctx_err("[OTF] Allocating stream buffer failed\n");
+			while (--i >= 0)
+				mfc_mem_special_buf_free(dev, &debug->stream_buf[i]);
 			return -EINVAL;
 		}
 		mfc_debug(2, "[OTF][MEMINFO] OTF stream buf[%d] size: %ld, daddr: 0x%08llx, vaddr: 0x%p\n",
@@ -825,7 +837,10 @@ err_reserve_iova_secure:
 #endif
 err_reserve_iova:
 	mfc_core_change_fw_state(core, 0, MFC_FW_ALLOC, 0);
-	iommu_unmap(core->domain, fw_buf->daddr, fw_buf->map_size);
+	if (fw_buf->map_size) {
+		iommu_unmap(core->domain, fw_buf->daddr, fw_buf->map_size);
+		fw_buf->map_size = 0;
+	}
 	mfc_mem_special_buf_free(dev, &core->fw_buf);
 	return -ENOMEM;
 }
@@ -859,6 +874,10 @@ int mfc_load_firmware(struct mfc_core *core, struct mfc_special_buf *fw_buf,
 	 * is protected, i.e. can't be accessed by Linux.
 	 */
 	if (fw_buf->buftype == MFCBUF_NORMAL_FW) {
+		if (!fw_buf->vaddr) {
+			mfc_core_err("[F/W] MFC firmware has no kernel vaddr\n");
+			return -EINVAL;
+		}
 		memset((fw_buf->vaddr + fw_size), 0, (fw_buf->size - fw_size));
 		memcpy(fw_buf->vaddr, fw_data, fw_size);
 
@@ -953,7 +972,10 @@ int mfc_release_firmware(struct mfc_core *core)
 		mfc_core_err("[F/W] firmware memory is already freed\n");
 		return -EINVAL;
 	}
-	iommu_unmap(core->domain, fw_buf->daddr, fw_buf->map_size);
+	if (fw_buf->map_size) {
+		iommu_unmap(core->domain, fw_buf->daddr, fw_buf->map_size);
+		fw_buf->map_size = 0;
+	}
 
 #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
 	/* free Secure-DVA region */
