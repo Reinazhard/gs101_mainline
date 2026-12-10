@@ -1439,6 +1439,7 @@ struct mfc_core {
 	struct timer_list meerkat_timer;
 	struct workqueue_struct *meerkat_wq;
 	struct work_struct meerkat_work;
+	struct work_struct error_work;
 
 	/* QoS idle */
 	atomic_t hw_run_cnt;
@@ -2410,6 +2411,7 @@ struct mfc_core_ctx {
 	/* wait queue */
 	wait_queue_head_t cmd_wq;
 	struct mfc_listable_wq hwlock_wq;
+	struct rcu_head rcu;
 };
 
 #endif /* __MFC_DATA_STRUCT_H */

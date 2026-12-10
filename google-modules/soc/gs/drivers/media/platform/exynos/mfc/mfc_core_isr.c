@@ -708,24 +708,46 @@ static void __mfc_handle_error_state(struct mfc_ctx *ctx, struct mfc_core_ctx *c
 	mfc_cleanup_nal_queue(core_ctx);
 }
 
+void mfc_core_error_worker(struct work_struct *work)
+{
+	struct mfc_core *core = container_of(work, struct mfc_core, error_work);
+	struct mfc_dev *dev = core->dev;
+	struct mfc_core_ctx *core_ctx;
+	int i;
+
+	mutex_lock(&dev->mfc_mutex);
+	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
+		core_ctx = core->core_ctx[i];
+		if (!core_ctx)
+			continue;
+		__mfc_handle_error_state(core_ctx->ctx, core_ctx);
+		mfc_wake_up_core_ctx(core_ctx, MFC_REG_R2H_CMD_ERR_RET, 0);
+	}
+	mutex_unlock(&dev->mfc_mutex);
+}
+
 void mfc_core_handle_error(struct mfc_core *core)
 {
-	struct mfc_dev *dev = core->dev;
 	struct mfc_core_ctx *core_ctx;
 	int i;
 
 	mfc_core_err("[MSR] >>>>>>>> MFC CORE is Error state <<<<<<<<\n");
 	mfc_core_change_state(core, MFCCORE_ERROR);
+	mfc_wake_up_core(core, MFC_REG_R2H_CMD_ERR_RET, 0);
 
-	mutex_lock(&dev->mfc_mutex);
+	/*
+	 * Wake active core_ctx waiters immediately without taking mfc_mutex
+	 * so ioctls can drop mfc_mutex before mfc_core_error_worker() runs.
+	 */
+	rcu_read_lock();
 	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
-		if (!core->core_ctx[i])
-			continue;
-		/* TODO: need to check two core mode */
-		core_ctx = core->core_ctx[i];
-		__mfc_handle_error_state(core_ctx->ctx, core_ctx);
+		core_ctx = READ_ONCE(core->core_ctx[i]);
+		if (core_ctx)
+			wake_up_all(&core_ctx->cmd_wq);
 	}
-	mutex_unlock(&dev->mfc_mutex);
+	rcu_read_unlock();
+
+	schedule_work(&core->error_work);
 }
 
 /* Error handling for interrupt */

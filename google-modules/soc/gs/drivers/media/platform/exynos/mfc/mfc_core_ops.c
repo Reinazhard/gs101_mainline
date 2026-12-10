@@ -476,8 +476,8 @@ err_fw_load:
 	}
 
 err_power_on:
-	kfree(core->core_ctx[ctx->num]);
-	core->core_ctx[ctx->num] = NULL;
+	WRITE_ONCE(core->core_ctx[ctx->num], NULL);
+	kfree_rcu(core_ctx, rcu);
 
 err_init_inst:
 	core->num_inst--;
@@ -562,8 +562,8 @@ int mfc_core_instance_deinit(struct mfc_core *core, struct mfc_ctx *ctx)
 
 	mfc_delete_queue(&core_ctx->src_buf_queue);
 
-	core->core_ctx[core_ctx->num] = 0;
-	kfree(core_ctx);
+	WRITE_ONCE(core->core_ctx[core_ctx->num], NULL);
+	kfree_rcu(core_ctx, rcu);
 
 	mfc_perf_print();
 
@@ -780,8 +780,8 @@ void mfc_core_instance_move_to_err(struct mfc_core *core, struct mfc_ctx *ctx)
 	__mfc_core_deinit(core, ctx);
 	mfc_core_destroy_listable_wq_ctx(core_ctx);
 	mfc_delete_queue(&core_ctx->src_buf_queue);
-	core->core_ctx[ctx->num] = NULL;
-	kfree(core_ctx);
+	WRITE_ONCE(core->core_ctx[ctx->num], NULL);
+	kfree_rcu(core_ctx, rcu);
 }
 
 int mfc_core_instance_move_from(struct mfc_core *core, struct mfc_ctx *ctx)

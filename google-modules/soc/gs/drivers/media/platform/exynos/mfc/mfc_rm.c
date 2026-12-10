@@ -255,10 +255,15 @@ static int __mfc_rm_move_core_running(struct mfc_ctx *ctx, int to_core_num, int 
 	mfc_debug(3, "[RMLB] move and close instance on from_core-%d\n", from_core->id);
 	MFC_TRACE_RM("[c:%d] move and close inst_no %d\n", ctx->num, core_ctx->inst_no);
 
-	kfree(to_core->core_ctx[ctx->num]);
-	ctx->op_core_num[MFC_CORE_MAIN] = to_core->id;
-	to_core->core_ctx[ctx->num] = core_ctx;
-	core_ctx->core = to_core;
+	{
+		struct mfc_core_ctx *tmp_core_ctx = to_core->core_ctx[ctx->num];
+
+		ctx->op_core_num[MFC_CORE_MAIN] = to_core->id;
+		WRITE_ONCE(to_core->core_ctx[ctx->num], core_ctx);
+		core_ctx->core = to_core;
+		if (tmp_core_ctx)
+			kfree_rcu(tmp_core_ctx, rcu);
+	}
 
 	mfc_clear_bit(ctx->num, &from_core->work_bits);
 	from_core->core_ctx[core_ctx->num] = 0;

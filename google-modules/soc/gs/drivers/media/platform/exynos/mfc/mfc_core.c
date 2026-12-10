@@ -657,6 +657,7 @@ static int mfc_core_probe(struct platform_device *pdev)
 		goto err_wq_meerkat;
 	}
 	INIT_WORK(&core->meerkat_work, mfc_core_meerkat_worker);
+	INIT_WORK(&core->error_work, mfc_core_error_worker);
 	atomic_set(&core->meerkat_tick_running, 0);
 	atomic_set(&core->meerkat_tick_cnt, 0);
 	atomic_set(&core->meerkat_run, 0);
@@ -877,6 +878,7 @@ static void mfc_core_remove(struct platform_device *pdev)
 	timer_delete_sync(&core->mfc_idle_timer);
 	mfc_core_run_deinit_hw(core);
 	free_irq(core->irq, core);
+	cancel_work_sync(&core->error_work);
 	destroy_workqueue(core->meerkat_wq);
 	destroy_workqueue(core->mfc_idle_wq);
 	destroy_workqueue(core->butler_wq);
@@ -928,6 +930,7 @@ static void mfc_core_shutdown(struct platform_device *pdev)
 		core->shutdown = 1;
 		mfc_core_info("MFC is not running\n");
 		mutex_unlock(&dev->mfc_mutex);
+		cancel_work_sync(&core->error_work);
 		return;
 	}
 
@@ -941,6 +944,7 @@ static void mfc_core_shutdown(struct platform_device *pdev)
 
 	core->shutdown = 1;
 	mutex_unlock(&dev->mfc_mutex);
+	cancel_work_sync(&core->error_work);
 
 	mfc_core_info("%s core shutdown completed\n", core->name);
 }

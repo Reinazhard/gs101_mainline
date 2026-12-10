@@ -56,7 +56,7 @@ static inline void mfc_change_op_mode(struct mfc_ctx *ctx, enum mfc_op_mode op_m
 static inline void mfc_core_change_state(struct mfc_core *core, enum mfc_core_state state)
 {
 	MFC_TRACE_CORE("** core state : %d\n", state);
-	core->state = state;
+	WRITE_ONCE(core->state, state);
 }
 
 static inline void mfc_core_change_attribute(struct mfc_core *core, int is_drm)
