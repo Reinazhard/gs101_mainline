@@ -785,7 +785,7 @@ static inline void kbase_region_refcnt_free(struct kbase_device *kbdev, struct k
 
 	/* To detect use-after-free in debug builds */
 	KBASE_DEBUG_CODE(reg->flags |= KBASE_REG_FREE);
-	kfree(reg);
+	kmem_cache_free(kbdev->va_region_slab, reg);
 }
 
 static inline struct kbase_va_region *kbase_va_region_alloc_get(struct kbase_context *kctx,

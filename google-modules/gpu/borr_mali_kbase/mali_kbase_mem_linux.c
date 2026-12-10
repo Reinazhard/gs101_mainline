@@ -521,7 +521,7 @@ no_mem:
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
 invalid_flags:
 prepare_failed:
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 no_region:
 bad_sizes:
 bad_flags:
@@ -1562,7 +1562,7 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx, in
 	return reg;
 
 no_alloc:
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 
 dma_buf_exit:
 	dma_buf_detach(dma_buf, dma_attachment);
@@ -1573,7 +1573,7 @@ dma_buf_exit:
 error_out:
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
 	kbase_mem_phy_alloc_put(reg->cpu_alloc);
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 	return NULL;
 }
 
@@ -1717,7 +1717,7 @@ invalid_flags:
 	kbase_mem_phy_alloc_put(reg->cpu_alloc);
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
 no_alloc_obj:
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 no_region:
 bad_size:
 	return NULL;
@@ -1934,7 +1934,7 @@ invalid_flags:
 	kbase_mem_phy_alloc_put(reg->cpu_alloc);
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
 no_alloc_obj:
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 no_reg:
 bad_size:
 bad_nents:
@@ -2071,7 +2071,7 @@ no_cookie:
 	kbase_gpu_vm_unlock_with_pmode_sync(kctx);
 	kbase_mem_phy_alloc_put(reg->cpu_alloc);
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
-	kfree(reg);
+	kmem_cache_free(kctx->kbdev->va_region_slab, reg);
 no_reg:
 bad_flags:
 	*gpu_va = 0;

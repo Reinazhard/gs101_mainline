@@ -416,7 +416,8 @@ void kbase_context_sticky_resource_term(struct kbase_context *kctx)
 			dev_dbg(kctx->kbdev->dev, "Freeing pending unmapped region\n");
 			kbase_mem_phy_alloc_put(kctx->pending_regions[cookie]->cpu_alloc);
 			kbase_mem_phy_alloc_put(kctx->pending_regions[cookie]->gpu_alloc);
-			kfree(kctx->pending_regions[cookie]);
+			kmem_cache_free(kctx->kbdev->va_region_slab,
+					kctx->pending_regions[cookie]);
 
 			kctx->pending_regions[cookie] = NULL;
 		}
