@@ -53,13 +53,14 @@ static int gpu_fw_cfg_init(struct kbase_device *kbdev) {
  *
  * Return: Returns 0 on success, or an error code on failure.
  */
+#ifdef CONFIG_MALI_MIDGARD_DVFS
 static int gpu_pixel_kctx_init(struct kbase_context *kctx)
 {
-	struct kbase_device* kbdev = kctx->kbdev;
+	struct kbase_device *kbdev = kctx->kbdev;
 	struct pixel_platform_data *platform_data;
 	int err;
 
-	kctx->platform_data = kzalloc(sizeof(struct pixel_platform_data), GFP_KERNEL);
+	kctx->platform_data = kzalloc_obj(*platform_data, GFP_KERNEL);
 	if (kctx->platform_data == NULL) {
 		dev_err(kbdev->dev, "pixel: failed to alloc platform_data for kctx");
 		err = -ENOMEM;
@@ -78,12 +79,14 @@ static int gpu_pixel_kctx_init(struct kbase_context *kctx)
 	err = gpu_slc_kctx_init(kctx);
 	if (err) {
 		dev_err(kbdev->dev, "pixel: SLC kctx init failed\n");
-		goto err_free_platform_data;
+		goto err_term_dvfs;
 	}
 
 done:
 	return err;
 
+err_term_dvfs:
+	gpu_dvfs_kctx_term(kctx);
 err_free_platform_data:
 	/*
 	 * kbase_create_context() only unwinds the entries before the one
@@ -114,6 +117,7 @@ static void gpu_pixel_kctx_term(struct kbase_context *kctx)
 
 	kfree(pd);
 }
+#endif /* CONFIG_MALI_MIDGARD_DVFS */
 
 #ifdef CONFIG_MALI_PM_RUNTIME_S2MPU_CONTROL
 /**
@@ -255,11 +259,17 @@ static void gpu_pixel_term(struct kbase_device *kbdev)
  */
 static int gpu_pixel_late_init(struct kbase_device *kbdev)
 {
-	if (kbase_is_large_pages_enabled())
-		panic("b/407731257: kbase_is_large_pages_enabled() should return false");
+	if (kbase_is_large_pages_enabled()) {
+		dev_err(kbdev->dev,
+			"b/407731257: kbase_is_large_pages_enabled() should return false\n");
+		return -EINVAL;
+	}
 
-	if (kbase_is_page_migration_enabled())
-		panic("b/407731257: kbase_is_page_migration_enabled() should return false");
+	if (kbase_is_page_migration_enabled()) {
+		dev_err(kbdev->dev,
+			"b/407731257: kbase_is_page_migration_enabled() should return false\n");
+		return -EINVAL;
+	}
 
 	return 0;
 }
