@@ -133,6 +133,9 @@ struct tipc_virtio_dev {
 	size_t msg_buf_max_sz;
 	unsigned int free_msg_buf_cnt;
 	struct list_head free_buf_list;
+	unsigned int free_rx_buf_cnt;
+	unsigned int max_rx_pool;
+	struct list_head free_rx_buf_list;
 	wait_queue_head_t sendq;
 	struct idr addr_idr;
 	enum tipc_device_state state;
@@ -319,6 +322,7 @@ static void _free_vds(struct kref *kref)
 	 * function.
 	 */
 	WARN_ON(!RB_EMPTY_ROOT(&vds->shared_handles));
+	vds_free_msg_buf_list(vds, &vds->free_rx_buf_list);
 	put_device(vds->trusty_dev);
 	kfree(vds);
 }
@@ -773,13 +777,46 @@ EXPORT_SYMBOL(tipc_create_channel);
 
 struct tipc_msg_buf *tipc_chan_get_rxbuf(struct tipc_chan *chan)
 {
-	return vds_alloc_msg_buf(chan->vds, true);
+	struct tipc_virtio_dev *vds = chan->vds;
+	struct tipc_msg_buf *mb = NULL;
+
+	mutex_lock(&vds->lock);
+	if (vds->free_rx_buf_cnt) {
+		mb = list_first_entry(&vds->free_rx_buf_list,
+				      struct tipc_msg_buf, node);
+		list_del(&mb->node);
+		vds->free_rx_buf_cnt--;
+	}
+	mutex_unlock(&vds->lock);
+
+	if (mb) {
+		mb_reset(mb);
+		mb->shm_cnt = 0;
+		return mb;
+	}
+
+	return vds_alloc_msg_buf(vds, true);
 }
 EXPORT_SYMBOL(tipc_chan_get_rxbuf);
 
 void tipc_chan_put_rxbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
-	vds_free_msg_buf(chan->vds, mb);
+	struct tipc_virtio_dev *vds = chan->vds;
+	size_t rx_sz = ALIGN(vds->msg_buf_max_sz, PAGE_SIZE);
+	bool pooled = false;
+
+	mutex_lock(&vds->lock);
+	if (vds->state != VDS_DEAD &&
+	    vds->free_rx_buf_cnt < vds->max_rx_pool &&
+	    mb->buf_sz == rx_sz) {
+		list_add_tail(&mb->node, &vds->free_rx_buf_list);
+		vds->free_rx_buf_cnt++;
+		pooled = true;
+	}
+	mutex_unlock(&vds->lock);
+
+	if (!pooled)
+		vds_free_msg_buf(vds, mb);
 }
 EXPORT_SYMBOL(tipc_chan_put_rxbuf);
 
@@ -1548,6 +1585,7 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	size_t len;
 	trusty_shared_mem_id_t buf_id = ~0ULL;
 	size_t shm_cnt = 0;
+	bool put_mb = false;
 	struct tipc_msg_buf *mb = NULL;
 	struct file *filp = iocb->ki_filp;
 	struct tipc_dn_chan *dn = filp->private_data;
@@ -1598,11 +1636,13 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	mb->rpos += len;
 	ret = len;
 	list_del(&mb->node);
-	tipc_chan_put_rxbuf(dn->chan, mb);
+	put_mb = true;
 
 out:
 	trace_trusty_ipc_read_end(dn->chan, ret, buf_id, shm_cnt);
 	mutex_unlock(&dn->lock);
+	if (put_mb)
+		tipc_chan_put_rxbuf(dn->chan, mb);
 	return ret;
 }
 
@@ -2187,6 +2227,7 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 	kref_init(&vds->refcount);
 	init_waitqueue_head(&vds->sendq);
 	INIT_LIST_HEAD(&vds->free_buf_list);
+	INIT_LIST_HEAD(&vds->free_rx_buf_list);
 	idr_init(&vds->addr_idr);
 	vds->shared_handles = RB_ROOT;
 	dma_coerce_mask_and_coherent(&vds->vdev->dev,
@@ -2214,6 +2255,8 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 	/* save max buffer size and count */
 	vds->msg_buf_max_sz = config.msg_buf_max_size;
 	vds->msg_buf_max_cnt = virtqueue_get_vring_size(vds->txvq);
+	vds->max_rx_pool = min_t(unsigned int,
+				 virtqueue_get_vring_size(vds->rxvq), 32);
 
 	/* set up the receive buffers */
 	for (i = 0; i < virtqueue_get_vring_size(vds->rxvq); i++) {
@@ -2265,6 +2308,15 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
 	_cleanup_vq(vds, vds->rxvq);
 	_cleanup_vq(vds, vds->txvq);
 	vds_free_msg_buf_list(vds, &vds->free_buf_list);
+	{
+		LIST_HEAD(rx_list);
+
+		mutex_lock(&vds->lock);
+		list_splice_init(&vds->free_rx_buf_list, &rx_list);
+		vds->free_rx_buf_cnt = 0;
+		mutex_unlock(&vds->lock);
+		vds_free_msg_buf_list(vds, &rx_list);
+	}
 
 	vdev->config->del_vqs(vds->vdev);
 
