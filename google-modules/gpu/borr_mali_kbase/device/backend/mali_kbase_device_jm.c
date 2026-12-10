@@ -327,13 +327,16 @@ int kbase_device_init(struct kbase_device *kbdev)
 		return err;
 
 	err = kbase_kthread_run_worker_rt(kbdev, &kbdev->job_done_worker, "mali_jd_thread");
-	if (err)
+	if (err) {
+		kbase_device_term(kbdev);
 		return err;
+	}
 
 	err = kbase_kthread_run_worker_rt(kbdev, &kbdev->event_worker, "mali_event_thread");
 	if (err) {
 		kthread_stop(kbdev->job_done_worker.task);
 		kbdev->job_done_worker.task = NULL;
+		kbase_device_term(kbdev);
 	}
 
 	return err;
