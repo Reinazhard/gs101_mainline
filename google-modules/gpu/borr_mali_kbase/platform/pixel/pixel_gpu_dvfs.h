@@ -179,14 +179,14 @@ struct gpu_dvfs_metrics_uid_stats {
 };
 
 /**
- * gpu_dvfs_hash_uid_stats - Macro to hash a UID to 8 bits.
+ * gpu_dvfs_hash_uid_stats - Map a numeric UID to its hash key.
  *
- * @uid: The &kuid_t corresponding to hash.
+ * @uid: The numeric UID to hash.
  *
- * Return: The hash of the UID.
+ * Return: The 32-bit hash key for hash_add/hash_for_each_possible.
  */
 #define gpu_dvfs_hash_uid_stats(uid) \
-	((u8)((uid) & 0xFF))
+	((u32)(uid))
 
 /**
  * gpu_dvfs_metrics_update() - Updates GPU metrics on level or power change.
