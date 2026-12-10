@@ -169,20 +169,22 @@ int mfc_wait_for_done_core(struct mfc_core *core, int command)
 {
 	int ret;
 
-	if (core->state == MFCCORE_ERROR) {
+	if (READ_ONCE(core->state) == MFCCORE_ERROR) {
 		mfc_core_info("[MSR] Couldn't run HW. It's Error state\n");
 		return 0;
 	}
 
 	ret = wait_event_timeout(core->cmd_wq,
-			wait_condition(core, command),
+			wait_condition(core, command) ||
+			READ_ONCE(core->state) == MFCCORE_ERROR,
 			msecs_to_jiffies(MFC_INT_TIMEOUT));
 	if (ret == 0) {
 		mfc_core_err("Interrupt (core->int_reason:%d, command:%d) timed out\n",
 							core->int_reason, command);
 		if (mfc_core_check_risc2host(core)) {
 			ret = wait_event_timeout(core->cmd_wq,
-					wait_condition(core, command),
+					wait_condition(core, command) ||
+					READ_ONCE(core->state) == MFCCORE_ERROR,
 					msecs_to_jiffies(MFC_INT_TIMEOUT * MFC_INT_TIMEOUT_CNT));
 			if (ret == 0) {
 				mfc_core_err("Timeout: MFC driver waited for upward of %dmsec\n",
@@ -224,7 +226,7 @@ int mfc_wait_for_done_core_ctx(struct mfc_core_ctx *core_ctx, int command)
 	int ret;
 	unsigned int timeout = MFC_INT_TIMEOUT;
 
-	if (core->state == MFCCORE_ERROR) {
+	if (READ_ONCE(core->state) == MFCCORE_ERROR) {
 		mfc_core_info("[MSR] Couldn't run HW. It's Error state\n");
 		return 0;
 	}
@@ -233,14 +235,16 @@ int mfc_wait_for_done_core_ctx(struct mfc_core_ctx *core_ctx, int command)
 		timeout = MFC_INT_SHORT_TIMEOUT;
 
 	ret = wait_event_timeout(core_ctx->cmd_wq,
-			wait_condition(core_ctx, command),
+			wait_condition(core_ctx, command) ||
+			READ_ONCE(core->state) == MFCCORE_ERROR,
 			msecs_to_jiffies(timeout));
 	if (ret == 0) {
 		mfc_err("Interrupt (core_ctx->int_reason:%d, command:%d) timed out\n",
 				core_ctx->int_reason, command);
 		if (mfc_core_check_risc2host(core)) {
 			ret = wait_event_timeout(core_ctx->cmd_wq,
-					wait_condition(core_ctx, command),
+					wait_condition(core_ctx, command) ||
+					READ_ONCE(core->state) == MFCCORE_ERROR,
 					msecs_to_jiffies(MFC_INT_TIMEOUT * MFC_INT_TIMEOUT_CNT));
 			if (ret == 0) {
 				mfc_err("Timeout: MFC driver waited for upward of %dmsec\n",
