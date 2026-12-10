@@ -29,3 +29,13 @@ config MFC_USE_DMA_SKIP_LAZY_UNMAP
 	depends on VIDEO_EXYNOS_MFC
 	help
 	  Use dma-buf attribute for skip lazy unmap.
+
+config EXYNOS_MFC_TRACE
+	bool "Exynos MFC trace ring buffer logging"
+	default n
+	depends on VIDEO_EXYNOS_MFC
+	help
+	  Enable in-memory ring-buffer trace logging on MFC device,
+	  core, context, and resource-manager paths. When disabled,
+	  trace ring buffers are not allocated and MFC_TRACE_* calls
+	  compile out on hot media decode and encode paths.

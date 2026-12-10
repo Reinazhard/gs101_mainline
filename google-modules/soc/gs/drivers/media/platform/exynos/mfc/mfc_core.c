@@ -59,7 +59,9 @@
 
 #define MFC_CORE_NAME			"mfc-core"
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 struct _mfc_trace_logging g_mfc_core_trace_logging[MFC_TRACE_LOG_COUNT_MAX];
+#endif
 
 #ifdef CONFIG_MFC_USE_COREDUMP
 static struct sscd_platform_data mfc_core_sscd_platdata;
@@ -627,8 +629,10 @@ static int mfc_core_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_pm;
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 	atomic_set(&core->trace_ref_log, 0);
 	core->mfc_trace_logging = g_mfc_core_trace_logging;
+#endif
 
 	mfc_core_pm_init(core);
 	ret = __mfc_core_register_resource(pdev, core);

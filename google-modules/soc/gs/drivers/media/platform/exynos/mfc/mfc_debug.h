@@ -228,6 +228,7 @@ extern unsigned int idle_suspend_enable;
 
 #define MFC_DUMP_BUF_SIZE		0x600000
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 struct _mfc_trace {
 	unsigned long long time;
 	char str[MFC_TRACE_STR_LEN];
@@ -328,5 +329,23 @@ struct _mfc_trace_logging {
 		snprintf(dev->mfc_trace_rm[cnt].str, MFC_TRACE_STR_LEN,				\
 				fmt, ##args);				\
 	} while (0)
+#else
+#define MFC_TRACE_DEV(fmt, args...)					\
+	do { if (0) { (void)(dev); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_CORE(fmt, args...)					\
+	do { if (0) { (void)(core); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_CTX(fmt, args...)					\
+	do { if (0) { (void)(ctx); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_CORE_CTX(fmt, args...)				\
+	do { if (0) { (void)(core_ctx); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_DEV_LT(fmt, args...)					\
+	do { if (0) { (void)(dev); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_CTX_LT(fmt, args...)					\
+	do { if (0) { (void)(ctx); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_LOG_CORE(fmt, args...)				\
+	do { if (0) { (void)(core); no_printk(fmt, ##args); } } while (0)
+#define MFC_TRACE_RM(fmt, args...)					\
+	do { if (0) { (void)(dev); no_printk(fmt, ##args); } } while (0)
+#endif
 
 #endif /* __MFC_DEBUG_H */

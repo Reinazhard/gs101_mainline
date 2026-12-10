@@ -1254,6 +1254,7 @@ struct mfc_dev {
 
 	atomic_t queued_cnt;
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 	/* Trace */
 	atomic_t trace_ref;
 	struct _mfc_trace *mfc_trace;
@@ -1261,6 +1262,7 @@ struct mfc_dev {
 	struct _mfc_trace *mfc_trace_longterm;
 	atomic_t trace_ref_rm;
 	struct _mfc_trace *mfc_trace_rm;
+#endif
 
 	/* Debugfs and dump */
 	struct mfc_debugfs debugfs;
@@ -1483,9 +1485,11 @@ struct mfc_core {
 	nal_queue_handle *nal_q_handle;
 	unsigned int nal_q_stop_cause;
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 	/* Logging trace data */
 	atomic_t trace_ref_log;
 	struct _mfc_trace_logging *mfc_trace_logging;
+#endif
 	struct mfc_debug *logging_data;
 	int last_cmd;
 	int last_int;
