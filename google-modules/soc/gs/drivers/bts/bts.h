@@ -104,7 +104,7 @@ struct bts_device {
 	 * leave different IPs running different top scenarios.  Sleepable;
 	 * only bts_add_scenario()/bts_del_scenario() take it.
 	 */
-	struct mutex scen_lock;
+	struct rt_mutex scen_lock;
 	/* mutex-lock to protect accessing setting DVFS */
 	struct rt_mutex mutex_lock;
 
