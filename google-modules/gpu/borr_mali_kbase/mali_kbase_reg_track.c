@@ -405,7 +405,7 @@ void kbase_remove_va_region(struct kbase_device *kbdev, struct kbase_va_region *
 
 	if (merged_front && merged_back) {
 		/* We already merged with prev, free it */
-		kfree(reg);
+		kmem_cache_free(zone->cache, reg);
 	} else if (!(merged_front || merged_back)) {
 		/* If we failed to merge then we need to add a new block */
 
@@ -479,8 +479,6 @@ static int kbase_insert_va_region_nolock(struct kbase_device *kbdev,
 		container_of(at_reg->rbtree, struct kbase_reg_zone, reg_rbtree);
 	int err = 0;
 
-	CSTD_UNUSED(kbdev);
-
 	reg_rbtree = at_reg->rbtree;
 
 	/* Must be a free region */
@@ -500,7 +498,7 @@ static int kbase_insert_va_region_nolock(struct kbase_device *kbdev,
 	/* Regions are a whole use, so swap and delete old one. */
 	if (at_reg->start_pfn == start_pfn && at_reg->nr_pages == nr_pages) {
 		rb_replace_node(&(at_reg->rblink), &(new_reg->rblink), reg_rbtree);
-		kfree(at_reg);
+		kmem_cache_free(kbdev->va_region_slab, at_reg);
 	}
 	/* New region replaces the start of the old one, so insert before. */
 	else if (at_reg->start_pfn == start_pfn) {
@@ -1480,7 +1478,10 @@ void kbase_free_alloced_region(struct kbase_va_region *reg)
 		reg->flags |= KBASE_REG_VA_FREED;
 		kbase_va_region_alloc_put(kctx, reg);
 	} else {
-		kfree(reg);
+		struct kbase_reg_zone *zone =
+			container_of(reg->rbtree, struct kbase_reg_zone, reg_rbtree);
+
+		kmem_cache_free(zone->cache, reg);
 	}
 }
 KBASE_EXPORT_TEST_API(kbase_free_alloced_region);
