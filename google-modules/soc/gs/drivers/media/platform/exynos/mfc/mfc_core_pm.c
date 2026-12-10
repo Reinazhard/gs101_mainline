@@ -30,6 +30,7 @@ void mfc_core_pm_init(struct mfc_core *core)
 	atomic_set(&core->clk_ref, 0);
 
 	core->pm.device = core->device;
+	core->pm.clock = ERR_PTR(-ENODEV);
 	core->pm.clock_on_steps = 0;
 	core->pm.clock_off_steps = 0;
 	pm_runtime_enable(core->pm.device);
@@ -165,17 +166,18 @@ int mfc_core_pm_clock_on(struct mfc_core *core)
 	}
 
 	core->pm.clock_on_steps |= 0x1 << 4;
-	if (!IS_ERR(core->pm.clock)) {
+	if (!IS_ERR_OR_NULL(core->pm.clock)) {
 		ret = clk_enable(core->pm.clock);
-		if (ret < 0)
+		if (ret < 0) {
 			mfc_core_err("clk_enable failed (%d)\n", ret);
+			return ret;
+		}
 	}
 
 	core->pm.clock_on_steps |= 0x1 << 5;
-	atomic_inc_return(&core->clk_ref);
+	state = atomic_inc_return(&core->clk_ref);
 
 	core->pm.clock_on_steps |= 0x1 << 6;
-	state = atomic_read(&core->clk_ref);
 	mfc_core_debug(2, "+ %d\n", state);
 	MFC_TRACE_LOG_CORE("c+%d", state);
 
@@ -187,25 +189,21 @@ void mfc_core_pm_clock_off(struct mfc_core *core)
 	int state;
 
 	core->pm.clock_off_steps = 1;
-	atomic_dec_return(&core->clk_ref);
-
-	core->pm.clock_off_steps |= 0x1 << 1;
-	state = atomic_read(&core->clk_ref);
-	if (state < 0) {
-		mfc_core_err("Clock state is wrong(%d)\n", state);
-		atomic_set(&core->clk_ref, 0);
+	if (!atomic_add_unless(&core->clk_ref, -1, 0)) {
+		mfc_core_err("Clock state is wrong(0)\n");
 		core->pm.clock_off_steps |= 0x1 << 2;
-		MFC_TRACE_CORE("** clock_off wrong: ref state(%d)\n", atomic_read(&core->clk_ref));
+		MFC_TRACE_CORE("** clock_off wrong: ref state(0)\n");
+		state = atomic_read(&core->clk_ref);
 	} else {
 		core->pm.clock_off_steps |= 0x1 << 3;
-		if (!IS_ERR(core->pm.clock)) {
+		if (!IS_ERR_OR_NULL(core->pm.clock)) {
 			clk_disable(core->pm.clock);
 			core->pm.clock_off_steps |= 0x1 << 4;
 		}
+		state = atomic_read(&core->clk_ref);
 	}
 
 	core->pm.clock_off_steps |= 0x1 << 5;
-	state = atomic_read(&core->clk_ref);
 	mfc_core_debug(2, "- %d\n", state);
 	MFC_TRACE_LOG_CORE("c-%d", state);
 }
@@ -219,7 +217,7 @@ int mfc_core_pm_power_on(struct mfc_core *core)
 	int ret;
 
 	MFC_TRACE_CORE("++ Power on\n");
-	ret = pm_runtime_get_sync(core->pm.device);
+	ret = pm_runtime_resume_and_get(core->pm.device);
 	if (ret < 0) {
 		snprintf(core->crash_info, MFC_CRASH_INFO_LEN,
 			"Failed to get power: ret(%d)\n", ret);
@@ -240,12 +238,14 @@ int mfc_core_pm_power_on(struct mfc_core *core)
 
 	core->pm.clock = clk_get(core->device, "aclk_mfc");
 	if (IS_ERR(core->pm.clock)) {
-		mfc_core_err("failed to get parent clock: ret(%d)\n", ret);
+		mfc_core_err("failed to get parent clock: ret(%ld)\n",
+			     PTR_ERR(core->pm.clock));
 	} else {
 		ret = clk_prepare(core->pm.clock);
 		if (ret) {
 			mfc_core_err("clk_prepare() failed: ret(%d)\n", ret);
 			clk_put(core->pm.clock);
+			core->pm.clock = ERR_PTR(ret);
 		}
 	}
 
@@ -277,9 +277,10 @@ int mfc_core_pm_power_off(struct mfc_core *core)
 		state = atomic_read(&core->clk_ref);
 	}
 
-	if (!IS_ERR(core->pm.clock)) {
+	if (!IS_ERR_OR_NULL(core->pm.clock)) {
 		clk_unprepare(core->pm.clock);
 		clk_put(core->pm.clock);
+		core->pm.clock = ERR_PTR(-ENODEV);
 	}
 
 #ifdef CONFIG_MFC_USE_BUS_DEVFREQ
@@ -319,6 +320,9 @@ void mfc_core_pm_idle_suspend(struct mfc_core *core)
 		return;
 	}
 
+	if (!drv->pm || !drv->pm->suspend)
+		return;
+
 	mfc_perf_core_trace("sleep", 1);
 
 	mfc_core_debug(2, "MFC core idle suspend is called\n");
@@ -351,6 +355,9 @@ void mfc_core_pm_idle_resume(struct mfc_core *core)
 	if (core->sleep == 0)
 		return;
 
+	if (!drv->pm || !drv->pm->resume)
+		return;
+
 	mfc_perf_core_trace("wakeup", 1);
 
 	mfc_core_debug(2, "MFC core idle resume is called\n");
@@ -366,6 +373,7 @@ void mfc_core_pm_idle_resume(struct mfc_core *core)
 
 	if (ret < 0) {
 		mfc_core_err("MFC core failed to resume: ret(%d)\n", ret);
+		mfc_core_pm_power_off(core);
 		return;
 	}
 
