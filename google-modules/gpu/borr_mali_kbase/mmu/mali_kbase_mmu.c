@@ -1995,14 +1995,26 @@ static void mmu_insert_pages_failure_recovery(struct kbase_device *kbdev,
 
 		/* need to check if this is a 2MB page or a small page */
 		for (level = MIDGARD_MMU_TOPLEVEL; level <= MIDGARD_MMU_BOTTOMLEVEL; level++) {
+			phys_addr_t next_pgd;
+
 			idx = (vpfn >> ((3 - level) * 9)) & 0x1FF;
 			pgds[level] = pgd;
 			page = kmap_pgd(p, pgd);
 			if (mmu_mode->ate_is_valid(page[idx], level))
 				break; /* keep the mapping */
+			if (!mmu_mode->pte_is_valid(page[idx], level)) {
+				u64 step = 1ULL << ((3 - level) * 9);
+
+				step -= (vpfn & (step - 1));
+				count = min_t(u64, left, step);
+				kunmap_pgd(p, page);
+				goto next;
+			}
+			next_pgd = mmu_mode->pte_to_phy_addr(
+				kbdev->mgm_dev->ops.mgm_pte_to_original_pte(
+					kbdev->mgm_dev, MGM_DEFAULT_PTE_GROUP, level, page[idx]));
 			kunmap_pgd(p, page);
-			pgd = mmu_mode->pte_to_phy_addr(kbdev->mgm_dev->ops.mgm_pte_to_original_pte(
-				kbdev->mgm_dev, MGM_DEFAULT_PTE_GROUP, level, page[idx]));
+			pgd = next_pgd;
 			p = phys_to_page(pgd);
 		}
 
@@ -2015,6 +2027,10 @@ static void mmu_insert_pages_failure_recovery(struct kbase_device *kbdev,
 			/* page count is the same as the logical count */
 			pcount = count;
 			break;
+		case MIDGARD_MMU_LEVEL(0):
+		case MIDGARD_MMU_LEVEL(1):
+			kunmap_pgd(p, page);
+			fallthrough;
 		default:
 			dev_warn(kbdev->dev, "%sNo support for ATEs at level %d", __func__, level);
 			goto next;
