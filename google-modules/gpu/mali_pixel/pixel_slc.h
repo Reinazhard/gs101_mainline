@@ -61,6 +61,9 @@ struct slc_partition {
 
 	/** @pinned: Is the partition pinned to the enabled state */
 	bool pinned;
+
+	/** @active_req: Last partition enablement request queued */
+	bool active_req;
 };
 
 /**
