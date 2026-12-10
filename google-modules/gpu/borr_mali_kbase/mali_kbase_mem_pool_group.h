@@ -40,7 +40,8 @@ kbase_mem_pool_group_select(struct kbase_device *kbdev, u32 mem_group_id, bool i
 	if (WARN_ON(unlikely(kbdev == NULL)))
 		return NULL;
 
-	WARN_ON(mem_group_id > BASE_MEM_GROUP_COUNT);
+	if (WARN_ON(mem_group_id >= BASE_MEM_GROUP_COUNT))
+		return NULL;
 
 	if (is_small_page)
 		return &kbdev->mem_pools.small[mem_group_id];

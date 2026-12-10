@@ -154,13 +154,6 @@ static void kbase_mem_pool_add_locked(struct kbase_mem_pool *pool, struct page *
 	pool_dbg(pool, "added page\n");
 }
 
-static void kbase_mem_pool_add(struct kbase_mem_pool *pool, struct page *p)
-{
-	kbase_mem_pool_lock(pool);
-	kbase_mem_pool_add_locked(pool, p);
-	kbase_mem_pool_unlock(pool);
-}
-
 static void kbase_mem_pool_add_list_locked(struct kbase_mem_pool *pool, struct list_head *page_list,
 					   size_t nr_pages)
 {
@@ -257,12 +250,21 @@ static void kbase_mem_pool_zero_page(struct kbase_mem_pool *pool, struct page *p
 	kbase_mem_pool_sync_page(pool, p);
 }
 
-static void kbase_mem_pool_spill(struct kbase_mem_pool *next_pool, struct page *p)
+static bool kbase_mem_pool_spill(struct kbase_mem_pool *next_pool, struct page *p)
 {
+	bool spilled = false;
+
 	/* Zero page before spilling */
 	kbase_mem_pool_zero_page(next_pool, p);
 
-	kbase_mem_pool_add(next_pool, p);
+	kbase_mem_pool_lock(next_pool);
+	if (!kbase_mem_pool_is_full(next_pool)) {
+		kbase_mem_pool_add_locked(next_pool, p);
+		spilled = true;
+	}
+	kbase_mem_pool_unlock(next_pool);
+
+	return spilled;
 }
 
 struct page *kbase_mem_alloc_page(struct kbase_mem_pool *pool)
@@ -616,7 +618,7 @@ void kbase_mem_pool_term(struct kbase_mem_pool *pool)
 		KBASE_UNREGISTER_SHRINKER(pool->reclaim);
 
 	kbase_mem_pool_lock(pool);
-	pool->max_size = 0;
+	WRITE_ONCE(pool->max_size, 0);
 
 	if (next_pool && !kbase_mem_pool_is_full(next_pool)) {
 		/* Spill to next pool (may overspill) */
@@ -702,21 +704,28 @@ void kbase_mem_pool_free(struct kbase_mem_pool *pool, struct page *p, bool dirty
 
 	pool_dbg(pool, "free()\n");
 
+	kbase_mem_pool_lock(pool);
 	if (!kbase_mem_pool_is_full(pool)) {
 		/* Add to our own pool */
 		if (dirty)
 			kbase_mem_pool_sync_page(pool, p);
 
-		kbase_mem_pool_add(pool, p);
-	} else if (next_pool && !kbase_mem_pool_is_full(next_pool)) {
-		/* Spill to next pool */
-		kbase_mem_pool_spill(next_pool, p);
-	} else {
-		/* Free page */
-		kbase_mem_pool_free_page(pool, p);
-		/* Freeing of pages will be deferred when page migration is enabled. */
-		enqueue_free_pool_pages_work(pool);
+		kbase_mem_pool_add_locked(pool, p);
+		kbase_mem_pool_unlock(pool);
+		return;
 	}
+	kbase_mem_pool_unlock(pool);
+
+	if (next_pool && !kbase_mem_pool_is_full(next_pool)) {
+		/* Spill to next pool */
+		if (kbase_mem_pool_spill(next_pool, p))
+			return;
+	}
+
+	/* Free page */
+	kbase_mem_pool_free_page(pool, p);
+	/* Freeing of pages will be deferred when page migration is enabled. */
+	enqueue_free_pool_pages_work(pool);
 }
 
 void kbase_mem_pool_free_locked(struct kbase_mem_pool *pool, struct page *p, bool dirty)
@@ -900,7 +909,8 @@ static void kbase_mem_pool_add_array(struct kbase_mem_pool *pool, size_t nr_page
 	}
 
 	/* Add new page list to pool */
-	kbase_mem_pool_add_list(pool, &new_page_list, nr_to_pool);
+	if (nr_to_pool)
+		kbase_mem_pool_add_list(pool, &new_page_list, nr_to_pool);
 
 	pool_dbg(pool, "add_array(%zu) added %zu pages\n", nr_pages, nr_to_pool);
 }
@@ -939,7 +949,8 @@ static void kbase_mem_pool_add_array_locked(struct kbase_mem_pool *pool, size_t 
 	}
 
 	/* Add new page list to pool */
-	kbase_mem_pool_add_list_locked(pool, &new_page_list, nr_to_pool);
+	if (nr_to_pool)
+		kbase_mem_pool_add_list_locked(pool, &new_page_list, nr_to_pool);
 
 	pool_dbg(pool, "add_array_locked(%zu) added %zu pages\n", nr_pages, nr_to_pool);
 }
@@ -958,8 +969,8 @@ void kbase_mem_pool_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
 
 	if (!reclaimed) {
 		/* Add to this pool */
-		nr_to_pool = kbase_mem_pool_capacity(pool);
-		nr_to_pool = min(nr_pages, nr_to_pool);
+		nr_to_pool = min(nr_pages >> pool->order, kbase_mem_pool_capacity(pool))
+			     << pool->order;
 
 		kbase_mem_pool_add_array(pool, nr_to_pool, pages, false, dirty);
 
@@ -967,8 +978,9 @@ void kbase_mem_pool_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
 
 		if (i != nr_pages && next_pool) {
 			/* Spill to next pool (may overspill) */
-			nr_to_pool = kbase_mem_pool_capacity(next_pool);
-			nr_to_pool = min(nr_pages - i, nr_to_pool);
+			nr_to_pool = min((nr_pages - i) >> next_pool->order,
+					 kbase_mem_pool_capacity(next_pool))
+				     << next_pool->order;
 
 			kbase_mem_pool_add_array(next_pool, nr_to_pool, pages + i, true, dirty);
 			i += nr_to_pool;
@@ -1013,8 +1025,8 @@ void kbase_mem_pool_free_pages_locked(struct kbase_mem_pool *pool, size_t nr_pag
 
 	if (!reclaimed) {
 		/* Add to this pool */
-		nr_to_pool = kbase_mem_pool_capacity(pool);
-		nr_to_pool = min(nr_pages, nr_to_pool);
+		nr_to_pool = min(nr_pages >> pool->order, kbase_mem_pool_capacity(pool))
+			     << pool->order;
 
 		kbase_mem_pool_add_array_locked(pool, nr_to_pool, pages, false, dirty);
 
