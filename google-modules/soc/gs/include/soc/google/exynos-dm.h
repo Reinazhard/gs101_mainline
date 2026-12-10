@@ -13,6 +13,8 @@
 #ifndef __EXYNOS_DM_H
 #define __EXYNOS_DM_H
 
+#include <linux/rtmutex.h>
+
 #define EXYNOS_DM_MODULE_NAME		"exynos-dm"
 #define EXYNOS_DM_TYPE_NAME_LEN		16
 #define EXYNOS_DM_ATTR_NAME_LEN		(EXYNOS_DM_TYPE_NAME_LEN + 12)
@@ -106,7 +108,7 @@ struct exynos_dm_data {
 
 struct exynos_dm_device {
 	struct device			*dev;
-	struct mutex			lock;
+	struct rt_mutex			lock;
 	int				domain_count;
 	int				constraint_domain_count;
 	int				*domain_order;

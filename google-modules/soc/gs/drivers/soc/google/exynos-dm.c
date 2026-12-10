@@ -383,7 +383,7 @@ int exynos_dm_data_init(int dm_type, void *data,
 	if (ret)
 		return ret;
 
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 
 	dm = &exynos_dm->dm_data[dm_type];
 
@@ -405,7 +405,7 @@ int exynos_dm_data_init(int dm_type, void *data,
 	dm->devdata = data;
 
 out:
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return ret;
 }
@@ -507,7 +507,7 @@ int register_exynos_dm_constraint_table(int dm_type,
 		return -EINVAL;
 	}
 
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 
 	strscpy(constraint_list->dm_type_name,
 		exynos_dm->dm_data[constraint_list->dm_constraint].dm_type_name,
@@ -577,7 +577,7 @@ int register_exynos_dm_constraint_table(int dm_type,
 
 	exynos_dm_topological_sort();
 
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return 0;
 
@@ -587,7 +587,7 @@ err_sub_const:
 	list_del(&constraint_list->driver_domain);
 	list_del(&constraint_list->constraint_domain);
 
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return ret;
 }
@@ -608,7 +608,7 @@ int unregister_exynos_dm_constraint_table(int dm_type,
 		return -EINVAL;
 	}
 
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 
 	if (constraint_list->sub_constraint) {
 		sub_constraint_list = constraint_list->sub_constraint;
@@ -621,7 +621,7 @@ int unregister_exynos_dm_constraint_table(int dm_type,
 	list_del(&constraint_list->driver_domain);
 	list_del(&constraint_list->constraint_domain);
 
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return 0;
 }
@@ -647,7 +647,7 @@ int register_exynos_dm_freq_scaler(int dm_type,
 		return -EINVAL;
 	}
 
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 
 	if (!exynos_dm->dm_data[dm_type].available) {
 		dev_err(exynos_dm->dev,
@@ -660,7 +660,7 @@ int register_exynos_dm_freq_scaler(int dm_type,
 		exynos_dm->dm_data[dm_type].freq_scaler = scaler_func;
 
 out:
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return 0;
 }
@@ -674,7 +674,7 @@ int unregister_exynos_dm_freq_scaler(int dm_type)
 	if (ret)
 		return ret;
 
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 
 	if (!exynos_dm->dm_data[dm_type].available) {
 		dev_err(exynos_dm->dev,
@@ -687,7 +687,7 @@ int unregister_exynos_dm_freq_scaler(int dm_type)
 		exynos_dm->dm_data[dm_type].freq_scaler = NULL;
 
 out:
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	return 0;
 }
@@ -782,7 +782,7 @@ int policy_update_call_to_DM(int dm_type, u32 min_freq, u32 max_freq)
 #endif
 
 	pre = sched_clock();
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 	before = sched_clock();
 
 	dm = &exynos_dm->dm_data[dm_type];
@@ -865,7 +865,7 @@ int policy_update_call_to_DM(int dm_type, u32 min_freq, u32 max_freq)
 	}
 out:
 	after = sched_clock();
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	pre_time = (unsigned int)(before - pre);
 	time = (unsigned int)(after - before);
@@ -940,7 +940,7 @@ int DM_CALL(int dm_type, unsigned long *target_freq)
 #endif
 
 	pre = sched_clock();
-	mutex_lock(&exynos_dm->lock);
+	rt_mutex_lock(&exynos_dm->lock);
 	before = sched_clock();
 
 	target_dm = &exynos_dm->dm_data[dm_type];
@@ -1008,7 +1008,7 @@ int DM_CALL(int dm_type, unsigned long *target_freq)
 
 out:
 	after = sched_clock();
-	mutex_unlock(&exynos_dm->lock);
+	rt_mutex_unlock(&exynos_dm->lock);
 
 	pre_time = (unsigned int)(before - pre);
 	time = (unsigned int)(after - before);
@@ -1051,7 +1051,7 @@ static int exynos_dm_probe(struct platform_device *pdev)
 
 	dm->dev = &pdev->dev;
 
-	mutex_init(&dm->lock);
+	rt_mutex_init(&dm->lock);
 
 	/* parsing devfreq dts data for exynos-dvfs-manager */
 	ret = exynos_dm_parse_dt(dm->dev->of_node, dm);
@@ -1107,7 +1107,6 @@ static int exynos_dm_probe(struct platform_device *pdev)
 	return 0;
 
 err_parse_dt:
-	mutex_destroy(&dm->lock);
 	kfree(dm);
 err_device:
 
@@ -1119,7 +1118,6 @@ static void exynos_dm_remove(struct platform_device *pdev)
 	struct exynos_dm_device *dm = platform_get_drvdata(pdev);
 
 	sysfs_remove_group(&dm->dev->kobj, &exynos_dm_attr_group);
-	mutex_destroy(&dm->lock);
 	kfree(dm);
 }
 
