@@ -1013,13 +1013,13 @@ static long kbasep_kinstr_prfcnt_hwcnt_reader_ioctl(struct file *filp, unsigned 
 	} break;
 	case _IOC_NR(KBASE_IOCTL_KINSTR_PRFCNT_GET_SAMPLE): {
 		struct prfcnt_sample_access sample_access;
-		int err;
 
 		memset(&sample_access, 0, sizeof(sample_access));
 		rcode = kbasep_kinstr_prfcnt_get_sample(cli, &sample_access);
-		err = copy_to_user(uarg, &sample_access, sizeof(sample_access));
-		if (err)
+		if (!rcode && copy_to_user(uarg, &sample_access, sizeof(sample_access))) {
+			kbasep_kinstr_prfcnt_put_sample(cli, &sample_access);
 			return -EFAULT;
+		}
 	} break;
 	case _IOC_NR(KBASE_IOCTL_KINSTR_PRFCNT_PUT_SAMPLE): {
 		struct prfcnt_sample_access sample_access;
@@ -1290,6 +1290,9 @@ void kbase_kinstr_prfcnt_term(struct kbase_kinstr_prfcnt_context *kinstr_ctx)
 	if (!kinstr_ctx)
 		return;
 
+	hrtimer_cancel(&kinstr_ctx->dump_timer);
+	cancel_work_sync(&kinstr_ctx->dump_work);
+
 	/* Non-zero client count implies client leak */
 	if (WARN_ON(kinstr_ctx->client_count > 0)) {
 		struct kbase_kinstr_prfcnt_client *pos, *n;
@@ -1300,8 +1303,6 @@ void kbase_kinstr_prfcnt_term(struct kbase_kinstr_prfcnt_context *kinstr_ctx)
 			kbasep_kinstr_prfcnt_client_destroy(pos);
 		}
 	}
-
-	cancel_work_sync(&kinstr_ctx->dump_work);
 
 	WARN_ON(kinstr_ctx->client_count > 0);
 	kfree(kinstr_ctx);

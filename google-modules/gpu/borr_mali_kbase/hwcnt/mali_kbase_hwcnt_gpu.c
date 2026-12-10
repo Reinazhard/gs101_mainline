@@ -329,8 +329,10 @@ int kbase_hwcnt_jm_metadata_create(const struct kbase_hwcnt_gpu_info *gpu_info,
 	 */
 	if (WARN(dump_bytes * 2 != metadata->dump_buf_bytes,
 		 "Dump buffer size expected to be %zu, instead is %zu", dump_bytes * 2,
-		 metadata->dump_buf_bytes))
+		 metadata->dump_buf_bytes)) {
+		kbase_hwcnt_metadata_destroy(metadata);
 		return -EINVAL;
+	}
 
 	*out_metadata = metadata;
 	*out_dump_bytes = dump_bytes;

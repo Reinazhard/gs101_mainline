@@ -141,6 +141,12 @@ int kbase_hwcnt_watchdog_if_timer_create(struct kbase_hwcnt_watchdog_interface *
 
 	INIT_DELAYED_WORK(&timer_info->dwork, kbasep_hwcnt_watchdog_callback);
 
+	timer_info->workq = alloc_workqueue("mali_hwc_watchdog_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
+	if (!timer_info->workq) {
+		kfree(timer_info);
+		return -ENOMEM;
+	}
+
 	*watchdog_if = (struct kbase_hwcnt_watchdog_interface){
 		.timer = (void *)timer_info,
 		.enable = kbasep_hwcnt_watchdog_if_timer_enable,
@@ -148,10 +154,5 @@ int kbase_hwcnt_watchdog_if_timer_create(struct kbase_hwcnt_watchdog_interface *
 		.modify = kbasep_hwcnt_watchdog_if_timer_modify,
 	};
 
-	timer_info->workq = alloc_workqueue("mali_hwc_watchdog_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
-	if (timer_info->workq)
-		return 0;
-
-	kfree(timer_info);
-	return -ENOMEM;
+	return 0;
 }
