@@ -642,6 +642,14 @@ int bts_update_bw(unsigned int index, struct bts_bw bw)
 		   bts_bw[index].name, bw.read, bw.write, bw.peak, bw.rt);
 
 	rt_mutex_lock(&btsdev->mutex_lock);
+	if (bts_bw[index].peak == bw.peak &&
+	    bts_bw[index].read == bw.read &&
+	    bts_bw[index].write == bw.write &&
+	    (!bts_bw[index].is_rt || bts_bw[index].rt == bw.rt)) {
+		rt_mutex_unlock(&btsdev->mutex_lock);
+		return 0;
+	}
+
 	bts_bw[index].peak = bw.peak;
 	bts_bw[index].read = bw.read;
 	bts_bw[index].write = bw.write;
