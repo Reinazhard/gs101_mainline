@@ -19,6 +19,7 @@
 #include <linux/soc/samsung/exynos-smc.h>
 #include <linux/kthread.h>
 #include <linux/arm-smccc.h>
+#include <linux/compat.h>
 #include <uapi/linux/sched/types.h>
 
 #include "bigo_io.h"
@@ -59,26 +60,20 @@ static int bigo_worker_thread(void *data);
 
 static struct sscd_platform_data bigo_sscd_platdata;
 
-static void bigo_sscd_release(struct device *dev)
+static void bigo_core_release(struct kref *ref)
 {
-	pr_debug("sscd release\n");
-}
+	struct bigo_core *core = container_of(ref, struct bigo_core, refcount);
 
-static struct platform_device bigo_sscd_dev = {
-	.name            = BIGO_CHRDEV_NAME,
-	.id              = -1,
-	.dev             = {
-		.platform_data = &bigo_sscd_platdata,
-		.release       = bigo_sscd_release,
-	},
-};
+	put_device(core->dev);
+	kfree(core);
+}
 
 static void bigo_coredump(struct bigo_core *core, const char *crash_info)
 {
 	struct sscd_platform_data *sscd_platdata = &bigo_sscd_platdata;
 	struct sscd_segment seg;
 
-	if (!sscd_platdata->sscd_report)
+	if (!core->sscd_dev || !sscd_platdata->sscd_report)
 		return;
 
 	memset(&seg, 0, sizeof(seg));
@@ -88,7 +83,7 @@ static void bigo_coredump(struct bigo_core *core, const char *crash_info)
 	seg.paddr = (void *)core->paddr;
 	seg.vaddr = (void *)core->base;
 
-	sscd_platdata->sscd_report(&bigo_sscd_dev, &seg, 1,
+	sscd_platdata->sscd_report(core->sscd_dev, &seg, 1,
 		SSCD_FLAGS_ELFARM64HDR, crash_info);
 }
 
@@ -122,8 +117,10 @@ static inline int on_first_instance_open(struct bigo_core *core)
 	if (rc < 0) {
 		pr_err("failed to resume: %d\n", rc);
 		bigo_pt_client_disable(core);
+		goto exit;
 	}
 #endif
+	core->powered_on = true;
 
 exit:
 	return rc;
@@ -131,6 +128,9 @@ exit:
 
 static inline void on_last_inst_close(struct bigo_core *core)
 {
+	if (!core->powered_on)
+		return;
+	core->powered_on = false;
 #if IS_ENABLED(CONFIG_PM)
 	if (pm_runtime_put_sync_suspend(core->dev))
 		pr_warn("failed to suspend\n");
@@ -170,8 +170,8 @@ static int bigo_open(struct inode *inode, struct file *file)
 	mutex_init(&inst->job_lock);
 	init_waitqueue_head(&inst->job_wait);
 	file->private_data = inst;
-	inst->height = DEFAULT_WIDTH;
-	inst->width = DEFAULT_HEIGHT;
+	inst->width = DEFAULT_WIDTH;
+	inst->height = DEFAULT_HEIGHT;
 	inst->fps = DEFAULT_FPS;
 	inst->bpp = 1;
 	inst->core = core;
@@ -184,6 +184,11 @@ static int bigo_open(struct inode *inode, struct file *file)
 		goto err_first_inst;
 	}
 	mutex_lock(&core->lock);
+	if (core->removing) {
+		rc = -ENODEV;
+		mutex_unlock(&core->lock);
+		goto err_inst_open;
+	}
 	if (bigo_count_inst(core) >= BIGO_MAX_INST_NUM) {
 		rc = -ENOMEM;
 		pr_err("Reaches max number of supported instances\n");
@@ -225,10 +230,11 @@ static int bigo_open(struct inode *inode, struct file *file)
 			goto err_inst_open;
 		}
 	}
+	kref_get(&core->refcount);
 	list_add_tail(&inst->list, &core->instances);
 	mutex_unlock(&core->lock);
 	bigo_mark_qos_dirty(core);
-	pr_info("opened instance\n");
+	pr_debug("opened instance\n");
 	return rc;
 
 err_inst_open:
@@ -242,32 +248,36 @@ err:
 static void bigo_close(struct kref *ref)
 {
 	struct bigo_inst *inst = container_of(ref, struct bigo_inst, refcount);
+	struct bigo_core *core = inst->core;
 
-	if (inst && inst->core) {
-		bigo_unmap_all(inst);
-		bigo_mark_qos_dirty(inst->core);
-		bigo_update_qos(inst->core);
-		kfree(inst->job.regs);
-		kfree(inst);
-		pr_info("closed instance\n");
+	bigo_unmap_all(inst);
+	if (core) {
+		if (!READ_ONCE(core->removing)) {
+			bigo_mark_qos_dirty(core);
+			bigo_update_qos(core);
+		}
+		kref_put(&core->refcount, bigo_core_release);
 	}
+	kfree(inst->job.regs);
+	kfree(inst);
+	pr_debug("closed instance\n");
 }
 
 static int bigo_release(struct inode *inode, struct file *file)
 {
 	struct bigo_inst *inst = file->private_data;
-	struct bigo_core *core = inst->core;
+	struct bigo_core *core;
 	struct task_struct *worker_to_stop = NULL;
 
-	if (!inst || !core)
+	if (!inst || !inst->core)
 		return -EINVAL;
+	core = inst->core;
 
 	mutex_lock(&core->lock);
 	if (clear_job_from_prioq(core, inst))
 		kref_put(&inst->refcount, bigo_close);
 	list_del(&inst->list);
-	if (list_empty(&core->instances))
-	{
+	if (list_empty(&core->instances)) {
 		if (core->worker_thread) {
 			/*
 			 * Mark worker_stopping and keep worker_thread valid until
@@ -276,14 +286,17 @@ static int bigo_release(struct inode *inode, struct file *file)
 			 */
 			worker_to_stop = core->worker_thread;
 			core->worker_stopping = true;
+		} else if (!core->worker_stopping) {
+			on_last_inst_close(core);
 		}
-		on_last_inst_close(core);
 	}
 	mutex_unlock(&core->lock);
 
 	if (worker_to_stop) {
 		kthread_stop(worker_to_stop);
 		mutex_lock(&core->lock);
+		if (list_empty(&core->instances))
+			on_last_inst_close(core);
 		core->worker_thread = NULL;
 		core->worker_stopping = false;
 		wake_up_all(&core->worker_stop_wq);
@@ -383,7 +396,7 @@ inline void bigo_config_frmsize(struct bigo_inst *inst,
 inline void bigo_config_secure(struct bigo_inst *inst, __u32 is_secure)
 {
 	mutex_lock(&inst->lock);
-	inst->is_secure = is_secure;
+	WRITE_ONCE(inst->is_secure, !!is_secure);
 	mutex_unlock(&inst->lock);
 }
 
@@ -421,7 +434,8 @@ static int copy_regs_from_user(struct bigo_core *core,
 		return -EINVAL;
 	}
 
-	if (copy_from_user(job->regs, (void *)desc->regs, desc->regs_size))
+	if (copy_from_user(job->regs, u64_to_user_ptr(desc->regs),
+			   desc->regs_size))
 		return -EFAULT;
 
 	return 0;
@@ -433,24 +447,114 @@ static int copy_regs_to_user(struct bigo_ioc_regs *desc,
 	if (!desc || !job)
 		return -EINVAL;
 
-	if (copy_to_user((void *)desc->regs, job->regs, desc->regs_size))
+	if (copy_to_user(u64_to_user_ptr(desc->regs), job->regs,
+			 desc->regs_size))
 		return -EFAULT;
 
 	return 0;
+}
+
+static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
+			      void __user *user_desc)
+{
+	struct bigo_ioc_regs desc;
+	struct bigo_job *job = &inst->job;
+	bool dec_usage = true;
+	long ret;
+	u32 hbd;
+	u32 bpp;
+	int rc = 0;
+
+	/*
+	 * inst->job and inst->job.regs are a single per-instance slot shared
+	 * with the worker, so only one request may be in flight at a time.
+	 */
+	mutex_lock(&inst->job_lock);
+
+	/*
+	 * A request that timed out earlier may have left the worker still
+	 * running this slot. Its completion has to arrive before the slot can
+	 * be written again.
+	 */
+	if (READ_ONCE(inst->job_done_seq) != inst->job_seq &&
+	    !wait_event_timeout(inst->job_wait,
+				READ_ONCE(inst->job_done_seq) == inst->job_seq,
+				msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16))) {
+		pr_err("previous job is still running\n");
+		rc = -EBUSY;
+		goto process_out;
+	}
+
+	if (copy_regs_from_user(core, &desc, user_desc, job)) {
+		pr_err("Failed to copy regs from user\n");
+		rc = -EFAULT;
+		goto process_out;
+	}
+
+	hbd = (((u32 *)job->regs)[3]) & BIGO_HBD_BIT;
+	bpp = hbd ? 2 : 1;
+#if IS_ENABLED(CONFIG_SOC_ZUMA)
+	dec_usage = !!(((uint8_t *)job->regs)[BIGO_REG_STAT] & BIGO_STAT_MODE);
+#endif
+	if (bpp != READ_ONCE(inst->bpp) ||
+	    dec_usage != READ_ONCE(inst->is_decoder_usage)) {
+		mutex_lock(&core->lock);
+		inst->bpp = bpp;
+		inst->is_decoder_usage = dec_usage;
+		bigo_mark_qos_dirty(core);
+		mutex_unlock(&core->lock);
+	}
+	/*
+	 * The worker reports completion by sequence number, so a completion
+	 * left behind by an earlier job cannot satisfy this request's wait.
+	 */
+	job->seq = ++inst->job_seq;
+
+	kref_get(&inst->refcount);
+	if (enqueue_prioq(core, inst)) {
+		pr_err("Failed enqueue frame\n");
+		kref_put(&inst->refcount, bigo_close);
+		WRITE_ONCE(inst->job_done_seq, job->seq);
+		rc = -EFAULT;
+		goto process_out;
+	}
+
+	ret = wait_event_timeout(inst->job_wait,
+				 READ_ONCE(inst->job_done_seq) == job->seq,
+				 msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16));
+	if (!ret) {
+		pr_err("timed out waiting for HW: %d\n", rc);
+		if (clear_job_from_prioq(core, inst)) {
+			/*
+			 * The worker never took the job, so it will never
+			 * report it; account for it here.
+			 */
+			WRITE_ONCE(inst->job_done_seq, job->seq);
+			kref_put(&inst->refcount, bigo_close);
+		}
+		rc = -ETIMEDOUT;
+		goto process_out;
+	}
+
+	rc = job->status;
+	if (copy_regs_to_user(&desc, job)) {
+		pr_err("Failed to copy regs to user\n");
+		rc = -EFAULT;
+	}
+process_out:
+	mutex_unlock(&inst->job_lock);
+	return rc;
 }
 
 static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
 				unsigned long arg)
 {
 	struct bigo_inst *inst = file->private_data;
-	struct bigo_core *core =
-		container_of(file->f_inode->i_cdev, struct bigo_core, cdev);
+	struct bigo_core *core;
 	void __user *user_desc = (void __user *)arg;
 	struct bigo_ioc_mapping mapping;
 	struct bigo_ioc_frmsize frmsize;
 	struct bigo_cache_info cinfo;
-	struct bigo_inst *curr_inst;
-	bool found = false;
 	int rc = 0;
 
 	if (_IOC_TYPE(cmd) != BIGO_IOC_MAGIC) {
@@ -461,116 +565,19 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
 		pr_err("Bad IOCTL\n");
 		return -EINVAL;
 	}
-	if (!inst || !core) {
+	if (!inst || !inst->core) {
 		pr_err("No instance or core\n");
 		return -EINVAL;
 	}
-	mutex_lock(&core->lock);
-	list_for_each_entry(curr_inst, &core->instances, list) {
-		if (curr_inst == inst) {
-			found = true;
-			break;
-		}
-	}
+	core = inst->core;
+	if (READ_ONCE(core->removing))
+		return -ENODEV;
 
-	if (!found) {
-		mutex_unlock(&core->lock);
-		pr_err("this instance is invalid");
-		return -EINVAL;
-	}
 	kref_get(&inst->refcount);
-	mutex_unlock(&core->lock);
 	switch (cmd) {
 	case BIGO_IOCX_PROCESS:
-	{
-		struct bigo_ioc_regs desc;
-		struct bigo_job *job = &inst->job;
-		long ret;
-		u32 hbd;
-		u32 bpp;
-
-		/* inst->job and inst->job.regs are a single per-instance slot
-		 * shared with the worker, so only one request may be in flight
-		 * on it at a time.
-		 */
-		mutex_lock(&inst->job_lock);
-
-		/* A request that timed out earlier may have left the worker
-		 * still running this slot. Its completion has to arrive before
-		 * the slot can be written again.
-		 */
-		if (READ_ONCE(inst->job_done_seq) != inst->job_seq &&
-		    !wait_event_timeout(inst->job_wait,
-					READ_ONCE(inst->job_done_seq) == inst->job_seq,
-					msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16))) {
-			pr_err("previous job is still running\n");
-			rc = -EBUSY;
-			goto process_out;
-		}
-
-		if (copy_regs_from_user(core, &desc, user_desc, job)) {
-			pr_err("Failed to copy regs from user\n");
-			rc = -EFAULT;
-			goto process_out;
-		}
-
-		hbd = (((u32 *)job->regs)[3]) & BIGO_HBD_BIT;
-		bpp = hbd ? 2 : 1;
-		{
-			bool dec_usage = true;
-
-#if IS_ENABLED(CONFIG_SOC_ZUMA)
-			dec_usage = !!(((uint8_t *)job->regs)[BIGO_REG_STAT] & BIGO_STAT_MODE);
-#endif
-			if (bpp != READ_ONCE(inst->bpp) ||
-			    dec_usage != READ_ONCE(inst->is_decoder_usage)) {
-				mutex_lock(&core->lock);
-				inst->bpp = bpp;
-				inst->is_decoder_usage = dec_usage;
-				bigo_mark_qos_dirty(core);
-				mutex_unlock(&core->lock);
-			}
-		}
-		/* The worker reports completion by sequence number, so a
-		 * completion left behind by an earlier job cannot satisfy this
-		 * request's wait.
-		 */
-		job->seq = ++inst->job_seq;
-
-		kref_get(&inst->refcount);
-		if(enqueue_prioq(core, inst)) {
-			pr_err("Failed enqueue frame\n");
-			kref_put(&inst->refcount, bigo_close);
-			inst->job_done_seq = job->seq;
-			rc = -EFAULT;
-			goto process_out;
-		}
-
-		ret = wait_event_timeout(inst->job_wait,
-					 READ_ONCE(inst->job_done_seq) == job->seq,
-					 msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16));
-		if (!ret) {
-			pr_err("timed out waiting for HW: %d\n", rc);
-			if (clear_job_from_prioq(core, inst)) {
-				/* The worker never took the job, so it will
-				 * never report it; account for it here.
-				 */
-				inst->job_done_seq = job->seq;
-				kref_put(&inst->refcount, bigo_close);
-			}
-			rc = -ETIMEDOUT;
-			goto process_out;
-		}
-
-		rc = job->status;
-		if(copy_regs_to_user(&desc, job)) {
-			pr_err("Failed to copy regs to user\n");
-			rc = -EFAULT;
-		}
-process_out:
-		mutex_unlock(&inst->job_lock);
+		rc = bigo_ioctl_process(core, inst, user_desc);
 		break;
-	}
 	case BIGO_IOCX_MAP:
 		if (copy_from_user(&mapping, user_desc, sizeof(mapping))) {
 			pr_err("Failed to copy from user\n");
@@ -580,7 +587,7 @@ process_out:
 		rc = bigo_map(core, inst, &mapping);
 		if (rc)
 			pr_err("Error mapping: %d\n", mapping.fd);
-		if (copy_to_user(user_desc, &mapping, sizeof(mapping))) {
+		else if (copy_to_user(user_desc, &mapping, sizeof(mapping))) {
 			pr_err("Failed to copy to user\n");
 			rc = -EFAULT;
 		}
@@ -646,29 +653,32 @@ process_out:
 			break;
 		}
 		switch (misc.cmd) {
-			case BIGO_GET_PADDING_SIZE: {
-				struct arm_smccc_res res;
-				uint64_t iova = (uint64_t)misc.data0;
-				uint64_t offset = (uint64_t)misc.data1;
-				int32_t size = (int32_t)misc.data2;
+		case BIGO_GET_PADDING_SIZE: {
+			struct arm_smccc_res res;
+			uint64_t iova = (uint64_t)misc.data0;
+			uint64_t offset = (uint64_t)misc.data1;
 
-				arm_smccc_smc(SMC_DRM_GET_PADDING_SIZE, iova, offset, size,
-								0, 0, 0, 0, &res);
-
-				misc.ret = res.a0;
-				misc.data0 = res.a1;
-				break;
-			}
-			case BIGO_CONFIG_AFBC: {
-				bigo_config_afbc(inst);
-				misc.ret = 0;
-				break;
-			}
-			default:
+			if ((s64)misc.data2 <= 0 || misc.data2 > S32_MAX) {
 				rc = -EINVAL;
 				break;
+			}
+
+			arm_smccc_smc(SMC_DRM_GET_PADDING_SIZE, iova, offset,
+				      (int32_t)misc.data2, 0, 0, 0, 0, &res);
+
+			misc.ret = res.a0;
+			misc.data0 = res.a1;
+			break;
 		}
-		if (copy_to_user(user_desc, &misc, sizeof(misc))) {
+		case BIGO_CONFIG_AFBC:
+			bigo_config_afbc(inst);
+			misc.ret = 0;
+			break;
+		default:
+			rc = -EINVAL;
+			break;
+		}
+		if (!rc && copy_to_user(user_desc, &misc, sizeof(misc))) {
 			pr_err("Failed to copy to user\n");
 			rc = -EFAULT;
 		}
@@ -683,6 +693,22 @@ process_out:
 
 	kref_put(&inst->refcount, bigo_close);
 	return rc;
+}
+
+static long bigo_compat_ioctl(struct file *file, unsigned int cmd,
+			      unsigned long arg)
+{
+	switch (cmd) {
+	case BIGO_IOCX_CONFIG_FRMRATE:
+	case BIGO_IOCX_CONFIG_SECURE:
+	case BIGO_IOCX_CONFIG_PRIORITY:
+	case BIGO_IOCX_ABORT:
+		break;
+	default:
+		arg = (unsigned long)compat_ptr(arg);
+		break;
+	}
+	return bigo_unlocked_ioctl(file, cmd, arg);
 }
 
 static irqreturn_t bigo_isr(int irq, void *arg)
@@ -722,7 +748,7 @@ static const struct file_operations bigo_fops = {
 	.open = bigo_open,
 	.release = bigo_release,
 	.unlocked_ioctl = bigo_unlocked_ioctl,
-	.compat_ioctl = bigo_unlocked_ioctl,
+	.compat_ioctl = bigo_compat_ioctl,
 };
 
 static int init_chardev(struct bigo_core *core)
@@ -808,13 +834,13 @@ static int bigo_worker_thread(void *data)
 			 */
 			mark_instances_idle(core);
 			bigo_clocks_off(core);
-			pr_info("bigocean entered idle state\n");
+			pr_debug("bigocean entered idle state\n");
 			wait_event(core->worker,
 				dequeue_prioq(core, &job, &should_stop));
-			pr_info("bigocean resumed to work\n");
+			pr_debug("bigocean resumed to work\n");
 		}
-		if(should_stop) {
-			pr_info("worker thread received stop signal, exit\n");
+		if (should_stop) {
+			pr_debug("worker thread received stop signal, exit\n");
 			return 0;
 		}
 		if (!job)
@@ -897,31 +923,24 @@ static int bigo_probe(struct platform_device *pdev)
 	int i;
 	struct bigo_core *core;
 
-	core = devm_kzalloc(&pdev->dev, sizeof(struct bigo_core), GFP_KERNEL);
-	if (!core) {
-		rc = -ENOMEM;
-		goto err;
-	}
+	core = kzalloc_obj(*core);
+	if (!core)
+		return -ENOMEM;
 
+	kref_init(&core->refcount);
 	mutex_init(&core->lock);
 	spin_lock_init(&core->prioq.lock);
 	INIT_LIST_HEAD(&core->instances);
 	INIT_LIST_HEAD(&core->pm.opps);
 	INIT_LIST_HEAD(&core->pm.bw);
-	for(i = 0; i < BO_MAX_PRIO; ++i)
+	for (i = 0; i < BO_MAX_PRIO; ++i)
 		INIT_LIST_HEAD(&core->prioq.queue[i]);
 	spin_lock_init(&core->status_lock);
 	init_completion(&core->frame_done);
 	init_waitqueue_head(&core->worker);
 	init_waitqueue_head(&core->worker_stop_wq);
-	core->dev = &pdev->dev;
+	core->dev = get_device(&pdev->dev);
 	platform_set_drvdata(pdev, core);
-
-	rc = init_chardev(core);
-	if (rc) {
-		pr_err("Failed to initialize chardev for bigocean: %d\n", rc);
-		goto err_init_chardev;
-	}
 
 	rc = bigo_of_dt_parse(core);
 	if (rc) {
@@ -942,34 +961,54 @@ static int bigo_probe(struct platform_device *pdev)
 	if (rc == -EPROBE_DEFER) {
 		pr_warn("pt_client returns -EPROBE_DEFER, try again later\n");
 		goto err_pt_client;
-	} else {
-		rc = 0;
 	}
+	rc = 0;
 
-	if (device_set_driver_override(&bigo_sscd_dev.dev, SSCD_NAME))
-		pr_warn("Failed to set driver override\n");
-
-	if(platform_device_register(&bigo_sscd_dev))
-		pr_warn("Failed to register bigo_sscd_dev.\n");
+	core->sscd_dev = platform_device_alloc(BIGO_CHRDEV_NAME, -1);
+	if (core->sscd_dev) {
+		core->sscd_dev->dev.platform_data = &bigo_sscd_platdata;
+		if (device_set_driver_override(&core->sscd_dev->dev, SSCD_NAME))
+			pr_warn("Failed to set driver override\n");
+		if (platform_device_add(core->sscd_dev)) {
+			pr_warn("Failed to register bigo_sscd_dev\n");
+			platform_device_put(core->sscd_dev);
+			core->sscd_dev = NULL;
+		}
+	}
 
 	bigo_init_debugfs(core);
 
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 	core->itmon_nb.notifier_call = bigo_itmon_notifier;
-	itmon_notifier_chain_register(&core->itmon_nb);
+	core->itmon_registered = !itmon_notifier_chain_register(&core->itmon_nb);
 #endif
 
-	return rc;
+	rc = init_chardev(core);
+	if (rc) {
+		pr_err("Failed to initialize chardev for bigocean: %d\n", rc);
+		goto err_init_chardev;
+	}
 
+	return 0;
+
+err_init_chardev:
+#if IS_ENABLED(CONFIG_EXYNOS_ITMON)
+	if (core->itmon_registered)
+		itmon_notifier_chain_unregister(&core->itmon_nb);
+#endif
+	bigo_uninit_debugfs(core);
+	if (core->sscd_dev)
+		platform_device_unregister(core->sscd_dev);
+	bigo_pt_client_unregister(core);
 err_pt_client:
+	bigo_pm_exit(core);
 	pm_runtime_disable(&pdev->dev);
+	devm_free_irq(&pdev->dev, core->irq, core);
 err_io:
 	bigo_of_dt_release(core);
 err_dt_parse:
-	deinit_chardev(core);
-err_init_chardev:
 	platform_set_drvdata(pdev, NULL);
-err:
+	kref_put(&core->refcount, bigo_core_release);
 	return rc;
 }
 
@@ -981,17 +1020,22 @@ static void bigo_remove(struct platform_device *pdev)
 	/*
 	 * Unpublish first: bigo_open() starts a worker when the instance list
 	 * is empty, and a worker created after the stop below would outlive
-	 * core, which devres frees once remove() returns.
+	 * the active driver lifetime.
 	 */
 	deinit_chardev(core);
+
+#if IS_ENABLED(CONFIG_EXYNOS_ITMON)
+	if (core->itmon_registered)
+		itmon_notifier_chain_unregister(&core->itmon_nb);
+#endif
 
 	/*
 	 * worker_thread is kept set while a stop is in flight, and
 	 * kthread_stop() is not idempotent, so wait for that stop before
-	 * touching the pointer.  Returning without waiting would also let
-	 * devres free core while the worker is still exiting on it.
+	 * touching the pointer.
 	 */
 	mutex_lock(&core->lock);
+	WRITE_ONCE(core->removing, true);
 	while (READ_ONCE(core->worker_stopping)) {
 		mutex_unlock(&core->lock);
 		wait_event(core->worker_stop_wq,
@@ -1010,13 +1054,20 @@ static void bigo_remove(struct platform_device *pdev)
 	if (worker_to_stop)
 		kthread_stop(worker_to_stop);
 
+	mutex_lock(&core->lock);
+	on_last_inst_close(core);
+	mutex_unlock(&core->lock);
+
+	devm_free_irq(&pdev->dev, core->irq, core);
 	bigo_uninit_debugfs(core);
-	platform_device_unregister(&bigo_sscd_dev);
+	if (core->sscd_dev)
+		platform_device_unregister(core->sscd_dev);
 	bigo_pt_client_unregister(core);
 	bigo_pm_exit(core);
 	pm_runtime_disable(&pdev->dev);
 	bigo_of_dt_release(core);
 	platform_set_drvdata(pdev, NULL);
+	kref_put(&core->refcount, bigo_core_release);
 }
 
 static const struct of_device_id bigo_dt_match[] = {

@@ -12,6 +12,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/kref.h>
 #include <linux/platform_device.h>
 #include <linux/wait.h>
 #include <soc/google/exynos_pm_qos.h>
@@ -26,9 +27,6 @@
 #include <soc/google/pt.h>
 #endif
 
-#define AVG_CNT 30
-#define PEAK_CNT 5
-#define BUS_WIDTH 16
 #define BO_MAX_PRIO 2
 
 struct bufinfo {
@@ -105,23 +103,28 @@ struct bigo_core {
 	struct cdev cdev;
 	struct device *svc_dev;
 	struct device *dev;
+	struct platform_device *sscd_dev;
 	dev_t devno;
+	struct kref refcount;
 	/* mutex protecting this data structure */
 	struct mutex lock;
 	void __iomem *base;
 	int irq;
 	struct completion frame_done;
 	struct list_head instances;
-	struct ion_client *mem_client;
 	u32 stat_with_irq;
 	struct power_manager pm;
 	struct slc_manager slc;
 	unsigned int regs_size;
-	struct bigo_inst *curr_inst;
 	phys_addr_t paddr;
 	struct bigo_debugfs debugfs;
 	spinlock_t status_lock;
 	struct task_struct *worker_thread;
+	bool powered_on;
+	bool removing;
+#if IS_ENABLED(CONFIG_EXYNOS_ITMON)
+	bool itmon_registered;
+#endif
 	/*
 	 * Set while worker_thread is being stopped: the pointer stays valid
 	 * until kthread_stop() returns, so bigo_open() must consult this flag
@@ -154,10 +157,6 @@ struct bigo_inst {
 	u32 fps;
 	u32 is_secure;
 	int priority;
-	struct bigo_bw avg_bw[AVG_CNT];
-	struct bigo_bw pk_bw[AVG_CNT];
-	int job_cnt;
-	u32 hw_cycles[AVG_CNT];
 	/* BIGO_IOCX_PROCESS handshake. job_seq is bumped by the submitting
 	 * ioctl and job_done_seq is set by the worker to the sequence of the
 	 * job it finished, so the two are equal when nothing is outstanding.
@@ -173,8 +172,5 @@ struct bigo_inst {
         bool is_decoder_usage;
         bool afbc;
 };
-
-inline void set_curr_inst(struct bigo_core *core, struct bigo_inst *inst);
-inline struct bigo_inst *get_curr_inst(struct bigo_core *core);
 
 #endif //_BIGO_PRIV_H_
