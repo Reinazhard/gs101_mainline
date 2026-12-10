@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
+#include <linux/slab.h>
 
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-device.h>
@@ -109,9 +110,6 @@ static u32 ITU_H_TBL_VAL_AC_CHROMINANCE[] = {
 	0x0000faf9
 };
 
-/* to suppress warning or error message about out-of-array-bound */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
 /* tables and qunatization tables configuration to H/W for compression */
 static inline u32 smfc_calc_quantizers(unsigned int idx, unsigned int factor,
 				       const unsigned char tbl[])
@@ -123,8 +121,6 @@ static inline u32 smfc_calc_quantizers(unsigned int idx, unsigned int factor,
 	val |= max(min((tbl[idx + 3] * factor + 50) / 100, 255U), 1U) << 24;
 	return val;
 }
-
-#pragma GCC diagnostic pop
 
 static void smfc_hwconfigure_qtable(void __iomem *reg, unsigned int factor,
 				    const u8 table[])
@@ -143,9 +139,9 @@ static void smfc_hwconfigure_custom_qtable(void __iomem *reg, const u8 table[])
 		u32 val;
 
 		val = table[i];
-		val |= table[i + 1] << 8;
-		val |= table[i + 2] << 16;
-		val |= table[i + 3] << 24;
+		val |= (u32)table[i + 1] << 8;
+		val |= (u32)table[i + 2] << 16;
+		val |= (u32)table[i + 3] << 24;
 		__raw_writel(val, reg + i);
 	}
 }
@@ -218,34 +214,42 @@ void smfc_hwconfigure_tables_for_decompression(struct smfc_ctx *ctx)
 {
 	void __iomem *base = ctx->smfc->reg;
 	void __iomem *qtbl_base = ctx->smfc->reg + REG_QTBL_BASE;
-	u32 tblsel = ctx->num_components << 16;
+	u32 tblsel = (u32)ctx->num_components << 16;
+	u8 loaded = 0;
 	int i;
 
 	/* Huffman table selector configuration */
 	for (i = 0; i < ctx->num_components; i++) {
 		u32 val = (ctx->huffman_tables->compsel[i].idx_dc |
 			  (ctx->huffman_tables->compsel[i].idx_ac << 1)) & 3;
-		tblsel |= val << (i * 2 + 4);
+		tblsel |= val << (i * 2 + 6);
 	}
 
 	/* quantization table configuration */
 	for (i = 0; i < ctx->num_components; i++) {
-		if (ctx->quantizer_tables->compsel[i] != INVALID_QTBLIDX) {
-			u8 *table = ctx->quantizer_tables->table[i];
+		u8 idx = ctx->quantizer_tables->compsel[i];
+
+		if (idx == INVALID_QTBLIDX || idx >= SMFC_MAX_QTBL_COUNT)
+			continue;
+
+		if (!(loaded & BIT(idx))) {
+			const u8 *table = ctx->quantizer_tables->table[idx];
 			int j;
 
+			loaded |= BIT(idx);
 			for (j = 0; j < SMFC_MCU_SIZE; j += 4) {
 				u32 quants;
 
-				quants  = table[j + 0] << 0;
-				quants |= table[j + 1] << 8;
-				quants |= table[j + 2] << 16;
-				quants |= table[j + 3] << 24;
-				__raw_writel(quants, qtbl_base + SMFC_MCU_SIZE * i + j);
+				quants = (u32)table[j + 0];
+				quants |= (u32)table[j + 1] << 8;
+				quants |= (u32)table[j + 2] << 16;
+				quants |= (u32)table[j + 3] << 24;
+				__raw_writel(quants,
+					     qtbl_base + SMFC_MCU_SIZE * idx + j);
 			}
-			/* quantization table selector */
-			tblsel |= ctx->quantizer_tables->compsel[i] << (i * 2);
 		}
+		/* quantization table selector */
+		tblsel |= (u32)idx << (i * 2);
 	}
 
 	/* Huffman table configuration */
@@ -293,13 +297,26 @@ static void smfc_hwconfigure_image_base(struct smfc_ctx *ctx,
 	    vb2buf->vb2_queue->memory == VB2_MEMORY_DMABUF) {
 		/* Note that this includes a single-plane format such as YUYV */
 		for (i = 0; i < num_buffers; i++) {
-			addr = sg_dma_address(sbuf->info[base_plane + i].sgt->sgl);
+			sgt = sbuf->info[base_plane + i].sgt;
+			if (!sgt || !sgt->sgl) {
+				dev_err(ctx->smfc->dev,
+					"Missing HWFC scatterlist for plane %u\n",
+					base_plane + i);
+				return;
+			}
+			addr = sg_dma_address(sgt->sgl);
 			__raw_writel((u32)addr, ctx->smfc->reg + REG_IMAGE_BASE(off, i));
 		}
 	} else if (multiplane) {
 		/* Note that this includes a single-plane format such as YUYV */
 		for (i = 0; i < num_buffers; i++) {
 			sgt = vb2_dma_sg_plane_desc(vb2buf, base_plane + i);
+			if (!sgt || !sgt->sgl) {
+				dev_err(ctx->smfc->dev,
+					"Missing scatterlist for plane %u\n",
+					base_plane + i);
+				return;
+			}
 			addr = sg_dma_address(sgt->sgl);
 			__raw_writel((u32)addr, ctx->smfc->reg + REG_IMAGE_BASE(off, i));
 		}
@@ -308,6 +325,11 @@ static void smfc_hwconfigure_image_base(struct smfc_ctx *ctx,
 		u32 height = thumbnail ? ctx->thumb_height : ctx->height;
 
 		sgt = vb2_dma_sg_plane_desc(vb2buf, base_plane);
+		if (!sgt || !sgt->sgl) {
+			dev_err(ctx->smfc->dev,
+				"Missing scatterlist for plane %u\n", base_plane);
+			return;
+		}
 		addr = sg_dma_address(sgt->sgl);
 
 		for (i = 0; i < ctx->img_fmt->num_planes; i++) {
@@ -343,6 +365,11 @@ static u32 smfc_hwconfigure_jpeg_base(struct smfc_ctx *ctx,
 	u32 off = thumbnail ? REG_SEC_JPEG_BASE : REG_MAIN_JPEG_BASE;
 
 	sgt = vb2_dma_sg_plane_desc(vb2buf, thumbnail ? 1 : 0);
+	if (!sgt || !sgt->sgl) {
+		dev_err(ctx->smfc->dev,
+			"Missing JPEG stream scatterlist\n");
+		return 0;
+	}
 	addr = sg_dma_address(sgt->sgl);
 
 	/* main image offset for encoding */
@@ -388,6 +415,8 @@ void smfc_hwconfigure_2nd_image(struct smfc_ctx *ctx, bool hwfc_enabled)
 
 	vb2buf_img = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	vb2buf_jpg = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	if (!vb2buf_img || !vb2buf_jpg)
+		return;
 
 	smfc_hwconfigure_image_base(ctx, &vb2buf_img->vb2_buf, true);
 	/*
@@ -427,6 +456,8 @@ void smfc_hwconfigure_image(struct smfc_ctx *ctx,
 
 		vb2buf_img = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 		vb2buf_jpg = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+		if (!vb2buf_img || !vb2buf_jpg)
+			return;
 		format |= smfc_get_jpeg_format(hfactor, vfactor);
 	} else {
 		__raw_writel(ctx->crop.width | (ctx->crop.height << 16),
@@ -447,6 +478,8 @@ void smfc_hwconfigure_image(struct smfc_ctx *ctx,
 
 		vb2buf_img = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 		vb2buf_jpg = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+		if (!vb2buf_img || !vb2buf_jpg)
+			return;
 		/*
 		 * H/W JPEG does not allow upscaling of chroma components
 		 * during compression
@@ -499,15 +532,15 @@ void smfc_hwconfigure_start(struct smfc_ctx *ctx,
 	cfg = __raw_readl(base + REG_MAIN_JPEG_CNTL) & ~JPEG_CNTL_CODECON_MASK;
 	cfg |= !(ctx->flags & SMFC_CTX_COMPRESS) ?
 		JPEG_CNTL_CODECON_DECOMPRESS : JPEG_CNTL_CODECON_COMPRESS;
-	cfg |= 1 << 19; /* update huffman table from SFR */
-	cfg |= 1 << JPEG_CNTL_INT_EN_SHIFT; /* enable global interrupt */
-	cfg |= 1 << 29; /* Release reset */
+	cfg |= BIT(19); /* update huffman table from SFR */
+	cfg |= BIT(JPEG_CNTL_INT_EN_SHIFT); /* enable global interrupt */
+	cfg |= BIT(29); /* Release reset */
 	if (hwfc_en) /* Enable OTF mode (default: emulation) */
-		cfg |= 1 << JPEG_CNTL_HWFC_EN_SHIFT;
+		cfg |= BIT(JPEG_CNTL_HWFC_EN_SHIFT);
 	if (rst_int != 0)
 		cfg |= (rst_int << 3) | (1 << 2);
 	if (!!(ctx->flags & SMFC_CTX_B2B_COMPRESS))
-		cfg |= 1 << JPEG_CNTL_BTB_EN_SHIFT; /* back-to-back enable */
+		cfg |= BIT(JPEG_CNTL_BTB_EN_SHIFT); /* back-to-back enable */
 
 	writel(cfg, base + REG_MAIN_JPEG_CNTL);
 }
@@ -519,7 +552,7 @@ bool smfc_hwstatus_okay(struct smfc_dev *smfc, struct smfc_ctx *ctx)
 
 	/* Disable global interrupt */
 	reg = __raw_readl(smfc->reg + REG_MAIN_JPEG_CNTL);
-	reg ^= 1 << JPEG_CNTL_INT_EN_SHIFT;
+	reg &= ~BIT(JPEG_CNTL_INT_EN_SHIFT);
 	__raw_writel(reg, smfc->reg + REG_MAIN_JPEG_CNTL);
 
 	val = __raw_readl(smfc->reg + REG_MAIN_INT_STATUS);
@@ -537,7 +570,7 @@ bool smfc_hwstatus_okay(struct smfc_dev *smfc, struct smfc_ctx *ctx)
 	}
 
 	if ((val2 & ~2)) {
-		dev_err(smfc->dev, "Error secondary interrupt %#010x.\n", val);
+		dev_err(smfc->dev, "Error secondary interrupt %#010x.\n", val2);
 		return false;
 	}
 
@@ -548,10 +581,27 @@ bool smfc_hwstatus_okay(struct smfc_dev *smfc, struct smfc_ctx *ctx)
 
 	/* reset codec state to compression/decompression disabled */
 	reg = __raw_readl(smfc->reg + REG_MAIN_JPEG_CNTL);
-	reg &= ~JPEG_CNTL_RESET_MASK,
+	reg &= ~JPEG_CNTL_RESET_MASK;
 	__raw_writel(reg, smfc->reg + REG_MAIN_JPEG_CNTL);
 
 	return true;
+}
+
+static void smfc_dump_reg_block(void __iomem *base, size_t offset, size_t len)
+{
+	u32 *buf;
+	size_t i;
+
+	buf = kmalloc(len, GFP_ATOMIC);
+	if (!buf)
+		return;
+
+	for (i = 0; i < len / sizeof(u32); i++)
+		buf[i] = __raw_readl(base + offset + i * sizeof(u32));
+
+	print_hex_dump(KERN_INFO, "", DUMP_PREFIX_OFFSET, 16, 4,
+		       buf, len, false);
+	kfree(buf);
 }
 
 void smfc_dump_registers(struct smfc_dev *smfc)
@@ -562,7 +612,7 @@ void smfc_dump_registers(struct smfc_dev *smfc)
 	pr_info("DUMPING REGISTERS OF H/W JPEG...\n");
 	pr_info("------------------------------------------------\n");
 	/* JPEG_CNTL ~ FIFO_STATUS */
-	print_hex_dump(KERN_INFO, "", DUMP_PREFIX_ADDRESS, 16, 4, smfc->reg + 0x000, 0xD4, false);
+	smfc_dump_reg_block(smfc->reg, 0x000, 0xD4);
 	/* Reading quantization tables */
 	val = __raw_readl(smfc->reg + REG_MAIN_TABLE_SELECT);
 	__raw_writel(val | SMFC_TABLE_READ_REQ_MASK, smfc->reg + REG_MAIN_TABLE_SELECT);
@@ -578,5 +628,5 @@ void smfc_dump_registers(struct smfc_dev *smfc)
 		return;
 	}
 
-	print_hex_dump(KERN_INFO, "", DUMP_PREFIX_ADDRESS, 16, 4, smfc->reg + 0x100, 0x2C0, false);
+	smfc_dump_reg_block(smfc->reg, 0x100, 0x2C0);
 }
