@@ -156,13 +156,7 @@ static s64 kbase_g7x_jm_single_counter(struct kbase_ipa_model_vinstr_data *model
 	s64 counter_value = kbase_ipa_single_counter(model_data, coeff, counter);
 
 	if (counter_block_offset == JM_GPU_ACTIVE) {
-		if (coeff < 0) {
-			dev_warn_once(model_data->kbdev->dev,
-				      "Unexpected negative coefficient when sampling GPU_ACTIVE");
-			return counter_value;
-		}
-
-		model_data->total_active_cycles += (u64)counter_value;
+		model_data->total_active_cycles += counter;
 		trace_mali_gpu_active_cycle_counter(model_data->kbdev->id, ktime_get_raw_ns(),
 						    model_data->total_active_cycles);
 	}
