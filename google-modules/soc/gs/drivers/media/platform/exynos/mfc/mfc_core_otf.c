@@ -111,6 +111,7 @@ static int __mfc_core_otf_map_buf(struct mfc_ctx *ctx)
 		dma_resv_unlock(buf_info->bufs[i]->resv);
 		if (IS_ERR(buf_addr->sgt[i])) {
 			mfc_ctx_err("[OTF] Failed to map attach (err %ld)", PTR_ERR(buf_addr->sgt[i]));
+			buf_addr->sgt[i] = NULL;
 			return -EINVAL;
 		}
 
@@ -152,6 +153,7 @@ static void __mfc_core_otf_unmap_buf(struct mfc_ctx *ctx)
 			dma_buf_unmap_attachment(buf_addr->otf_buf_attach[i],
 					buf_addr->sgt[i], DMA_BIDIRECTIONAL);
 			dma_resv_unlock(buf_info->bufs[i]->resv);
+			buf_addr->sgt[i] = NULL;
 			buf_addr->otf_daddr[i][0] = 0;
 		}
 		if (buf_addr->otf_buf_attach[i]) {
@@ -201,6 +203,7 @@ static int __mfc_core_otf_init_hwfc_buf(struct mfc_ctx *ctx)
 
 	if (repeater_register_encode_cb(mfc_hwfc_encode)) {
 		mfc_ctx_err("[OTF] failed to register encode call back function\n");
+		__mfc_core_otf_put_buf(ctx);
 		return -EFAULT;
 	}
 #endif
@@ -676,11 +679,11 @@ int mfc_core_otf_handle_stream(struct mfc_core *core, struct mfc_ctx *ctx)
 		if (debug->frame_cnt >= OTF_MAX_BUF)
 			debug->frame_cnt = 0;
 		/* print stream dump */
-		print_size = (strm_size * 2) + 64;
+		print_size = min_t(size_t, strm_size, buf->size);
 
-		if (buf->vaddr)
+		if (buf->vaddr && print_size)
 			print_hex_dump(KERN_ERR, "OTF dump: ",
-					DUMP_PREFIX_OFFSET, print_size, 0,
+					DUMP_PREFIX_OFFSET, 32, 4,
 					buf->vaddr, print_size, false);
 	}
 
@@ -739,16 +742,16 @@ void mfc_core_otf_handle_error(struct mfc_core *core, struct mfc_ctx *ctx,
 			enc_ret = -HWFC_ERR_MFC;
 		}
 
-		handle->otf_work_bit = 0;
-		handle->otf_buf_index = 0;
-		handle->otf_job_id = 0;
-
 		if (call_cop(ctx, core_recover_buf_ctrls_val, core, ctx,
 					&ctx->src_ctrls[handle->otf_buf_index]) < 0)
 			mfc_err("[OTF] failed in recover_buf_ctrls_val\n");
 		if (call_cop(ctx, cleanup_buf_ctrls, ctx,
 					MFC_CTRL_TYPE_SRC, handle->otf_buf_index) < 0)
 			mfc_err("[OTF] failed in cleanup_buf_ctrls\n");
+
+		handle->otf_work_bit = 0;
+		handle->otf_buf_index = 0;
+		handle->otf_job_id = 0;
 
 #if IS_ENABLED(CONFIG_VIDEO_EXYNOS_REPEATER)
 		repeater_encoding_done(enc_ret);
