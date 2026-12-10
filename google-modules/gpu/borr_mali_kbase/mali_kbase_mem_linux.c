@@ -1597,6 +1597,7 @@ static struct kbase_va_region *kbase_mem_from_user_buffer(struct kbase_context *
 	struct kbase_alloc_import_user_buf *user_buf;
 	int write;
 	long faulted_pages;
+	unsigned long end;
 
 	/* Flag supported only for dma-buf imported memory */
 	if (*flags & BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP)
@@ -1625,7 +1626,10 @@ static struct kbase_va_region *kbase_mem_from_user_buffer(struct kbase_context *
 		}
 	}
 
-	*va_pages = (PAGE_ALIGN(address + size) >> PAGE_SHIFT) - PFN_DOWN(address);
+	if (!size || check_add_overflow(address, size, &end))
+		goto bad_size;
+
+	*va_pages = PFN_UP(end) - PFN_DOWN(address);
 	if (!*va_pages)
 		goto bad_size;
 

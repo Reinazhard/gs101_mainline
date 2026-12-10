@@ -272,6 +272,7 @@ int kbase_mem_init(struct kbase_device *kbdev)
 			} else {
 				dev_info(kbdev->dev, "Memory group manager successfully loaded\n");
 			}
+			put_device(&pdev->dev);
 		}
 		of_node_put(mgm_node);
 	}
@@ -661,12 +662,13 @@ int kbasep_find_enclosing_gpu_mapping_start_and_offset(struct kbase_context *kct
 						       size_t size, u64 *start, u64 *offset)
 {
 	struct kbase_va_region *region;
+	u64 end;
 
 	kbase_gpu_vm_lock(kctx);
 
 	region = kbase_region_tracker_find_region_enclosing_address(kctx, gpu_addr);
 
-	if (!region) {
+	if (kbase_is_region_invalid_or_free(region)) {
 		kbase_gpu_vm_unlock(kctx);
 		return -EINVAL;
 	}
@@ -675,7 +677,8 @@ int kbasep_find_enclosing_gpu_mapping_start_and_offset(struct kbase_context *kct
 
 	*offset = gpu_addr - *start;
 
-	if (((region->start_pfn + region->nr_pages) << PAGE_SHIFT) < (gpu_addr + size)) {
+	if (check_add_overflow(gpu_addr, (u64)size, &end) ||
+	    ((region->start_pfn + region->nr_pages) << PAGE_SHIFT) < end) {
 		kbase_gpu_vm_unlock(kctx);
 		return -EINVAL;
 	}
@@ -716,6 +719,7 @@ void kbase_sync_single(struct kbase_context *kctx, struct tagged_addr t_cpu_pa,
 	} else {
 		void *src = NULL;
 		void *dst = NULL;
+		void *cpu_vaddr, *gpu_vaddr;
 		struct page *gpu_page;
 		dma_addr_t dma_addr;
 
@@ -725,19 +729,21 @@ void kbase_sync_single(struct kbase_context *kctx, struct tagged_addr t_cpu_pa,
 		gpu_page = pfn_to_page(PFN_DOWN(gpu_pa));
 		dma_addr = kbase_dma_addr_from_tagged(t_gpu_pa) + (dma_addr_t)offset;
 
+		cpu_vaddr = kbase_kmap(cpu_page);
+		gpu_vaddr = kbase_kmap(gpu_page);
 		if (sync_fn == KBASE_SYNC_TO_DEVICE) {
-			src = ((unsigned char *)kbase_kmap(cpu_page)) + offset;
-			dst = ((unsigned char *)kbase_kmap(gpu_page)) + offset;
+			src = ((unsigned char *)cpu_vaddr) + offset;
+			dst = ((unsigned char *)gpu_vaddr) + offset;
 		} else if (sync_fn == KBASE_SYNC_TO_CPU) {
 			dma_sync_single_for_cpu(kctx->kbdev->dev, dma_addr, size,
 						DMA_BIDIRECTIONAL);
-			src = ((unsigned char *)kbase_kmap(gpu_page)) + offset;
-			dst = ((unsigned char *)kbase_kmap(cpu_page)) + offset;
+			src = ((unsigned char *)gpu_vaddr) + offset;
+			dst = ((unsigned char *)cpu_vaddr) + offset;
 		}
 
 		memcpy(dst, src, size);
-		kbase_kunmap(gpu_page, src);
-		kbase_kunmap(cpu_page, dst);
+		kbase_kunmap(gpu_page, gpu_vaddr);
+		kbase_kunmap(cpu_page, cpu_vaddr);
 		if (sync_fn == KBASE_SYNC_TO_DEVICE)
 			dma_sync_single_for_device(kctx->kbdev->dev, dma_addr, size,
 						   DMA_BIDIRECTIONAL);
