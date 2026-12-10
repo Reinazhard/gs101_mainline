@@ -258,10 +258,11 @@ void kbase_backend_ctx_count_changed(struct kbase_device *kbdev)
 	/* Timer must stop if we are suspending */
 	const bool suspend_timer = backend->suspend_timer;
 	const int nr_running_ctxs = atomic_read(&kbdev->js_data.nr_contexts_runnable);
+	const bool should_run = timer_callback_should_run(kbdev, nr_running_ctxs);
 
 	lockdep_assert_held(&js_devdata->runpool_mutex);
 
-	if (suspend_timer || !timer_callback_should_run(kbdev, nr_running_ctxs)) {
+	if (suspend_timer || !should_run) {
 		/* Take spinlock to force synchronisation with timer */
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		backend->timer_running = false;
@@ -275,8 +276,7 @@ void kbase_backend_ctx_count_changed(struct kbase_device *kbdev)
 		hrtimer_cancel(&backend->scheduling_timer);
 	}
 
-	if (!suspend_timer && timer_callback_should_run(kbdev, nr_running_ctxs) &&
-	    !backend->timer_running) {
+	if (!suspend_timer && should_run && !backend->timer_running) {
 		/* Take spinlock to force synchronisation with timer */
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		backend->timer_running = true;
@@ -290,11 +290,13 @@ void kbase_backend_ctx_count_changed(struct kbase_device *kbdev)
 
 #if IS_ENABLED(CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD)
 	if (unlikely(suspend_timer)) {
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		js_devdata->gpu_metrics_timer_needed = false;
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 		/* Cancel the timer as System suspend is happening */
 		hrtimer_cancel(&js_devdata->gpu_metrics_timer);
-		js_devdata->gpu_metrics_timer_running = false;
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		js_devdata->gpu_metrics_timer_running = false;
 		/* Explicitly emit the tracepoint on System suspend */
 		kbase_gpu_metrics_emit_tracepoint(kbdev, ktime_get_raw_ns());
 		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
@@ -303,7 +305,11 @@ void kbase_backend_ctx_count_changed(struct kbase_device *kbdev)
 
 	if (!nr_running_ctxs) {
 		/* Just set the flag to not restart the timer on expiry */
-		js_devdata->gpu_metrics_timer_needed = false;
+		if (js_devdata->gpu_metrics_timer_needed) {
+			spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+			js_devdata->gpu_metrics_timer_needed = false;
+			spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		}
 		return;
 	}
 
