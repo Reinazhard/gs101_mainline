@@ -1233,7 +1233,8 @@ int kbase_jd_submit(struct kbase_context *kctx, void __user *user_addr, u32 nr_a
 				/* We're being killed so the result code
 				 * doesn't really matter
 				 */
-				return 0;
+				err = 0;
+				break;
 			}
 			rt_mutex_lock(&jctx->lock);
 		}
@@ -1250,7 +1251,8 @@ int kbase_jd_submit(struct kbase_context *kctx, void __user *user_addr, u32 nr_a
 			dev_dbg(kbdev->dev, "Fatal signal pending for kctx %d_%d", kctx->tgid,
 				kctx->id);
 			/* We're being killed so the result code doesn't really matter  */
-			return 0;
+			err = 0;
+			break;
 		}
 	}
 
