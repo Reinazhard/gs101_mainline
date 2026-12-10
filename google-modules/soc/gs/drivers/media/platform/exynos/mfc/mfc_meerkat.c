@@ -13,6 +13,7 @@
 
 #include "mfc_core_meerkat.h"
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 static void __mfc_dump_trace_longterm(struct mfc_dev *dev)
 {
 	int i, cnt, trace_cnt;
@@ -26,6 +27,9 @@ static void __mfc_dump_trace_longterm(struct mfc_dev *dev)
 				dev->mfc_trace_longterm[cnt].time, dev->mfc_trace_longterm[cnt].str);
 	}
 }
+#else
+static inline void __mfc_dump_trace_longterm(struct mfc_dev *dev) { }
+#endif
 
 static void __mfc_dump_info_context(struct mfc_dev *dev)
 {

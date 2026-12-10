@@ -58,9 +58,11 @@
 #define MFC_ENC_OTF_NAME		"s5p-mfc-enc-otf"
 #define MFC_ENC_OTF_DRM_NAME		"s5p-mfc-enc-otf-secure"
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 struct _mfc_trace g_mfc_trace[MFC_TRACE_COUNT_MAX];
 struct _mfc_trace g_mfc_trace_rm[MFC_TRACE_COUNT_MAX];
 struct _mfc_trace g_mfc_trace_longterm[MFC_TRACE_COUNT_MAX];
+#endif
 struct mfc_dev *g_mfc_dev;
 
 #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
@@ -1111,11 +1113,13 @@ static int mfc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_res_mem;
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 	atomic_set(&dev->trace_ref, 0);
 	atomic_set(&dev->trace_ref_longterm, 0);
 	dev->mfc_trace = g_mfc_trace;
 	dev->mfc_trace_rm = g_mfc_trace_rm;
 	dev->mfc_trace_longterm = g_mfc_trace_longterm;
+#endif
 
 	dma_set_mask(&pdev->dev, DMA_BIT_MASK(36));
 

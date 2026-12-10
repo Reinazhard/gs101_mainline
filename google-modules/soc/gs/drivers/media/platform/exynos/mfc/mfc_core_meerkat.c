@@ -158,7 +158,7 @@ static void __mfc_merge_errorinfo_data(struct mfc_core *core, bool px_fault)
 {
 	char *errorinfo;
 	int i, idx = 0;
-	int trace_cnt, ret, cnt;
+	int ret;
 
 	errorinfo = core->logging_data->errorinfo;
 
@@ -215,19 +215,26 @@ static void __mfc_merge_errorinfo_data(struct mfc_core *core, bool px_fault)
 	ret = snprintf(errorinfo + idx, 3, "/");
 	idx += ret;
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 	/* last processing is first printed */
-	trace_cnt = atomic_read(&core->trace_ref_log);
-	for (i = 0; i < MFC_TRACE_LOG_COUNT_PRINT; i++) {
-		if (idx >= (MFC_LOGGING_DATA_SIZE - MFC_TRACE_LOG_STR_LEN)) {
-			dev_err(core->device, "logging data size exceed: %d\n", idx);
-			break;
+	{
+		int trace_cnt = atomic_read(&core->trace_ref_log);
+		int cnt;
+
+		for (i = 0; i < MFC_TRACE_LOG_COUNT_PRINT; i++) {
+			if (idx >= (MFC_LOGGING_DATA_SIZE - MFC_TRACE_LOG_STR_LEN)) {
+				dev_err(core->device, "logging data size exceed: %d\n", idx);
+				break;
+			}
+			cnt = ((trace_cnt + MFC_TRACE_LOG_COUNT_MAX) - i) %
+			      MFC_TRACE_LOG_COUNT_MAX;
+			ret = snprintf(errorinfo + idx, MFC_TRACE_LOG_STR_LEN, "%llu:%s ",
+				       core->mfc_trace_logging[cnt].time,
+				       core->mfc_trace_logging[cnt].str);
+			idx += ret;
 		}
-		cnt = ((trace_cnt + MFC_TRACE_LOG_COUNT_MAX) - i) % MFC_TRACE_LOG_COUNT_MAX;
-		ret = snprintf(errorinfo + idx, MFC_TRACE_LOG_STR_LEN, "%llu:%s ",
-				core->mfc_trace_logging[cnt].time,
-				core->mfc_trace_logging[cnt].str);
-		idx += ret;
 	}
+#endif
 
 	dev_err(core->device, "%s\n", errorinfo);
 
@@ -435,6 +442,7 @@ void __mfc_core_dump_state(struct mfc_core *core, int curr_ctx)
 					&core->core_ctx[i]->dst_buf_queue));
 }
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 static void __mfc_dump_trace(struct mfc_core *core)
 {
 	struct mfc_dev *dev = core->dev;
@@ -449,6 +457,9 @@ static void __mfc_dump_trace(struct mfc_core *core)
 				dev->mfc_trace[cnt].time, dev->mfc_trace[cnt].str);
 	}
 }
+#else
+static inline void __mfc_dump_trace(struct mfc_core *core) { }
+#endif
 
 void __mfc_dump_nal_q_buffer_info(struct mfc_core *core, int curr_ctx)
 {
@@ -778,6 +789,7 @@ static int __mfc_store_dump_state(struct mfc_core *core, int idx)
 	return idx;
 }
 
+#ifdef CONFIG_EXYNOS_MFC_TRACE
 static int __mfc_store_dump_trace(struct mfc_core *core, int idx)
 {
 	struct mfc_dev *dev = core->dev;
@@ -795,6 +807,12 @@ static int __mfc_store_dump_trace(struct mfc_core *core, int idx)
 
 	return idx;
 }
+#else
+static inline int __mfc_store_dump_trace(struct mfc_core *core, int idx)
+{
+	return idx;
+}
+#endif
 
 static void __mfc_store_dump_hex_line(char *buf, int *idx, int off,
 					const u8 *chunk, int linelen)
