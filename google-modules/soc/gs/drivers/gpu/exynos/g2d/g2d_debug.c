@@ -22,6 +22,7 @@
 
 unsigned int g2d_debug;
 
+#ifdef CONFIG_DEBUG_FS
 #define G2D_MAX_STAMP_ID 1024
 #define G2D_STAMP_CLAMP_ID(id) ((id) & (G2D_MAX_STAMP_ID - 1))
 
@@ -254,6 +255,15 @@ void g2d_destroy_debug(struct g2d_device *g2d_dev)
 {
 	debugfs_remove_recursive(g2d_dev->debug_root);
 }
+#else
+void g2d_init_debug(struct g2d_device *g2d_dev)
+{
+}
+
+void g2d_destroy_debug(struct g2d_device *g2d_dev)
+{
+}
+#endif
 
 static struct regs_info g2d_reg_info_common[] = {
 	/* Start, Size, Name */
@@ -514,6 +524,9 @@ static void g2d_frame_state(struct g2d_task *task, u32 stampid, s32 val)
 {
 	char trace_name[32];
 
+	if (!trace_tracing_mark_write_enabled())
+		return;
+
 	switch (stampid) {
 	case G2D_STAMP_STATE_TASK_RESOURCE:
 		if (val) {
@@ -549,12 +562,11 @@ static inline int g2d_blending_end(int32_t index)
 }
 #endif
 
-void g2d_stamp_task(struct g2d_task *task, u32 stampid, u64 val)
+static void g2d_record_stamp(struct g2d_task *task, u32 stampid, u64 val)
 {
+#ifdef CONFIG_DEBUG_FS
 	int idx = G2D_STAMP_CLAMP_ID(atomic_inc_return(&g2d_stamp_id));
 	struct g2d_stamp *stamp = &g2d_stamp_list[idx];
-
-	g2d_frame_state(task, stampid, val);
 
 	if (task) {
 		stamp->state = task->state;
@@ -581,6 +593,17 @@ void g2d_stamp_task(struct g2d_task *task, u32 stampid, u64 val)
 		}
 	}
 
+	stamp->time = ktime_get();
+	stamp->stamp = stampid;
+	stamp->cpu = raw_smp_processor_id();
+#endif
+}
+
+void g2d_stamp_task(struct g2d_task *task, u32 stampid, u64 val)
+{
+	g2d_frame_state(task, stampid, val);
+	g2d_record_stamp(task, stampid, val);
+
 	if (stampid == G2D_STAMP_STATE_DONE) {
 		struct g2d_device *g2d_dev = task->g2d_dev;
 
@@ -588,14 +611,10 @@ void g2d_stamp_task(struct g2d_task *task, u32 stampid, u64 val)
 			g2d_dump_info(g2d_dev, task);
 
 		g2d_info("Task %2d consumed %10lu us (int %lu mif %lu)\n",
-			 stamp->job_id, (unsigned long)val,
+			 g2d_task_id(task), (unsigned long)val,
 			 g2d_get_current_freq(g2d_dev->dvfs_int),
 			 g2d_get_current_freq(g2d_dev->dvfs_mif));
 	}
-
-	stamp->time = ktime_get();
-	stamp->stamp = stampid;
-	stamp->cpu = raw_smp_processor_id();
 
 	/* LLWFD latency measure */
 	/* media/exynos_tsmux.h includes below functions */
