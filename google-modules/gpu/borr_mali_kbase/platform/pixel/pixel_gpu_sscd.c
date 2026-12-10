@@ -187,7 +187,8 @@ static void get_ktrace(struct kbase_device *kbdev,
 	ktrace->meta.version_major = KBASE_KTRACE_VERSION_MAJOR;
 	ktrace->meta.version_minor = KBASE_KTRACE_VERSION_MINOR;
 
-	entries_copied = kbasep_ktrace_copy(kbdev, seg->addr, KBASE_KTRACE_SIZE);
+	entries_copied = kbasep_ktrace_copy(kbdev, ktrace->trace_log,
+					     KBASE_KTRACE_SIZE);
 	if (entries_copied != KBASE_KTRACE_SIZE)
 		dev_warn(kbdev->dev, "only copied %i of %i ktrace entries",
 			entries_copied, KBASE_KTRACE_SIZE);
@@ -460,9 +461,9 @@ static void get_and_init_fw_core_dump(struct kbase_device *kbdev, struct sscd_se
 	size_t size;
 	size_t write_size;
 
-	if (core_dump_size == -1)
-	{
+	if (core_dump_size == (size_t)-1) {
 		dev_err(kbdev->dev, "pixel: failed to get firmware core dump size");
+		return;
 	}
 
 	seg->size = sizeof(struct pixel_fw_core_dump) + core_dump_size;
@@ -524,10 +525,17 @@ static void get_and_init_fw_core_dump(struct kbase_device *kbdev, struct sscd_se
 }
 static void get_rail_state_log(struct kbase_device *kbdev, struct sscd_segment *seg)
 {
-	lockdep_assert_held(&((struct pixel_context*)kbdev->platform_context)->pm.lock);
+	void *log_buf;
+	unsigned int log_size;
 
-	seg->addr = gpu_pm_get_rail_state_log(kbdev);
-	seg->size = gpu_pm_get_rail_state_log_size(kbdev);
+	lockdep_assert_held(&((struct pixel_context *)kbdev->platform_context)->pm.lock);
+
+	log_buf = gpu_pm_get_rail_state_log(kbdev);
+	log_size = gpu_pm_get_rail_state_log_size(kbdev);
+	if (log_buf && log_size) {
+		seg->addr = kmemdup(log_buf, log_size, GFP_KERNEL);
+		seg->size = seg->addr ? log_size : 0;
+	}
 }
 
 static void get_pdc_state(struct kbase_device *kbdev, struct pixel_gpu_pdc_status *pdc_status,
@@ -592,6 +600,7 @@ static void segments_term(struct kbase_device *kbdev, struct sscd_segment* segme
 	kfree(segments[KTRACE].addr);
 	kfree(segments[CONTEXTS].addr);
 	vfree(segments[FW_CORE_DUMP].addr);
+	kfree(segments[POWER_RAIL_LOG].addr);
 	vfree(segments[KCTX_INFO].addr);
 	/* Null out the pointers */
 	memset(segments, 0, sizeof(struct sscd_segment) * NUM_SEGMENTS);
@@ -674,16 +683,13 @@ void gpu_sscd_dump(struct kbase_device *kbdev, const char* reason)
 	else
 		dev_warn(kbdev->dev, "pixel: sscd: skipping FW core");
 
-	/* Acquire the pm lock to prevent modifications to the rail state log */
+	/* Acquire the pm lock to snapshot the rail state log */
 	mutex_lock(&pc->pm.lock);
-
 	get_rail_state_log(kbdev, &segs[POWER_RAIL_LOG]);
+	mutex_unlock(&pc->pm.lock);
 
 	/* Report the core dump and generate an ELF header for it */
 	pdata->sscd_report(&sscd_dev, segs, NUM_SEGMENTS, SSCD_FLAGS_ELFARM64HDR, reason);
-
-	/* Must be held until the dump completes, as the log is referenced rather than copied */
-	mutex_unlock(&pc->pm.lock);
 
 	segments_term(kbdev, segs);
 }
