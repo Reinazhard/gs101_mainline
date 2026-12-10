@@ -19,19 +19,21 @@
 void __mfc_meminfo_add_buf(struct mfc_ctx *ctx, struct mfc_buf_queue *queue, struct vb2_buffer *vb)
 {
 	struct mfc_buf *buf = vb_to_mfc_buf(vb);
-	struct mfc_mem *mfc_mem = NULL;
+	struct mfc_mem *mfc_mem = NULL, *cur;
 	unsigned long flags;
 	int found = 0, plane;
 
 	spin_lock_irqsave(&ctx->meminfo_queue_lock, flags);
-	list_for_each_entry(mfc_mem, &queue->head, list) {
-		if (mfc_mem->addr == buf->addr[0][0])
+	list_for_each_entry(cur, &queue->head, list) {
+		if (cur->addr == buf->addr[0][0]) {
 			found = 1;
+			break;
+		}
 	}
 	spin_unlock_irqrestore(&ctx->meminfo_queue_lock, flags);
 
 	if (!found) {
-		mfc_mem = kzalloc(sizeof(struct mfc_mem), GFP_KERNEL);
+		mfc_mem = kzalloc_obj(*mfc_mem, GFP_KERNEL);
 		if (!mfc_mem)
 			return;
 
@@ -43,9 +45,20 @@ void __mfc_meminfo_add_buf(struct mfc_ctx *ctx, struct mfc_buf_queue *queue, str
 		}
 
 		spin_lock_irqsave(&ctx->meminfo_queue_lock, flags);
-		list_add_tail(&mfc_mem->list, &queue->head);
-		queue->count++;
+		list_for_each_entry(cur, &queue->head, list) {
+			if (cur->addr == mfc_mem->addr) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found) {
+			list_add_tail(&mfc_mem->list, &queue->head);
+			queue->count++;
+		}
 		spin_unlock_irqrestore(&ctx->meminfo_queue_lock, flags);
+
+		if (found)
+			kfree(mfc_mem);
 	}
 }
 
@@ -143,118 +156,3 @@ int mfc_meminfo_get_dev(struct mfc_dev *dev)
 
 	return ++num;
 }
-
-int __mfc_meminfo_get_dpb(struct mfc_ctx *ctx, int num)
-{
-	struct mfc_dec *dec = ctx->dec_priv;
-	int i, cnt = 0;
-	size_t size = 0, total = 0;
-
-	mutex_lock(&dec->dpb_mutex);
-	for (i = 0; i < MFC_MAX_DPBS; i++) {
-		if (dec->dpb[i].mapcnt) {
-			cnt++;
-			total+= dec->dpb[i].size;
-			if (size == 0)
-				size = dec->dpb[i].size;
-			mfc_debug(3, "dpb size [%d] %zu (%zx) / %zu\n",
-					i, size, size, total);
-		}
-	}
-	mutex_unlock(&dec->dpb_mutex);
-
-	num++;
-	ctx->meminfo[num].type = MFC_MEMINFO_OUTPUT;
-	ctx->meminfo[num].name = "output";
-	ctx->meminfo[num].count = cnt;
-	ctx->meminfo[num].size = size;
-	ctx->meminfo[num].total = total;
-
-	return num;
-}
-
-#if 0
-int mfc_meminfo_get_ctx(struct mfc_ctx *ctx)
-{
-	struct mfc_mem *mfc_mem = NULL;
-	unsigned long flags;
-	int num = 0, i;
-
-	ctx->meminfo[num].type = MFC_MEMINFO_INTERNAL;
-	ctx->meminfo[num].name = "instance buf";
-	ctx->meminfo[num].count = 1;
-	ctx->meminfo[num].size = ctx->instance_ctx_buf.size;
-	ctx->meminfo[num].total = ctx->instance_ctx_buf.size;
-
-	++num;
-	ctx->meminfo[num].type = MFC_MEMINFO_INTERNAL;
-	ctx->meminfo[num].name = "codec buf";
-	ctx->meminfo[num].count = 1;
-	ctx->meminfo[num].size = ctx->codec_buf.size;
-	ctx->meminfo[num].total = ctx->codec_buf.size;
-
-	if (ctx->type == MFCINST_ENCODER) {
-		++num;
-		ctx->meminfo[num].type = MFC_MEMINFO_INTERNAL;
-		ctx->meminfo[num].name = "roi buf";
-		ctx->meminfo[num].count = MFC_MAX_EXTRA_BUF;
-		ctx->meminfo[num].size = ctx->enc_priv->roi_buf[0].size;
-		ctx->meminfo[num].total =
-			ctx->enc_priv->roi_buf[0].size * MFC_MAX_EXTRA_BUF;
-	}
-
-
-	/* get input buffer info */
-	spin_lock_irqsave(&ctx->meminfo_queue_lock, flags);
-	mfc_mem = list_entry(ctx->meminfo_inbuf_q.head.next, struct mfc_mem, list);
-	spin_unlock_irqrestore(&ctx->meminfo_queue_lock, flags);
-	if (mfc_mem != NULL) {
-		++num;
-		ctx->meminfo[num].type = MFC_MEMINFO_INPUT;
-		ctx->meminfo[num].name = "input";
-		ctx->meminfo[num].count = ctx->meminfo_inbuf_q.count;
-		ctx->meminfo[num].size = mfc_mem->size;
-		ctx->meminfo[num].total =
-			mfc_mem->size * ctx->meminfo_inbuf_q.count;
-	} else {
-		mfc_ctx_err("list_entry is NULL\n");
-	}
-
-	/* get output buffer info */
-	if (ctx->type == MFCINST_DECODER) {
-		num = __mfc_meminfo_get_dpb(ctx, num);
-	} else {
-		spin_lock_irqsave(&ctx->meminfo_queue_lock, flags);
-		mfc_mem = list_entry(ctx->meminfo_outbuf_q.head.next, struct mfc_mem, list);
-		spin_unlock_irqrestore(&ctx->meminfo_queue_lock, flags);
-		if (mfc_mem != 0) {
-			++num;
-			ctx->meminfo[num].type = MFC_MEMINFO_OUTPUT;
-			ctx->meminfo[num].name = "output";
-			ctx->meminfo[num].count = ctx->meminfo_outbuf_q.count;
-			ctx->meminfo[num].size = mfc_mem->size;
-			ctx->meminfo[num].total =
-				mfc_mem->size * ctx->meminfo_outbuf_q.count;
-		}
-	}
-
-	/* clear meminfo summary size */
-	for (i = 0; i <= MFC_MEMINFO_CTX_MAX; i++)
-		ctx->meminfo_size[i] = 0;
-
-	/* update meminfo summary size */
-	for (i = 0; i <= num; i++) {
-		ctx->meminfo_size[MFC_MEMINFO_CTX_ALL] += ctx->meminfo[i].total;
-		ctx->meminfo_size[MFC_MEMINFO_CTX_MAX] += ctx->meminfo[i].total;
-		ctx->meminfo_size[ctx->meminfo[i].type] += ctx->meminfo[i].total;
-
-		if (ctx->meminfo[i].type == MFC_MEMINFO_OUTPUT && ctx->type == MFCINST_DECODER) {
-			ctx->meminfo_size[MFC_MEMINFO_CTX_MAX] -= ctx->meminfo[i].total;
-			ctx->meminfo_size[MFC_MEMINFO_CTX_MAX] +=
-				(ctx->dpb_count + MFC_NUM_EXTRA_DPB) * ctx->meminfo[i].size;
-		}
-	}
-
-	return ++num;
-}
-#endif
