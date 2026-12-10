@@ -43,10 +43,8 @@ static int kbase_as_fault_read(struct seq_file *sfile, void *data)
 	list_for_each(entry, kbdev_list) {
 		kbdev = list_entry(entry, struct kbase_device, entry);
 
-		if (kbdev->debugfs_as_read_bitmap & (1ULL << as_no)) {
-			/* don't show this one again until another fault occors */
-			kbdev->debugfs_as_read_bitmap &= ~(1ULL << as_no);
-
+		if (as_no < (uintptr_t)kbdev->nr_hw_address_spaces && as_no < BITS_PER_LONG &&
+		    test_and_clear_bit(as_no, &kbdev->debugfs_as_read_bitmap)) {
 			/* output the last page fault addr */
 			seq_printf(sfile, "%llu\n", (u64)kbdev->as[as_no].pf_data.addr);
 		}
@@ -84,7 +82,7 @@ void kbase_as_fault_debugfs_init(struct kbase_device *kbdev)
 	char as_name[64];
 	struct dentry *debugfs_directory;
 
-	kbdev->debugfs_as_read_bitmap = 0ULL;
+	kbdev->debugfs_as_read_bitmap = 0UL;
 
 	KBASE_DEBUG_ASSERT(kbdev->nr_hw_address_spaces);
 	KBASE_DEBUG_ASSERT(sizeof(kbdev->as[0].pf_data.addr) == sizeof(u64));

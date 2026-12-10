@@ -238,10 +238,11 @@ void kbasep_ktrace_dump(struct kbase_device *kbdev)
 	end = kbdev->ktrace.next_in;
 	distance = ktrace_buffer_distance(start, end);
 	for (i = 0; i < distance; ++i) {
-		struct kbase_ktrace_msg *trace_msg = &kbdev->ktrace.rbuf[end];
+		struct kbase_ktrace_msg *trace_msg = &kbdev->ktrace.rbuf[start];
+
 		kbasep_ktrace_dump_msg(kbdev, trace_msg);
 
-		end = (end + 1) & KBASE_KTRACE_MASK;
+		start = (start + 1) & KBASE_KTRACE_MASK;
 	}
 	dev_err(kbdev->dev, "TRACE_END: (%i entries)", i);
 
@@ -260,9 +261,10 @@ u32 kbasep_ktrace_copy(struct kbase_device* kbdev, struct kbase_ktrace_msg* msgs
 	lockdep_assert_held(&kbdev->ktrace.lock);
 
 	for (i = 0; i < distance; ++i) {
-		struct kbase_ktrace_msg *trace_msg = &kbdev->ktrace.rbuf[end];
+		struct kbase_ktrace_msg *trace_msg = &kbdev->ktrace.rbuf[start];
+
 		memcpy(&msgs[i], trace_msg, sizeof(struct kbase_ktrace_msg));
-		end = (end + 1) & KBASE_KTRACE_MASK;
+		start = (start + 1) & KBASE_KTRACE_MASK;
 	}
 
 	return i;

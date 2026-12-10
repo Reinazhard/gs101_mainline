@@ -41,7 +41,8 @@ static inline void kbase_as_fault_debugfs_new(struct kbase_device *kbdev, unsign
 {
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 #ifdef CONFIG_MALI_DEBUG
-	kbdev->debugfs_as_read_bitmap |= (1ULL << as_no);
+	if (as_no < BITS_PER_LONG)
+		set_bit(as_no, &kbdev->debugfs_as_read_bitmap);
 #else
 	CSTD_UNUSED(kbdev);
 	CSTD_UNUSED(as_no);

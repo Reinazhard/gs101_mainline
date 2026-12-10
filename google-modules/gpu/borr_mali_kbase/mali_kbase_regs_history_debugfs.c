@@ -153,6 +153,9 @@ static int regs_history_size_set(void *data, u64 val)
 {
 	struct kbase_io_history *const h = data;
 
+	if (val > U16_MAX)
+		return -EINVAL;
+
 	return kbase_io_history_resize(h, (u16)val);
 }
 

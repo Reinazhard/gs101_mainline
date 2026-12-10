@@ -21,7 +21,7 @@
 menuconfig MALI_KUTF
 	bool "Build Mali Kernel Unit Test Framework modules"
 	depends on MALI_MIDGARD && MALI_DEBUG
-	default y if MALI_DEBUG
+	default n
 	help
 	  This option will build the Mali testing framework modules.
 
