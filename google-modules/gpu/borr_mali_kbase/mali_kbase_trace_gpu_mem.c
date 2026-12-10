@@ -174,20 +174,29 @@ void kbase_remove_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy
 
 	WARN_ON(dev_mapping_removed && !prcs_mapping_removed);
 
-	spin_lock(&kbdev->gpu_mem_usage_lock);
-	if (dev_mapping_removed) {
-		kbdev->total_gpu_pages -= alloc->nents;
+	if (dev_mapping_removed)
 		kbdev->dma_buf_pages -= alloc->nents;
-	}
 
-	if (prcs_mapping_removed) {
-		kctx->kprcs->total_gpu_pages -= alloc->nents;
+	if (prcs_mapping_removed)
 		kctx->kprcs->dma_buf_pages -= alloc->nents;
-	}
 
-	if (dev_mapping_removed || prcs_mapping_removed)
+#if IS_ENABLED(CONFIG_TRACE_GPU_MEM)
+	if ((dev_mapping_removed || prcs_mapping_removed) && trace_gpu_mem_total_enabled()) {
+		spin_lock(&kbdev->gpu_mem_usage_lock);
+		if (dev_mapping_removed)
+			atomic_long_sub(alloc->nents, &kbdev->total_gpu_pages);
+		if (prcs_mapping_removed)
+			atomic_long_sub(alloc->nents, &kctx->kprcs->total_gpu_pages);
 		kbase_trace_gpu_mem_usage(kbdev, kctx);
-	spin_unlock(&kbdev->gpu_mem_usage_lock);
+		spin_unlock(&kbdev->gpu_mem_usage_lock);
+		mutex_unlock(&kbdev->dma_buf_lock);
+		return;
+	}
+#endif
+	if (dev_mapping_removed)
+		atomic_long_sub(alloc->nents, &kbdev->total_gpu_pages);
+	if (prcs_mapping_removed)
+		atomic_long_sub(alloc->nents, &kctx->kprcs->total_gpu_pages);
 
 	mutex_unlock(&kbdev->dma_buf_lock);
 }
@@ -208,20 +217,29 @@ void kbase_add_dma_buf_usage(struct kbase_context *kctx, struct kbase_mem_phy_al
 
 	WARN_ON(unique_dev_dmabuf && !unique_prcs_dmabuf);
 
-	spin_lock(&kbdev->gpu_mem_usage_lock);
-	if (unique_dev_dmabuf) {
-		kbdev->total_gpu_pages += alloc->nents;
+	if (unique_dev_dmabuf)
 		kbdev->dma_buf_pages += alloc->nents;
-	}
 
-	if (unique_prcs_dmabuf) {
-		kctx->kprcs->total_gpu_pages += alloc->nents;
+	if (unique_prcs_dmabuf)
 		kctx->kprcs->dma_buf_pages += alloc->nents;
-	}
 
-	if (unique_prcs_dmabuf || unique_dev_dmabuf)
+#if IS_ENABLED(CONFIG_TRACE_GPU_MEM)
+	if ((unique_prcs_dmabuf || unique_dev_dmabuf) && trace_gpu_mem_total_enabled()) {
+		spin_lock(&kbdev->gpu_mem_usage_lock);
+		if (unique_dev_dmabuf)
+			atomic_long_add(alloc->nents, &kbdev->total_gpu_pages);
+		if (unique_prcs_dmabuf)
+			atomic_long_add(alloc->nents, &kctx->kprcs->total_gpu_pages);
 		kbase_trace_gpu_mem_usage(kbdev, kctx);
-	spin_unlock(&kbdev->gpu_mem_usage_lock);
+		spin_unlock(&kbdev->gpu_mem_usage_lock);
+		mutex_unlock(&kbdev->dma_buf_lock);
+		return;
+	}
+#endif
+	if (unique_dev_dmabuf)
+		atomic_long_add(alloc->nents, &kbdev->total_gpu_pages);
+	if (unique_prcs_dmabuf)
+		atomic_long_add(alloc->nents, &kctx->kprcs->total_gpu_pages);
 
 	mutex_unlock(&kbdev->dma_buf_lock);
 }

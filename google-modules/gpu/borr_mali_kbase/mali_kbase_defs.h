@@ -739,7 +739,7 @@ struct kbase_devfreq_queue_info {
  */
 struct kbase_process {
 	pid_t tgid;
-	size_t total_gpu_pages;
+	atomic_long_t total_gpu_pages;
 	size_t dma_buf_pages;
 	struct list_head kctx_list;
 
@@ -1414,7 +1414,7 @@ struct kbase_device {
 	struct rb_root process_root;
 	struct rb_root dma_buf_root;
 
-	size_t total_gpu_pages;
+	atomic_long_t total_gpu_pages;
 	size_t dma_buf_pages;
 	struct mutex dma_buf_lock;
 	spinlock_t gpu_mem_usage_lock;

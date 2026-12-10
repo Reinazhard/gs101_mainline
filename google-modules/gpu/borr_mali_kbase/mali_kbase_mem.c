@@ -240,7 +240,7 @@ int kbase_mem_init(struct kbase_device *kbdev)
 						 KBASE_MEM_POOL_MAX_SIZE_KCTX);
 
 	spin_lock_init(&kbdev->gpu_mem_usage_lock);
-	kbdev->total_gpu_pages = 0;
+	atomic_long_set(&kbdev->total_gpu_pages, 0);
 	kbdev->dma_buf_pages = 0;
 	kbdev->process_root = RB_ROOT;
 	kbdev->dma_buf_root = RB_ROOT;
@@ -326,7 +326,7 @@ void kbase_mem_term(struct kbase_device *kbdev)
 	kmem_cache_destroy(kbdev->va_region_slab);
 	kbdev->va_region_slab = NULL;
 
-	WARN_ON(kbdev->total_gpu_pages);
+	WARN_ON(atomic_long_read(&kbdev->total_gpu_pages));
 	WARN_ON(!RB_EMPTY_ROOT(&kbdev->process_root));
 	WARN_ON(!RB_EMPTY_ROOT(&kbdev->dma_buf_root));
 	mutex_destroy(&kbdev->dma_buf_lock);

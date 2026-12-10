@@ -57,7 +57,7 @@ static ssize_t total_gpu_mem_show(struct kobject *kobj, struct kobj_attribute *a
 		return 0;
 
 	return sysfs_emit(buf, "%lu\n",
-			(unsigned long) kprcs->total_gpu_pages << PAGE_SHIFT);
+			(unsigned long)atomic_long_read(&kprcs->total_gpu_pages) << PAGE_SHIFT);
 }
 static struct kobj_attribute total_gpu_mem_attr = __ATTR_RO(total_gpu_mem);
 
@@ -150,7 +150,7 @@ static int kbase_insert_kctx_to_process(struct kbase_context *kctx)
 		kprcs->tgid = tgid;
 		INIT_LIST_HEAD(&kprcs->kctx_list);
 		kprcs->dma_buf_root = RB_ROOT;
-		kprcs->total_gpu_pages = 0;
+		atomic_long_set(&kprcs->total_gpu_pages, 0);
 		kprcs->dma_buf_pages = 0;
 		WARN_ON(kobject_init_and_add(
 					&kprcs->kobj, &kprcs_ktype,
@@ -323,9 +323,7 @@ static void kbase_remove_kctx_from_process(struct kbase_context *kctx)
 		/* Add checks, so that the terminating process Should not
 		 * hold any gpu_memory.
 		 */
-		spin_lock(&kctx->kbdev->gpu_mem_usage_lock);
-		WARN_ON(kprcs->total_gpu_pages);
-		spin_unlock(&kctx->kbdev->gpu_mem_usage_lock);
+		WARN_ON(atomic_long_read(&kprcs->total_gpu_pages));
 		WARN_ON(!RB_EMPTY_ROOT(&kprcs->dma_buf_root));
 		kobject_del(&kprcs->kobj);
 		kobject_put(&kprcs->kobj);

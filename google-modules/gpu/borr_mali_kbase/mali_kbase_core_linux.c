@@ -6005,7 +6005,7 @@ static ssize_t total_gpu_mem_show(
 		return -ENODEV;
 
 	return sysfs_emit(buf, "%lu\n",
-		(unsigned long) kbdev->total_gpu_pages << PAGE_SHIFT);
+		(unsigned long)atomic_long_read(&kbdev->total_gpu_pages) << PAGE_SHIFT);
 }
 static DEVICE_ATTR_RO(total_gpu_mem);
 
