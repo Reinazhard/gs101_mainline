@@ -125,6 +125,7 @@ struct tipc_virtio_dev {
 	struct kref refcount;
 	struct mutex lock; /* protects access to this device */
 	struct virtio_device *vdev;
+	struct device *trusty_dev;
 	struct virtqueue *rxvq;
 	struct virtqueue *txvq;
 	unsigned int msg_buf_cnt;
@@ -240,10 +241,10 @@ static struct tipc_msg_buf *vds_alloc_msg_buf(struct tipc_virtio_dev *vds,
 		goto err_alloc;
 
 	sg_init_one(&mb->sg, mb->buf_va, sz);
-	ret = trusty_share_memory_compat(vds->vdev->dev.parent->parent,
+	ret = trusty_share_memory_compat(vds->trusty_dev,
 					 &mb->buf_id, &mb->sg, 1, pgprot);
 	if (ret) {
-		dev_err(&vds->vdev->dev, "trusty_share_memory failed: %d\n",
+		dev_err(vds->trusty_dev, "trusty_share_memory failed: %d\n",
 			ret);
 		goto err_share;
 	}
@@ -265,10 +266,10 @@ static void vds_free_msg_buf(struct tipc_virtio_dev *vds,
 {
 	int ret;
 
-	ret = trusty_reclaim_memory(vds->vdev->dev.parent->parent, mb->buf_id,
+	ret = trusty_reclaim_memory(vds->trusty_dev, mb->buf_id,
 				    &mb->sg, 1);
 	if (WARN_ON(ret)) {
-		dev_err(&vds->vdev->dev,
+		dev_err(vds->trusty_dev,
 			"trusty_revoke_memory failed: %d txbuf %lld\n",
 			ret, mb->buf_id);
 
@@ -318,6 +319,7 @@ static void _free_vds(struct kref *kref)
 	 * function.
 	 */
 	WARN_ON(!RB_EMPTY_ROOT(&vds->shared_handles));
+	put_device(vds->trusty_dev);
 	kfree(vds);
 }
 
@@ -380,10 +382,19 @@ static struct tipc_msg_buf *_vds_get_txbuf(struct tipc_virtio_dev *vds)
 
 static void vds_put_txbuf(struct tipc_virtio_dev *vds, struct tipc_msg_buf *mb)
 {
+	bool free_now = false;
+
 	mutex_lock(&vds->lock);
-	_put_txbuf_locked(vds, mb);
-	wake_up_interruptible(&vds->sendq);
+	if (vds->state == VDS_DEAD) {
+		free_now = true;
+	} else {
+		_put_txbuf_locked(vds, mb);
+		wake_up_interruptible(&vds->sendq);
+	}
 	mutex_unlock(&vds->lock);
+
+	if (free_now)
+		vds_free_msg_buf(vds, mb);
 }
 
 static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
@@ -399,6 +410,10 @@ static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
 		timeout = msecs_to_jiffies(timeout);
 		add_wait_queue(&vds->sendq, &wait);
 		for (;;) {
+			mb = _vds_get_txbuf(vds);
+			if (PTR_ERR(mb) != -EAGAIN)
+				break;
+
 			timeout = wait_woken(&wait, TASK_INTERRUPTIBLE,
 					     timeout);
 			if (!timeout) {
@@ -410,10 +425,6 @@ static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
 				mb = ERR_PTR(-ERESTARTSYS);
 				break;
 			}
-
-			mb = _vds_get_txbuf(vds);
-			if (PTR_ERR(mb) != -EAGAIN)
-				break;
 		}
 		remove_wait_queue(&vds->sendq, &wait);
 	}
@@ -436,7 +447,6 @@ static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
 {
 	int err;
 	struct scatterlist sg;
-	bool need_notify = false;
 
 	mutex_lock(&vds->lock);
 	if (vds->state == VDS_ONLINE) {
@@ -444,14 +454,12 @@ static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
 		sg_dma_address(&sg) = mb->buf_id;
 		sg_dma_len(&sg) = mb->wpos;
 		err = virtqueue_add_outbuf_premapped(vds->txvq, &sg, 1, mb, GFP_KERNEL);
-		need_notify = virtqueue_kick_prepare(vds->txvq);
+		if (!err && virtqueue_kick_prepare(vds->txvq))
+			virtqueue_notify(vds->txvq);
 	} else {
 		err = -ENODEV;
 	}
 	mutex_unlock(&vds->lock);
-
-	if (need_notify)
-		virtqueue_notify(vds->txvq);
 
 	return err;
 }
@@ -568,6 +576,7 @@ static int tipc_shared_handle_new(struct tipc_shared_handle **shared_handle,
 	if (!out)
 		return -ENOMEM;
 
+	RB_CLEAR_NODE(&out->node);
 	out->vds = vds;
 	*shared_handle = out;
 
@@ -577,7 +586,7 @@ static int tipc_shared_handle_new(struct tipc_shared_handle **shared_handle,
 static struct device *tipc_shared_handle_dev(struct tipc_shared_handle
 					     *shared_handle)
 {
-	return shared_handle->vds->vdev->dev.parent->parent;
+	return shared_handle->vds->trusty_dev;
 }
 
 static bool is_same_memory_region(struct tipc_shared_handle *h1,
@@ -654,6 +663,7 @@ static struct tipc_shared_handle *tipc_shared_handle_take(struct tipc_virtio_dev
 			rb_entry(node, struct tipc_shared_handle, node);
 		if (obj_id == handle->tipc.obj_id) {
 			rb_erase(node, &vds->shared_handles);
+			RB_CLEAR_NODE(node);
 			out = handle;
 			break;
 		} else if (obj_id < handle->tipc.obj_id) {
@@ -666,6 +676,18 @@ static struct tipc_shared_handle *tipc_shared_handle_take(struct tipc_virtio_dev
 	mutex_unlock(&vds->shared_handles_lock);
 
 	return out;
+}
+
+static void tipc_shared_handle_remove(struct tipc_shared_handle *shared_handle)
+{
+	struct tipc_virtio_dev *vds = shared_handle->vds;
+
+	mutex_lock(&vds->shared_handles_lock);
+	if (!RB_EMPTY_NODE(&shared_handle->node)) {
+		rb_erase(&shared_handle->node, &vds->shared_handles);
+		RB_CLEAR_NODE(&shared_handle->node);
+	}
+	mutex_unlock(&vds->shared_handles_lock);
 }
 
 static int tipc_shared_handle_drop(struct tipc_shared_handle *shared_handle)
@@ -785,7 +807,7 @@ int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		err = vds_queue_txbuf(chan->vds, mb);
 		if (err) {
 			/* this should never happen */
-			dev_err(&chan->vds->vdev->dev,
+			dev_err(chan->vds->trusty_dev,
 				"%s: failed to queue tx buffer (%d)\n",
 			       __func__, err);
 		}
@@ -799,7 +821,7 @@ int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 		break;
 	default:
 		err = -EBADFD;
-		dev_err(&chan->vds->vdev->dev,
+		dev_err(chan->vds->trusty_dev,
 			"%s: unexpected channel state %d\n",
 			__func__, chan->state);
 	}
@@ -842,7 +864,7 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
 		err = vds_queue_txbuf(chan->vds, txbuf);
 		if (err) {
 			/* this should never happen */
-			dev_err(&chan->vds->vdev->dev,
+			dev_err(chan->vds->trusty_dev,
 				"%s: failed to queue tx buffer (%d)\n",
 				__func__, err);
 		} else {
@@ -867,7 +889,7 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
 		break;
 	default:
 		err = -EBADFD;
-		dev_err(&chan->vds->vdev->dev,
+		dev_err(chan->vds->trusty_dev,
 			"%s: unexpected channel state %d\n",
 			__func__, chan->state);
 		break;
@@ -907,7 +929,7 @@ int tipc_chan_shutdown(struct tipc_chan *chan)
 		err = vds_queue_txbuf(chan->vds, txbuf);
 		if (err) {
 			/* this should never happen */
-			dev_err(&chan->vds->vdev->dev,
+			dev_err(chan->vds->trusty_dev,
 				"%s: failed to queue tx buffer (%d)\n",
 				__func__, err);
 		}
@@ -954,21 +976,19 @@ static int dn_wait_for_reply(struct tipc_dn_chan *dn, int timeout)
 		return ret;
 
 	mutex_lock(&dn->lock);
-	if (!ret) {
+	if (!ret && dn->state == TIPC_CONNECTING) {
 		/* no reply from remote */
 		dn->state = TIPC_STALE;
 		ret = -ETIMEDOUT;
-	} else {
-		/* got reply */
-		if (dn->state == TIPC_CONNECTED)
+	} else if (dn->state == TIPC_CONNECTED) {
+		ret = 0;
+	} else if (dn->state == TIPC_DISCONNECTED) {
+		if (!list_empty(&dn->rx_msg_queue))
 			ret = 0;
-		else if (dn->state == TIPC_DISCONNECTED)
-			if (!list_empty(&dn->rx_msg_queue))
-				ret = 0;
-			else
-				ret = -ENOTCONN;
 		else
-			ret = -EIO;
+			ret = -ENOTCONN;
+	} else {
+		ret = ret ? -EIO : -ETIMEDOUT;
 	}
 	mutex_unlock(&dn->lock);
 
@@ -983,20 +1003,22 @@ static struct tipc_msg_buf *dn_handle_msg(void *data,
 
 	mutex_lock(&dn->lock);
 	if (dn->state == TIPC_CONNECTED) {
+		struct tipc_msg_buf *next_buf;
+
 		/* buffer received from trusty */
 		trace_trusty_ipc_rx(dn->chan, rxbuf);
 		/* get new buffer */
-		newbuf = tipc_chan_get_rxbuf(dn->chan);
-		if (newbuf) {
+		next_buf = tipc_chan_get_rxbuf(dn->chan);
+		if (next_buf) {
 			/* queue an old buffer and return a new one */
 			list_add_tail(&rxbuf->node, &dn->rx_msg_queue);
 			wake_up_interruptible(&dn->readq);
+			newbuf = next_buf;
 		} else {
 			/* cannot return a new buffer */
-			dev_err(&dn->chan->vds->vdev->dev,
+			dev_err(dn->chan->vds->trusty_dev,
 				"%s: message buffer loss: empty=%d\n",
 				__func__, list_empty(&dn->rx_msg_queue));
-
 		}
 	}
 	mutex_unlock(&dn->lock);
@@ -1010,7 +1032,7 @@ static void dn_connected(struct tipc_dn_chan *dn)
 	dn->state = TIPC_CONNECTED;
 
 	/* complete all pending  */
-	complete(&dn->reply_comp);
+	complete_all(&dn->reply_comp);
 
 	mutex_unlock(&dn->lock);
 }
@@ -1021,7 +1043,7 @@ static void dn_disconnected(struct tipc_dn_chan *dn)
 	dn->state = TIPC_DISCONNECTED;
 
 	/* complete all pending  */
-	complete(&dn->reply_comp);
+	complete_all(&dn->reply_comp);
 
 	/* wakeup all readers */
 	wake_up_interruptible_all(&dn->readq);
@@ -1037,7 +1059,7 @@ static void dn_shutdown(struct tipc_dn_chan *dn)
 	dn->state = TIPC_STALE;
 
 	/* complete all pending  */
-	complete(&dn->reply_comp);
+	complete_all(&dn->reply_comp);
 
 	/* wakeup all readers */
 	wake_up_interruptible_all(&dn->readq);
@@ -1064,7 +1086,7 @@ static void dn_handle_event(void *data, int event)
 		break;
 
 	default:
-		dev_err(&dn->chan->vds->vdev->dev,
+		dev_err(dn->chan->vds->trusty_dev,
 			"%s: unhandled event %d\n", __func__, event);
 		break;
 	}
@@ -1156,6 +1178,11 @@ static int dn_connect_ioctl(struct tipc_dn_chan *dn, char __user *usr_name)
 	if (ret == sizeof(name))
 		return -ENAMETOOLONG;
 
+	mutex_lock(&dn->lock);
+	if (dn->state == TIPC_DISCONNECTED)
+		reinit_completion(&dn->reply_comp);
+	mutex_unlock(&dn->lock);
+
 	/* send connect request */
 	ret = tipc_chan_connect(dn->chan, name);
 	if (ret)
@@ -1176,7 +1203,7 @@ static int dn_share_fd(struct tipc_dn_chan *dn, int fd,
 	int ret = 0;
 	struct tipc_shared_handle *shared_handle = NULL;
 	struct file *file = NULL;
-	struct device *dev = &dn->chan->vds->vdev->dev;
+	struct device *dev = dn->chan->vds->trusty_dev;
 	bool writable = false;
 	pgprot_t prot;
 	u64 tag = 0;
@@ -1340,7 +1367,7 @@ static long filp_send_ioctl(struct file *filp,
 	int release_idx;
 	struct tipc_dn_chan *dn = filp->private_data;
 	struct tipc_virtio_dev *vds = dn->chan->vds;
-	struct device *dev = &vds->vdev->dev;
+	struct device *dev = vds->trusty_dev;
 	long timeout = TXBUF_TIMEOUT;
 	struct tipc_msg_buf *txbuf = NULL;
 	long ret = 0;
@@ -1352,6 +1379,9 @@ static long filp_send_ioctl(struct file *filp,
 
 	if (req.shm_cnt > U16_MAX)
 		return -E2BIG;
+
+	if (req.iov_cnt > UIO_MAXIOV)
+		return -EINVAL;
 
 	shm = kmalloc_array(req.shm_cnt, sizeof(*shm), GFP_KERNEL);
 	if (!shm)
@@ -1405,6 +1435,7 @@ static long filp_send_ioctl(struct file *filp,
 	if (IS_ERR(txbuf)) {
 		dev_dbg(dev, "Failed to get txbuffer\n");
 		ret = PTR_ERR(txbuf);
+		txbuf = NULL;
 		goto get_txbuf_failed;
 	}
 
@@ -1429,16 +1460,17 @@ static long filp_send_ioctl(struct file *filp,
 	for (shm_idx = 0; shm_idx < req.shm_cnt; shm_idx++)
 		tipc_shared_handle_register(shm_handles[shm_idx]);
 
-	trace_trusty_ipc_write(dn->chan, ret, NULL, NULL);
+	trace_trusty_ipc_write(dn->chan, data_len, txbuf, shm);
 
 	ret = tipc_chan_queue_msg(dn->chan, txbuf);
-
 	if (ret)
 		goto queue_failed;
 
 	ret = data_len;
 
 common_cleanup:
+	if (ret < 0)
+		trace_trusty_ipc_write(dn->chan, ret, NULL, NULL);
 	kfree(iov);
 iov_import_failed:
 load_shm_args_failed:
@@ -1446,16 +1478,14 @@ load_shm_args_failed:
 shm_handles_alloc_failed:
 	kfree(shm);
 
-	if (ret)
-		trace_trusty_ipc_write(dn->chan, ret, txbuf, shm);
 	return ret;
 
 queue_failed:
 	for (release_idx = 0; release_idx < req.shm_cnt; release_idx++)
-		tipc_shared_handle_take(vds,
-					shm_handles[release_idx]->tipc.obj_id);
+		tipc_shared_handle_remove(shm_handles[release_idx]);
 txbuf_write_failed:
 	tipc_chan_put_txbuf(dn->chan, txbuf);
+	txbuf = NULL;
 get_txbuf_failed:
 shm_share_failed:
 	for (shm_idx--; shm_idx >= 0; shm_idx--)
@@ -1476,7 +1506,7 @@ static long tipc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 				       (const struct tipc_send_msg_req __user *)
 				       arg);
 	default:
-		dev_dbg(&dn->chan->vds->vdev->dev,
+		dev_dbg(dn->chan->vds->trusty_dev,
 			"Unhandled ioctl cmd: 0x%x\n", cmd);
 		return -ENOTTY;
 	}
@@ -1493,7 +1523,7 @@ static long tipc_compat_ioctl(struct file *filp,
 		cmd = TIPC_IOC_CONNECT;
 		break;
 	default:
-		dev_dbg(&dn->chan->vds->vdev->dev,
+		dev_dbg(dn->chan->vds->trusty_dev,
 			"Unhandled compat ioctl command: 0x%x\n", cmd);
 		return -ENOTTY;
 	}
@@ -1560,11 +1590,12 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 		goto out;
 	}
 
-	if (copy_to_iter(mb_get_data(mb, len), len, iter) != len) {
+	if (copy_to_iter((u8 *)mb->buf_va + mb->rpos, len, iter) != len) {
 		ret = -EFAULT;
 		goto out;
 	}
 
+	mb->rpos += len;
 	ret = len;
 	list_del(&mb->node);
 	tipc_chan_put_rxbuf(dn->chan, mb);
@@ -1600,12 +1631,12 @@ static ssize_t tipc_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 		goto err_out;
 	}
 
+	trace_trusty_ipc_write(dn->chan, len, txbuf, NULL);
+
 	/* queue message */
 	ret = tipc_chan_queue_msg(dn->chan, txbuf);
 	if (ret)
 		goto err_out;
-
-	trace_trusty_ipc_write(dn->chan, len, txbuf, NULL);
 
 	return len;
 
@@ -2149,6 +2180,7 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 		return -ENOMEM;
 
 	vds->vdev = vdev;
+	vds->trusty_dev = get_device(vdev->dev.parent->parent);
 
 	mutex_init(&vds->lock);
 	mutex_init(&vds->shared_handles_lock);
@@ -2210,6 +2242,7 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 
 err_free_rx_buffers:
 	_cleanup_vq(vds, vds->rxvq);
+	vdev->config->del_vqs(vdev);
 err_find_vqs:
 	kref_put(&vds->refcount, _free_vds);
 	return err;
