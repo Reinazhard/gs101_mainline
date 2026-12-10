@@ -28,16 +28,19 @@
 
 #define DEVICE_TGID ((u32)0U)
 
-static void kbase_trace_gpu_mem_usage(struct kbase_device *kbdev, struct kbase_context *kctx)
+static inline void kbase_trace_gpu_mem_usage(struct kbase_device *kbdev,
+					     struct kbase_context *kctx)
 {
 #if IS_ENABLED(CONFIG_TRACE_GPU_MEM)
 	lockdep_assert_held(&kbdev->gpu_mem_usage_lock);
 
-	trace_gpu_mem_total(kbdev->id, DEVICE_TGID, kbdev->total_gpu_pages << PAGE_SHIFT);
+	trace_gpu_mem_total(kbdev->id, DEVICE_TGID,
+			    (u64)atomic_long_read(&kbdev->total_gpu_pages) << PAGE_SHIFT);
 
 	if (likely(kctx))
 		trace_gpu_mem_total(kbdev->id, kctx->kprcs->tgid,
-				    kctx->kprcs->total_gpu_pages << PAGE_SHIFT);
+				    (u64)atomic_long_read(&kctx->kprcs->total_gpu_pages) <<
+				    PAGE_SHIFT);
 #else
 	CSTD_UNUSED(kbdev);
 	CSTD_UNUSED(kctx);
@@ -47,31 +50,39 @@ static void kbase_trace_gpu_mem_usage(struct kbase_device *kbdev, struct kbase_c
 static inline void kbase_trace_gpu_mem_usage_dec(struct kbase_device *kbdev,
 						 struct kbase_context *kctx, size_t pages)
 {
-	spin_lock(&kbdev->gpu_mem_usage_lock);
-
+#if IS_ENABLED(CONFIG_TRACE_GPU_MEM)
+	if (trace_gpu_mem_total_enabled()) {
+		spin_lock(&kbdev->gpu_mem_usage_lock);
+		if (likely(kctx))
+			atomic_long_sub((long)pages, &kctx->kprcs->total_gpu_pages);
+		atomic_long_sub((long)pages, &kbdev->total_gpu_pages);
+		kbase_trace_gpu_mem_usage(kbdev, kctx);
+		spin_unlock(&kbdev->gpu_mem_usage_lock);
+		return;
+	}
+#endif
 	if (likely(kctx))
-		kctx->kprcs->total_gpu_pages -= pages;
-
-	kbdev->total_gpu_pages -= pages;
-
-	kbase_trace_gpu_mem_usage(kbdev, kctx);
-
-	spin_unlock(&kbdev->gpu_mem_usage_lock);
+		atomic_long_sub((long)pages, &kctx->kprcs->total_gpu_pages);
+	atomic_long_sub((long)pages, &kbdev->total_gpu_pages);
 }
 
 static inline void kbase_trace_gpu_mem_usage_inc(struct kbase_device *kbdev,
 						 struct kbase_context *kctx, size_t pages)
 {
-	spin_lock(&kbdev->gpu_mem_usage_lock);
-
+#if IS_ENABLED(CONFIG_TRACE_GPU_MEM)
+	if (trace_gpu_mem_total_enabled()) {
+		spin_lock(&kbdev->gpu_mem_usage_lock);
+		if (likely(kctx))
+			atomic_long_add((long)pages, &kctx->kprcs->total_gpu_pages);
+		atomic_long_add((long)pages, &kbdev->total_gpu_pages);
+		kbase_trace_gpu_mem_usage(kbdev, kctx);
+		spin_unlock(&kbdev->gpu_mem_usage_lock);
+		return;
+	}
+#endif
 	if (likely(kctx))
-		kctx->kprcs->total_gpu_pages += pages;
-
-	kbdev->total_gpu_pages += pages;
-
-	kbase_trace_gpu_mem_usage(kbdev, kctx);
-
-	spin_unlock(&kbdev->gpu_mem_usage_lock);
+		atomic_long_add((long)pages, &kctx->kprcs->total_gpu_pages);
+	atomic_long_add((long)pages, &kbdev->total_gpu_pages);
 }
 
 /**
