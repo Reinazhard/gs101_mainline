@@ -194,6 +194,7 @@ int mfc_core_run_sleep(struct mfc_core *core)
 		mfc_core_err("Failed to SLEEP\n");
 		core->logging_data->cause |= (1 << MFC_CAUSE_FAIL_SLEEP);
 		call_dop(core, dump_and_stop_always, core);
+		mfc_core_pm_clock_off(core);
 		return -EBUSY;
 	}
 
@@ -205,6 +206,7 @@ int mfc_core_run_sleep(struct mfc_core *core)
 				core->int_err, core->int_reason);
 		mfc_core_err("%s", core->crash_info);
 		call_dop(core, dump_and_stop_debug_mode, core);
+		mfc_core_pm_clock_off(core);
 		return -EBUSY;
 	}
 
@@ -261,6 +263,9 @@ int mfc_core_run_wakeup(struct mfc_core *core)
 			mfc_core_err("Failed to RISC_ON\n");
 			core->logging_data->cause |= (1 << MFC_CAUSE_FAIL_RISC_ON);
 			call_dop(core, dump_and_stop_always, core);
+			if (core->curr_core_ctx_is_drm)
+				mfc_core_protection_off(core);
+			mfc_core_pm_clock_off(core);
 			return -EBUSY;
 		}
 	}
@@ -273,6 +278,9 @@ int mfc_core_run_wakeup(struct mfc_core *core)
 		mfc_core_err("Failed to WAKEUP\n");
 		core->logging_data->cause |= (1 << MFC_CAUSE_FAIL_WAKEUP);
 		call_dop(core, dump_and_stop_always, core);
+		if (core->curr_core_ctx_is_drm)
+			mfc_core_protection_off(core);
+		mfc_core_pm_clock_off(core);
 		return -EBUSY;
 	}
 
@@ -490,6 +498,13 @@ int mfc_core_run_enc_frame(struct mfc_core *core, struct mfc_ctx *ctx)
 		return -EAGAIN;
 	}
 
+	dst_mb = mfc_get_buf(ctx, &ctx->dst_buf_queue, MFC_BUF_SET_USED);
+	if (!dst_mb) {
+		mfc_debug(2, "no dst buffers\n");
+		src_mb->used = MFC_BUF_RESET_USED;
+		return -EAGAIN;
+	}
+
 	if (src_mb->num_valid_bufs > 0) {
 		/* last image in a buffer container */
 		if (src_mb->next_index == (src_mb->num_valid_bufs - 1)) {
@@ -544,12 +559,6 @@ int mfc_core_run_enc_frame(struct mfc_core *core, struct mfc_ctx *ctx)
 				mfc_core_set_hdr_plus_info(core, ctx, &dst_sei_meta);
 			}
 		}
-	}
-
-	dst_mb = mfc_get_buf(ctx, &ctx->dst_buf_queue, MFC_BUF_SET_USED);
-	if (!dst_mb) {
-		mfc_debug(2, "no dst buffers\n");
-		return -EAGAIN;
 	}
 
 	mfc_debug(2, "nal start : src index from src_buf_queue:%d\n",

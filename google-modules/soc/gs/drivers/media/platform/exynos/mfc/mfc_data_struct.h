@@ -1302,7 +1302,7 @@ struct mfc_core_ops {
 			struct mfc_ctx *ctx);
 	int (*instance_open)(struct mfc_core *core,
 			struct mfc_ctx *ctx);
-	int (*instance_cache_flush)(struct mfc_core *core,
+	void (*instance_cache_flush)(struct mfc_core *core,
 			struct mfc_ctx *ctx);
 	int (*instance_move_to)(struct mfc_core *core,
 			struct mfc_ctx *ctx);
@@ -1469,6 +1469,7 @@ struct mfc_core {
 	struct exynos_pm_qos_request qos_req_cluster[MAX_NUM_CLUSTER];
 #endif
 	struct mutex qos_mutex;
+	u32 perf_boost_mask;
 	int mfc_freq_by_bps;
 	int last_mfc_freq;
 #if IS_ENABLED(CONFIG_EXYNOS_BTS)
