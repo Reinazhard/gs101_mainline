@@ -21,8 +21,8 @@ struct cpif_page_pool {
 	u64			page_order;
 	u64			page_size;
 	u64			tmp_page_size;
-	struct cpif_page	**recycling_page_arr;
-	struct cpif_page	*tmp_page;
+	struct cpif_page	*recycling_page_arr;
+	struct cpif_page	tmp_page;
 	u32			rpage_arr_idx;
 	u32			rpage_arr_len;
 	bool			using_tmp_alloc;
