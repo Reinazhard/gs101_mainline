@@ -1098,15 +1098,15 @@ static int st54spi_parse_ese_pwr_dt(struct device *dev, struct st54spi_data *pda
 		return r;
 	}
 	pdata->st54spi_p_wq =
-		create_workqueue("st54spi_pstate_work");
+		alloc_workqueue("st54spi_pstate_work", WQ_UNBOUND, 1);
 	if (!pdata->st54spi_p_wq) {
-		dev_err(dev, "create_workqueue failed\n");
+		dev_err(dev, "alloc_workqueue failed\n");
 		return -EINVAL;
 	}
 	pdata->st54spi_p_delay_wq =
-		create_workqueue("st54spi_pstate_delay_work");
+		alloc_workqueue("st54spi_pstate_delay_work", WQ_UNBOUND, 1);
 	if (!pdata->st54spi_p_delay_wq) {
-		dev_err(dev, "create_workqueue failed\n");
+		dev_err(dev, "alloc_workqueue failed\n");
 		destroy_workqueue(pdata->st54spi_p_wq);
 		return -EINVAL;
 	}

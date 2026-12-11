@@ -266,7 +266,7 @@ void google_bcl_parse_clk_div_dtree(struct bcl_device *bcl_dev)
 	ret = of_property_read_u32(np, "smpl_ctrl", &val);
 	bcl_dev->smpl_ctrl = ret ? DEFAULT_SMPL : val;
 
-	bcl_dev->qos_update_wq = create_singlethread_workqueue("bcl_qos_update");
+	bcl_dev->qos_update_wq = alloc_ordered_workqueue("bcl_qos_update", 0);
 }
 
 static int bcl_dev_cpu_notifier(struct notifier_block *nfb, unsigned long action, void *hcpu)

@@ -1054,7 +1054,8 @@ static int st21nfc_probe(struct i2c_client *client)
 			st21nfc_dev->pidle_active_low = true;
 		}
 		/* Prepare a workqueue for st21nfc_dev_power_stats_handler */
-		st21nfc_dev->st_p_wq = create_workqueue("st_pstate_work");
+		st21nfc_dev->st_p_wq = alloc_workqueue("st_pstate_work",
+						       WQ_UNBOUND, 1);
 		if(!st21nfc_dev->st_p_wq)
 			return -ENODEV;
 		mutex_init(&st21nfc_dev->pidle_mutex);
@@ -1063,7 +1064,8 @@ static int st21nfc_probe(struct i2c_client *client)
 			dev_dbg(dev, "[OPTIONAL] pidle_active_check set\n");
 			st21nfc_dev->active_check = true;
 			/* Prepare a workqueue for st_delay_work */
-			st21nfc_dev->st_delay_wq = create_workqueue("st_delay_work");
+			st21nfc_dev->st_delay_wq = alloc_workqueue("st_delay_work",
+								   WQ_UNBOUND, 1);
 			if (!st21nfc_dev->st_delay_wq) {
 				mutex_destroy(&st21nfc_dev->pidle_mutex);
 				destroy_workqueue(st21nfc_dev->st_p_wq);

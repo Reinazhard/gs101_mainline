@@ -281,7 +281,7 @@ void gs_panel_init_lhbm(struct gs_panel *ctx)
 	ctx->lhbm.max_timeout_ms = LOCAL_HBM_MAX_TIMEOUT_MS;
 	ctx->lhbm.requested_state = GLOCAL_HBM_DISABLED;
 	ctx->lhbm.effective_state = GLOCAL_HBM_DISABLED;
-	work_data->wq = create_singlethread_workqueue("hbm_workq");
+	work_data->wq = alloc_ordered_workqueue("hbm_workq", 0);
 	if (!work_data->wq)
 		dev_err(dev, "failed to create hbm workq!\n");
 	else

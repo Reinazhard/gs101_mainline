@@ -1106,7 +1106,7 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 	}
 	INIT_WORK(&pc->dvfs.control_work, gpu_dvfs_control_worker);
 
-	pc->dvfs.clockdown_wq = create_singlethread_workqueue("gpu-dvfs-clockdown");
+	pc->dvfs.clockdown_wq = alloc_ordered_workqueue("gpu-dvfs-clockdown", 0);
 	if (!pc->dvfs.clockdown_wq) {
 		ret = -ENOMEM;
 		goto fail_clockdown_wq;

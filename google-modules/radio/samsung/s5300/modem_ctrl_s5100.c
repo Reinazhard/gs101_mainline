@@ -2271,7 +2271,7 @@ int s5100_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 		}
 	}
 
-	mc->wakeup_wq = create_singlethread_workqueue("cp2ap_wakeup_wq");
+	mc->wakeup_wq = alloc_ordered_workqueue("cp2ap_wakeup_wq", 0);
 	if (!mc->wakeup_wq) {
 		mif_err("%s: ERR! fail to create wakeup_wq\n", mc->name);
 		ret = -EINVAL;
@@ -2280,7 +2280,7 @@ int s5100_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 	INIT_WORK(&mc->wakeup_work, cp2ap_wakeup_work);
 	INIT_WORK(&mc->suspend_work, cp2ap_suspend_work);
 
-	mc->crash_wq = create_singlethread_workqueue("trigger_cp_crash_wq");
+	mc->crash_wq = alloc_ordered_workqueue("trigger_cp_crash_wq", 0);
 	if (!mc->crash_wq) {
 		mif_err("%s: ERR! fail to create crash_wq\n", mc->name);
 		ret = -EINVAL;

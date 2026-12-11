@@ -4302,8 +4302,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->vol_ctl.auto_ramp_timeout = 0;
 	cs35l41->vol_ctl.output_dev = CS35L41_OUTPUT_DEV_SPK;
 	cs35l41->vol_ctl.prev_active_dev = CS35L41_OUTPUT_DEV_SPK;
-	cs35l41->vol_ctl.ramp_wq =
-		create_singlethread_workqueue("cs35l41_ramp");
+	cs35l41->vol_ctl.ramp_wq = alloc_ordered_workqueue("cs35l41_ramp", 0);
 	INIT_WORK(&cs35l41->vol_ctl.ramp_work, cs35l41_vol_ramp);
 
 	ret = devm_request_threaded_irq(cs35l41->dev, cs35l41->irq, NULL,
@@ -4436,7 +4435,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	dev_info(cs35l41->dev, "Cirrus Logic CS35L41 (%x), Revision: %02X\n",
 			regid, reg_revid);
 
-	cs35l41->wq = create_singlethread_workqueue("cs35l41");
+	cs35l41->wq = alloc_ordered_workqueue("cs35l41", 0);
 	if (cs35l41->wq == NULL) {
 		ret = -ENOMEM;
 		goto err_codec;

@@ -672,7 +672,7 @@ static int nitrous_netlink_init(struct nitrous_bt_lpm *lpm)
 		.input = nitrous_nl_recv_msg, // Set input callback for receiving messages
 	};
 
-	lpm->nl_wq = create_singlethread_workqueue("nitrous_nl_wq");
+	lpm->nl_wq = alloc_ordered_workqueue("nitrous_nl_wq", 0);
 	if (!lpm->nl_wq)
 		return -ENOMEM;
 

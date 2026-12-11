@@ -4931,7 +4931,7 @@ static void panel_update_local_hbm_locked(struct exynos_panel *ctx)
 	if (ctx->hbm.local_hbm.requested_state) {
 		/*
 		 * hbm_data_init() leaves ctx->hbm.wq NULL when
-		 * create_singlethread_workqueue() fails; without a workqueue
+		 * alloc_ordered_workqueue() fails; without a workqueue
 		 * there is no expiry to arm.
 		 */
 		if (!ctx->hbm.wq) {
@@ -5261,7 +5261,7 @@ static void hbm_data_init(struct exynos_panel *ctx)
 	ctx->hbm.local_hbm.max_timeout_ms = LOCAL_HBM_MAX_TIMEOUT_MS;
 	ctx->hbm.local_hbm.requested_state = LOCAL_HBM_DISABLED;
 	ctx->hbm.local_hbm.effective_state = LOCAL_HBM_DISABLED;
-	ctx->hbm.wq = create_singlethread_workqueue("hbm_workq");
+	ctx->hbm.wq = alloc_ordered_workqueue("hbm_workq", 0);
 	if (!ctx->hbm.wq)
 		dev_err(ctx->dev, "failed to create hbm workq!\n");
 
