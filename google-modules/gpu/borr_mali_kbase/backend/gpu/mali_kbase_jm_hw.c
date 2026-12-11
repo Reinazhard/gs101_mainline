@@ -230,14 +230,17 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
 	ptr_slot_rb->last_kctx_tagged = SLOT_RB_TAG_KCTX(kctx);
 
 #if IS_ENABLED(CONFIG_GPU_TRACEPOINTS)
-	if (!kbase_backend_nr_atoms_submitted(kbdev, js)) {
-		/* If this is the only job on the slot, trace it as starting */
+	if (trace_gpu_sched_switch_enabled() && !kbase_backend_nr_atoms_submitted(kbdev, js)) {
+		static const char *const js_names[] = {
+			"job_slot_0", "job_slot_1", "job_slot_2"
+		};
 		char js_string[16];
+		const char *js_name = likely(js < ARRAY_SIZE(js_names)) ? js_names[js] :
+				      kbasep_make_job_slot_string(js, js_string, sizeof(js_string));
 
-		trace_gpu_sched_switch(kbasep_make_job_slot_string(js, js_string,
-								   sizeof(js_string)),
-				       ktime_to_ns(katom->start_timestamp), (u32)katom->kctx->id, 0,
-				       katom->work_id);
+		/* If this is the only job on the slot, trace it as starting */
+		trace_gpu_sched_switch(js_name, ktime_to_ns(katom->start_timestamp),
+				       (u32)katom->kctx->id, 0, katom->work_id);
 	}
 #endif
 

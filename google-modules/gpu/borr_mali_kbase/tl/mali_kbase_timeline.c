@@ -33,6 +33,9 @@
 #include <linux/timer.h>
 #include <linux/wait.h>
 #include <linux/delay.h>
+#include <linux/jump_label.h>
+
+DEFINE_STATIC_KEY_FALSE(kbase_tlstream_enabled_key);
 
 /* The period of autoflush checker execution in milliseconds. */
 #define AUTOFLUSH_INTERVAL 1000 /* ms */
@@ -189,10 +192,13 @@ int kbase_timeline_acquire(struct kbase_device *kbdev, u32 flags)
 	if (atomic_cmpxchg(timeline->timeline_flags, 0, (int)timeline_flags))
 		return -EBUSY;
 
+	static_branch_inc(&kbase_tlstream_enabled_key);
+
 #if MALI_USE_CSF
 	if (flags & BASE_TLSTREAM_ENABLE_CSFFW_TRACEPOINTS) {
 		err = kbase_csf_tl_reader_start(&timeline->csf_tl_reader, kbdev);
 		if (err) {
+			static_branch_dec(&kbase_tlstream_enabled_key);
 			atomic_set(timeline->timeline_flags, 0);
 			return err;
 		}
@@ -275,6 +281,7 @@ void kbase_timeline_release(struct kbase_timeline *timeline)
 	timer_delete_sync(&timeline->autoflush_timer);
 
 	atomic_set(timeline->timeline_flags, 0);
+	static_branch_dec(&kbase_tlstream_enabled_key);
 }
 
 int kbase_timeline_streams_flush(struct kbase_timeline *timeline)

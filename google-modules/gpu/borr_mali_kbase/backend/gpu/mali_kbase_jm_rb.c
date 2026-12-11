@@ -1347,24 +1347,23 @@ void kbase_gpu_complete_hw(struct kbase_device *kbdev, unsigned int js, u32 comp
 	 *   one in.
 	 */
 #if IS_ENABLED(CONFIG_GPU_TRACEPOINTS)
-	{
+	if (trace_gpu_sched_switch_enabled()) {
+		static const char *const js_names[] = {
+			"job_slot_0", "job_slot_1", "job_slot_2"
+		};
+		const char *js_name;
+		char js_string[16];
 		/* The atom in the HEAD */
 		struct kbase_jd_atom *next_katom = kbase_gpu_inspect(kbdev, js, 0);
 
-		if (next_katom && next_katom->gpu_rb_state == KBASE_ATOM_GPU_RB_SUBMITTED) {
-			char js_string[16];
+		js_name = likely(js < ARRAY_SIZE(js_names)) ? js_names[js] :
+			  kbasep_make_job_slot_string(js, js_string, sizeof(js_string));
 
-			trace_gpu_sched_switch(kbasep_make_job_slot_string(js, js_string,
-									   sizeof(js_string)),
-					       ktime_to_ns(*end_timestamp),
+		if (next_katom && next_katom->gpu_rb_state == KBASE_ATOM_GPU_RB_SUBMITTED)
+			trace_gpu_sched_switch(js_name, ktime_to_ns(*end_timestamp),
 					       (u32)next_katom->kctx->id, 0, next_katom->work_id);
-		} else {
-			char js_string[16];
-
-			trace_gpu_sched_switch(kbasep_make_job_slot_string(js, js_string,
-									   sizeof(js_string)),
-					       ktime_to_ns(ktime_get_raw()), 0, 0, 0);
-		}
+		else
+			trace_gpu_sched_switch(js_name, ktime_to_ns(ktime_get_raw()), 0, 0, 0);
 	}
 #endif
 

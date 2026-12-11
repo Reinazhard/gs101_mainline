@@ -528,11 +528,13 @@ static void kbase_pm_metrics_active_calc(struct kbase_device *kbdev)
 					kbdev->pm.backend.metrics.active_cl_ctx[device_nr] = 1;
 			} else {
 				kbdev->pm.backend.metrics.active_gl_ctx[js] = 1;
-				trace_sysgraph(SGR_ACTIVE, 0, js);
+				if (trace_sysgraph_enabled())
+					trace_sysgraph(SGR_ACTIVE, 0, js);
 			}
 			kbdev->pm.backend.metrics.gpu_active = true;
 		} else {
-			trace_sysgraph(SGR_INACTIVE, 0, js);
+			if (trace_sysgraph_enabled())
+				trace_sysgraph(SGR_INACTIVE, 0, js);
 		}
 	}
 }
