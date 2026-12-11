@@ -45,40 +45,53 @@ void bigo_bypass_ssmt_pid(struct bigo_core *core, bool dec_mode)
 	if (pid < 0)
 		return;
 
+	if (likely(core->slc.programmed_pid == pid &&
+		   core->slc.programmed_mode == (s8)dec_mode))
+		return;
+
 	if (dec_mode) {
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LEFT_COL_LF);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SECONDARY_COLBUF);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_COMP_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SUPERRES_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CTRL_INFO_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LR_PARAMS_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_FILM_GRAIN_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
-		writel(pid, core->slc.ssmt_pid_base + 0x200 + 0x4 * WR_S4_RECON_PIX);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LEFT_COL_LF);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SECONDARY_COLBUF);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_COMP_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SUPERRES_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CTRL_INFO_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LR_PARAMS_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_FILM_GRAIN_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x200 + 0x4 * WR_S4_RECON_PIX);
 	} else {
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S1_RAW_PIX);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
-		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S1_RAW_PIX);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
+		writel_relaxed(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
 	}
-	for (sid = 0; sid < 32; sid++) {
-		offset = sid * 4;
-		writel(0xe, core->slc.ssmt_pid_base + cache_off + offset);
-		writel(0x80000000, core->slc.ssmt_pid_base + rd_alloc_off + offset);
-		writel(0x80000000, core->slc.ssmt_pid_base + wr_alloc_off + offset);
+	if (!core->slc.alloc_programmed) {
+		for (sid = 0; sid < 32; sid++) {
+			offset = sid * 4;
+			writel_relaxed(0xe, core->slc.ssmt_pid_base + cache_off + offset);
+			writel_relaxed(0x80000000, core->slc.ssmt_pid_base + rd_alloc_off + offset);
+			writel_relaxed(0x80000000, core->slc.ssmt_pid_base + wr_alloc_off + offset);
+		}
+		core->slc.alloc_programmed = true;
 	}
+	/* Order all SSMT MMIO writes before bigo_core_enable() */
+	wmb();
+	core->slc.programmed_pid = pid;
+	core->slc.programmed_mode = (s8)dec_mode;
 }
 
 int bigo_pt_client_enable(struct bigo_core *core)
 {
 	ptid_t pid;
 	size_t size = 0;
+
+	bigo_ssmt_invalidate(core);
 
 	if (!core->slc.pt_hnd)
 		return 0;
@@ -95,6 +108,7 @@ int bigo_pt_client_enable(struct bigo_core *core)
 
 void bigo_pt_client_disable(struct bigo_core *core)
 {
+	bigo_ssmt_invalidate(core);
 	if (core->slc.pt_hnd)
 		pt_client_disable(core->slc.pt_hnd, 0);
 }

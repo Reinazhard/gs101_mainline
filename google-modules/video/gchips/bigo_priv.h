@@ -71,6 +71,9 @@ struct slc_manager {
 #if IS_ENABLED(CONFIG_SLC_PARTITION_MANAGER)
 	struct pt_handle *pt_hnd;
 	ptid_t pid;
+	ptid_t programmed_pid;
+	s8 programmed_mode;
+	bool alloc_programmed;
 #endif
 	void __iomem *ssmt_pid_base;
 	size_t size;
