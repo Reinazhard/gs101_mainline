@@ -29,8 +29,9 @@ int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst)
 	}
 
 	prio = clamp_val(READ_ONCE(inst->priority), 0, BO_MAX_PRIO - 1);
+	job->prio = prio;
 	list_add_tail(&job->list, &core->prioq.queue[prio]);
-	set_bit(prio, &core->prioq.bitmap);
+	__set_bit(prio, &core->prioq.bitmap);
 	spin_unlock(&core->prioq.lock);
 
 	wake_up(&core->worker);
@@ -63,7 +64,7 @@ bool dequeue_prioq(struct bigo_core *core, struct bigo_job **job,
 	if (j) {
 		list_del_init(&j->list);
 		if (list_empty(queue))
-			clear_bit(high_prio, &core->prioq.bitmap);
+			__clear_bit(high_prio, &core->prioq.bitmap);
 	}
 
 exit:
@@ -74,28 +75,19 @@ exit:
 
 bool clear_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst)
 {
-	int i;
-	struct bigo_job *curr, *next;
-	struct bigo_inst *curr_inst;
+	struct bigo_job *job;
 	bool found = false;
 
 	if (!core || !inst)
 		return false;
 
+	job = &inst->job;
 	spin_lock(&core->prioq.lock);
-	for (i = 0; i < BO_MAX_PRIO; i++) {
-		list_for_each_entry_safe(curr, next, &core->prioq.queue[i], list) {
-			curr_inst = container_of(curr, struct bigo_inst, job);
-			if (inst == curr_inst) {
-				list_del_init(&curr->list);
-				if (list_empty(&core->prioq.queue[i]))
-					clear_bit(i, &core->prioq.bitmap);
-				found = true;
-				break;
-			}
-		}
-		if (found)
-			break;
+	if (!list_empty(&job->list)) {
+		list_del_init(&job->list);
+		if (list_empty(&core->prioq.queue[job->prio]))
+			__clear_bit(job->prio, &core->prioq.bitmap);
+		found = true;
 	}
 	spin_unlock(&core->prioq.lock);
 	return found;

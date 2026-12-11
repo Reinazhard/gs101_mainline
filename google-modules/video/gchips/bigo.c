@@ -395,18 +395,14 @@ inline void bigo_config_frmsize(struct bigo_inst *inst,
 
 inline void bigo_config_secure(struct bigo_inst *inst, __u32 is_secure)
 {
-	mutex_lock(&inst->lock);
 	WRITE_ONCE(inst->is_secure, !!is_secure);
-	mutex_unlock(&inst->lock);
 }
 
 inline void bigo_config_priority(struct bigo_inst *inst, __s32 priority)
 {
 	if (priority < 0 || priority >= BO_MAX_PRIO)
 		return;
-	mutex_lock(&inst->lock);
 	WRITE_ONCE(inst->priority, priority);
-	mutex_unlock(&inst->lock);
 }
 
 inline void bigo_config_afbc(struct bigo_inst *inst)
@@ -476,9 +472,11 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	 * running this slot. Its completion has to arrive before the slot can
 	 * be written again.
 	 */
-	if (READ_ONCE(inst->job_done_seq) != inst->job_seq &&
+	if (smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
+	    != inst->job_seq &&
 	    !wait_event_timeout(inst->job_wait,
-				READ_ONCE(inst->job_done_seq) == inst->job_seq,
+				smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
+				== inst->job_seq,
 				msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16))) {
 		pr_err("previous job is still running\n");
 		rc = -EBUSY;
@@ -514,13 +512,15 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	if (enqueue_prioq(core, inst)) {
 		pr_err("Failed enqueue frame\n");
 		kref_put(&inst->refcount, bigo_close);
-		WRITE_ONCE(inst->job_done_seq, job->seq);
+		/* Order any slot updates before publishing job_done_seq */
+		smp_store_release(&inst->job_done_seq, job->seq);
 		rc = -EFAULT;
 		goto process_out;
 	}
 
 	ret = wait_event_timeout(inst->job_wait,
-				 READ_ONCE(inst->job_done_seq) == job->seq,
+				 smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
+				 == job->seq,
 				 msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16));
 	if (!ret) {
 		pr_err("timed out waiting for HW: %d\n", rc);
@@ -529,7 +529,7 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 			 * The worker never took the job, so it will never
 			 * report it; account for it here.
 			 */
-			WRITE_ONCE(inst->job_done_seq, job->seq);
+			smp_store_release(&inst->job_done_seq, job->seq); /* pairs w/ load_acquire */
 			kref_put(&inst->refcount, bigo_close);
 		}
 		rc = -ETIMEDOUT;
@@ -573,7 +573,6 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
 	if (READ_ONCE(core->removing))
 		return -ENODEV;
 
-	kref_get(&inst->refcount);
 	switch (cmd) {
 	case BIGO_IOCX_PROCESS:
 		rc = bigo_ioctl_process(core, inst, user_desc);
@@ -691,7 +690,6 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
 		break;
 	}
 
-	kref_put(&inst->refcount, bigo_close);
 	return rc;
 }
 
@@ -878,8 +876,9 @@ static int bigo_worker_thread(void *data)
 
 	done:
 		job->status = rc;
-		WRITE_ONCE(inst->job_done_seq, job->seq);
-		wake_up_all(&inst->job_wait);
+		/* Order job->status and job->regs stores before job_done_seq */
+		smp_store_release(&inst->job_done_seq, job->seq);
+		wake_up(&inst->job_wait);
 		kref_put(&inst->refcount, bigo_close);
 	}
 	return 0;

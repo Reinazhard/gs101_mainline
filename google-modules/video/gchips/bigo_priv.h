@@ -83,6 +83,7 @@ struct bigo_job {
 	int status;
 	/* sequence number assigned by the submitting BIGO_IOCX_PROCESS */
 	u32 seq;
+	u8 prio;
 };
 
 struct bigo_debugfs {
