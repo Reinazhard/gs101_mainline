@@ -40,7 +40,7 @@ unsigned int perf_boost_mode;
 unsigned int drm_predict_disable;
 unsigned int reg_test;
 unsigned int meminfo_enable;
-unsigned int memlog_level = 2;
+unsigned int memlog_level;
 unsigned int logging_option = MFC_LOGGING_ALL;
 unsigned int feature_option;
 unsigned int regression_option;
@@ -49,6 +49,57 @@ unsigned int sbwc_disable;
 unsigned int sscd_report;
 unsigned int hdr_dump;
 unsigned int idle_suspend_enable = 0;
+
+DEFINE_STATIC_KEY_FALSE(mfc_debug_key);
+static DEFINE_MUTEX(mfc_debug_key_lock);
+
+static void __mfc_sync_debug_key(void)
+{
+	static bool key_enabled;
+	bool want = (debug_level > 0 || memlog_level > 0);
+
+	if (want != key_enabled) {
+		if (want)
+			static_branch_enable(&mfc_debug_key);
+		else
+			static_branch_disable(&mfc_debug_key);
+		key_enabled = want;
+	}
+}
+
+static int __mfc_debug_level_get(void *data, u64 *val)
+{
+	*val = debug_level;
+	return 0;
+}
+
+static int __mfc_debug_level_set(void *data, u64 val)
+{
+	mutex_lock(&mfc_debug_key_lock);
+	debug_level = (unsigned int)val;
+	__mfc_sync_debug_key();
+	mutex_unlock(&mfc_debug_key_lock);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mfc_debug_level_fops, __mfc_debug_level_get,
+			 __mfc_debug_level_set, "%llu\n");
+
+static int __mfc_memlog_level_get(void *data, u64 *val)
+{
+	*val = memlog_level;
+	return 0;
+}
+
+static int __mfc_memlog_level_set(void *data, u64 val)
+{
+	mutex_lock(&mfc_debug_key_lock);
+	memlog_level = (unsigned int)val;
+	__mfc_sync_debug_key();
+	mutex_unlock(&mfc_debug_key_lock);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mfc_memlog_level_fops, __mfc_memlog_level_get,
+			 __mfc_memlog_level_set, "%llu\n");
 
 static int __mfc_info_show(struct seq_file *s, void *unused)
 {
@@ -521,8 +572,8 @@ void mfc_init_debugfs(struct mfc_dev *dev)
 			0644, debugfs->root, &regression_option);
 	debugfs_create_file("regression_result",
 			0444, debugfs->root, dev, &regression_result_fops);
-	debugfs_create_u32("debug",
-			0644, debugfs->root, &debug_level);
+	debugfs_create_file("debug",
+			0644, debugfs->root, dev, &mfc_debug_level_fops);
 	debugfs_create_u32("debug_ts",
 			0644, debugfs->root, &debug_ts);
 	debugfs_create_u32("debug_mode_en",
@@ -561,8 +612,8 @@ void mfc_init_debugfs(struct mfc_dev *dev)
 			0644, debugfs->root, &feature_option);
 	debugfs_create_u32("core_balance",
 			0644, debugfs->root, &core_balance);
-	debugfs_create_u32("memlog_level",
-			0644, debugfs->root, &memlog_level);
+	debugfs_create_file("memlog_level",
+			0644, debugfs->root, dev, &mfc_memlog_level_fops);
 	debugfs_create_u32("logging_option",
 			0644, debugfs->root, &logging_option);
 	debugfs_create_u32("sbwc_disable",

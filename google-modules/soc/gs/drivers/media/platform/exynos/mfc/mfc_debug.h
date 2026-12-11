@@ -13,7 +13,11 @@
 #ifndef __MFC_DEBUG_H
 #define __MFC_DEBUG_H __FILE__
 
+#include <linux/jump_label.h>
+
 #include "mfc_memlog.h"
+
+DECLARE_STATIC_KEY_FALSE(mfc_debug_key);
 
 #define DEBUG
 
@@ -48,50 +52,63 @@ extern unsigned int idle_suspend_enable;
 
 #define mfc_debug(level, fmt, args...)					\
 	do {								\
-		if ((logging_option & MFC_LOGGING_PRINTK)		\
-				&& (debug_level >= level))		\
-			dev_info(ctx->dev->device, "[c:%d] %s:%d: " fmt,\
-				ctx->num, __func__, __LINE__, ##args);	\
+		if (static_branch_unlikely(&mfc_debug_key)) {		\
+			if ((logging_option & MFC_LOGGING_PRINTK)	\
+					&& (debug_level >= level))	\
+				dev_info(ctx->dev->device,		\
+					"[c:%d] %s:%d: " fmt,		\
+					ctx->num, __func__, __LINE__,	\
+					##args);			\
 									\
-		if ((ctx->dev->memlog.log_enable)			\
-			&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)	\
-			&& (memlog_level >= level))			\
-			memlog_write_printf(ctx->dev->memlog.log_obj,	\
-				MEMLOG_LEVEL_INFO,			\
-				"[DEBUG][c:%d] %s:%d: " fmt,		\
-				ctx->num, __func__, __LINE__, ##args);	\
+			if ((ctx->dev->memlog.log_enable)		\
+				&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)\
+				&& (memlog_level >= level))		\
+				memlog_write_printf(			\
+					ctx->dev->memlog.log_obj,	\
+					MEMLOG_LEVEL_INFO,		\
+					"[DEBUG][c:%d] %s:%d: " fmt,	\
+					ctx->num, __func__, __LINE__,	\
+					##args);			\
+		}							\
 	} while (0)
 
 #define mfc_core_debug(level, fmt, args...)				\
 	do {								\
-		if ((logging_option & MFC_LOGGING_PRINTK)		\
-				&& (debug_level >= level))		\
-			dev_info(core->device, "%s:%d: " fmt,		\
-				__func__, __LINE__, ##args);		\
+		if (static_branch_unlikely(&mfc_debug_key)) {		\
+			if ((logging_option & MFC_LOGGING_PRINTK)	\
+					&& (debug_level >= level))	\
+				dev_info(core->device, "%s:%d: " fmt,	\
+					__func__, __LINE__, ##args);	\
 									\
-		if ((core->dev->memlog.log_enable)			\
-			&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)	\
-			&& (memlog_level >= level))			\
-			memlog_write_printf(core->dev->memlog.log_obj,	\
-				MEMLOG_LEVEL_INFO,			\
-				"[DEBUG][%s]%s:%d: " fmt,		\
-				core->name, __func__, __LINE__, ##args);\
+			if ((core->dev->memlog.log_enable)		\
+				&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)\
+				&& (memlog_level >= level))		\
+				memlog_write_printf(			\
+					core->dev->memlog.log_obj,	\
+					MEMLOG_LEVEL_INFO,		\
+					"[DEBUG][%s]%s:%d: " fmt,	\
+					core->name, __func__, __LINE__,	\
+					##args);			\
+		}							\
 	} while (0)
 
 #define mfc_dev_debug(level, fmt, args...)				\
 	do {								\
-		if ((logging_option & MFC_LOGGING_PRINTK)		\
-				&& (debug_level >= level))		\
-			dev_info(dev->device, "%s:%d: " fmt,		\
-				__func__, __LINE__, ##args);		\
+		if (static_branch_unlikely(&mfc_debug_key)) {		\
+			if ((logging_option & MFC_LOGGING_PRINTK)	\
+					&& (debug_level >= level))	\
+				dev_info(dev->device, "%s:%d: " fmt,	\
+					__func__, __LINE__, ##args);	\
 									\
-		if ((dev->memlog.log_enable)				\
-			&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)	\
-			&& (memlog_level >= level))			\
-			memlog_write_printf(dev->memlog.log_obj,	\
-				MEMLOG_LEVEL_INFO,			\
-				"[DEBUG]%s:%d: " fmt,			\
-				__func__, __LINE__, ##args);		\
+			if ((dev->memlog.log_enable)			\
+				&& (logging_option & MFC_LOGGING_MEMLOG_PRINTF)\
+				&& (memlog_level >= level))		\
+				memlog_write_printf(			\
+					dev->memlog.log_obj,		\
+					MEMLOG_LEVEL_INFO,		\
+					"[DEBUG]%s:%d: " fmt,		\
+					__func__, __LINE__, ##args);	\
+		}							\
 	} while (0)
 
 #else
