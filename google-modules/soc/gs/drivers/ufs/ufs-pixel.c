@@ -1026,7 +1026,8 @@ void pixel_init_manual_gc(struct ufs_hba *hba)
 	INIT_WORK(&mgc->hibern8_work, pixel_mgc_hibern8_work);
 	snprintf(wq_name, ARRAY_SIZE(wq_name), "ufs_mgc_hibern8_work_%d",
 			hba->host->host_no);
-	ufs->manual_gc.mgc_workq = create_singlethread_workqueue(wq_name);
+	ufs->manual_gc.mgc_workq = alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM,
+							   wq_name);
 }
 
 static ssize_t host_capabilities_show(struct device *dev,

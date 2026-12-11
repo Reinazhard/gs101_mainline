@@ -655,7 +655,7 @@ static int mfc_core_probe(struct platform_device *pdev)
 	mfc_create_bits(&core->work_bits);
 
 	/* MFC meerkat timer */
-	core->meerkat_wq = create_singlethread_workqueue("mfc_core/meerkat");
+	core->meerkat_wq = alloc_ordered_workqueue("mfc_core/meerkat", 0);
 	if (!core->meerkat_wq) {
 		dev_err(&pdev->dev, "failed to create workqueue for meerkat\n");
 		goto err_wq_meerkat;
@@ -668,7 +668,7 @@ static int mfc_core_probe(struct platform_device *pdev)
 	timer_setup(&core->meerkat_timer, mfc_core_meerkat_tick, 0);
 
 	/* MFC timer for HW idle checking */
-	core->mfc_idle_wq = create_singlethread_workqueue("mfc_core/idle");
+	core->mfc_idle_wq = alloc_ordered_workqueue("mfc_core/idle", 0);
 	if (!core->mfc_idle_wq) {
 		dev_err(&pdev->dev, "failed to create workqueue for MFC QoS idle\n");
 		goto err_wq_idle;

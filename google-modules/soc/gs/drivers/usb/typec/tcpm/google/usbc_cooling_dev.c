@@ -538,7 +538,8 @@ static int usb_cdev_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, usb_cdev_info);
 
-	usb_cdev_info->wq = create_singlethread_workqueue(dev_name(usb_cdev_info->dev));
+	usb_cdev_info->wq = alloc_ordered_workqueue("%s", 0,
+						    dev_name(usb_cdev_info->dev));
 	if (!usb_cdev_info->wq) {
 		dev_err(usb_cdev_info->dev, "workqueue creation failed\n");
 		ret = -ENOMEM;

@@ -366,7 +366,7 @@ static int slg51000_regulator_probe(struct platform_device *pdev)
 	} else
 		dev_dbg(chip->dev, "No IRQ configured\n");
 
-	chip->slg51000_wq = create_workqueue("slg51000wq");
+	chip->slg51000_wq = alloc_workqueue("slg51000wq", WQ_UNBOUND, 1);
 	INIT_WORK(&chip->slg51000_work, slg51000_work_func);
 
 	return ret;

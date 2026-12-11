@@ -340,7 +340,7 @@ struct bc12_status *bc12_init(struct max77759_plat *plat, bc12_status_callback c
 	mutex_init(&bc12->lock);
 	bc12->usb_psy = usb_psy;
 
-	bc12->wq = create_singlethread_workqueue("max77759-bc12");
+	bc12->wq = alloc_ordered_workqueue("max77759-bc12", 0);
 	if (!bc12->wq) {
 		dev_err(plat->dev, "bc12: workqueue creation failed\n");
 		ret = -ENOMEM;

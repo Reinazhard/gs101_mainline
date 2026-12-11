@@ -1144,7 +1144,7 @@ int acpm_ipc_probe(struct platform_device *pdev)
 
 	log_buffer_init(&pdev->dev, node);
 
-	update_log_wq = create_workqueue("acpm_log");
+	update_log_wq = alloc_workqueue("acpm_log", WQ_UNBOUND, 1);
 	if (!update_log_wq) {
 		dev_err(&pdev->dev, "failed to create workqueue\n");
 		return -ENOMEM;

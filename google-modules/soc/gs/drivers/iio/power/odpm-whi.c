@@ -399,7 +399,7 @@ static void odpm_periodic_refresh_work(struct work_struct *work)
 
 static void odpm_periodic_refresh_setup(struct odpm_info *info)
 {
-	info->work_queue = create_workqueue("wq_odpm");
+	info->work_queue = alloc_workqueue("wq_odpm", WQ_UNBOUND, 1);
 	INIT_WORK(&info->work_refresh, odpm_periodic_refresh_work);
 
 	/* setup the latest moment for reading the regs before saturation */

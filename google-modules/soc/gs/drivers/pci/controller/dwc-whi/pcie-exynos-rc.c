@@ -6383,7 +6383,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 		 __func__, PCIE_IS_IDLE, exynos_pcie->idle_ip_index);
 #endif
 
-	exynos_pcie->pcie_wq = create_freezable_workqueue("pcie_wq");
+	exynos_pcie->pcie_wq = alloc_workqueue("pcie_wq",
+					       WQ_FREEZABLE | WQ_UNBOUND, 1);
 	if (!exynos_pcie->pcie_wq) {
 		dev_err(&pdev->dev, "couldn't create workqueue\n");
 		ret = -ENOMEM;
