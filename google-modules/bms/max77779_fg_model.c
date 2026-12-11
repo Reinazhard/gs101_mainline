@@ -18,6 +18,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": %s " fmt, __func__
 
 #include <linux/crc8.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -206,7 +207,7 @@ static int max77779_update_custom_parameters(struct max77779_model_data *model_d
 		ret = REGMAP_WRITE(regmap, MAX77779_FG_dPAcc, cp->dpacc);
 		if (ret < 0)
 			continue;
-		msleep(2);
+		fsleep(2000);
 		ret = REGMAP_READ(regmap, MAX77779_FG_dPAcc, &data);
 		if (ret == 0 && data == 0xC80)
 			break;

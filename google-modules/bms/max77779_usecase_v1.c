@@ -8,6 +8,7 @@
 
 
 #include <linux/kernel.h>
+#include <linux/delay.h>
 #include <linux/printk.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -512,7 +513,7 @@ static int max77779_usecase_v1_to_usecase(struct max77779_uc_v1_data *uc_data,
 
 		/* wait for ext boost ready */
 		if (ret == 0 && from_uc == GSU_MODE_USB_OTG_POGO_VOUT)
-			msleep(4);
+			fsleep(4000);
 		break;
 	case GSU_MODE_USB_CHG_POGO_VOUT:
 	case GSU_MODE_USB_CHG_POGO_VOUT_CHARGE_ENABLED:

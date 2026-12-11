@@ -557,7 +557,7 @@ static int ln8411_read_sys_sts(struct ln8411_charger *ln8411, int *val)
 			break;
 
 		dev_dbg(ln8411->dev, "%s: retries: %d\n", __func__, retries);
-		msleep(5);
+		fsleep(5000);
 	}
 
 	return ret;
@@ -4740,7 +4740,7 @@ static int ln8411_hw_init(struct ln8411_charger *ln8411)
 	if (ret)
 		goto error_done;
 
-	msleep(5);
+	fsleep(5000);
 
 	ret = regmap_clear_bits(ln8411->regmap, LN8411_INT_MASK_2, LN8411_CLEAR_INT);
 	if (ret)

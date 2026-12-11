@@ -5,6 +5,7 @@
  */
 
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/pm_runtime.h>
@@ -50,7 +51,7 @@ static int max1720x_update_compare(struct maxfg_regmap *map, int reg,
 	if (ret < 0)
 		return -EIO;
 
-	msleep(2);
+	fsleep(2000);
 
 	ret = regmap_raw_read(map->regmap, reg, data, sizeof(data));
 	if (ret < 0)
