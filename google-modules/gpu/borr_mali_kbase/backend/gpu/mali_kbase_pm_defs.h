@@ -620,7 +620,9 @@ struct kbase_pm_backend_data {
 	bool gpu_clock_slowed_down;
 	struct work_struct gpu_clock_control_work;
 
+#ifdef CONFIG_MALI_PM_EVENT_LOG
 	struct kbase_pm_event_log event_log;
+#endif
 	atomic_t reset_in_progress;
 };
 

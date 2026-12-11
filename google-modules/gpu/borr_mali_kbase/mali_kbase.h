@@ -598,6 +598,7 @@ void kbase_pm_metrics_stop(struct kbase_device *kbdev);
  *
  * @kbdev: The kbase device structure for the device (must be a valid pointer)
  */
+#ifdef CONFIG_MALI_PM_EVENT_LOG
 void kbase_pm_init_event_log(struct kbase_device *kbdev);
 
 /**
@@ -626,6 +627,18 @@ u64 kbase_pm_max_event_log_size(struct kbase_device *kbdev);
  */
 int kbase_pm_copy_event_log(struct kbase_device *kbdev,
 		void *buffer, u64 size);
+#else
+static inline void kbase_pm_init_event_log(struct kbase_device *kbdev) { }
+static inline u64 kbase_pm_max_event_log_size(struct kbase_device *kbdev)
+{
+	return 0;
+}
+static inline int kbase_pm_copy_event_log(struct kbase_device *kbdev,
+		void *buffer, u64 size)
+{
+	return 0;
+}
+#endif
 
 #if MALI_USE_CSF && defined(KBASE_PM_RUNTIME)
 /**

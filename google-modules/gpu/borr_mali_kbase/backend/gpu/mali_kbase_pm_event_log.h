@@ -38,7 +38,15 @@
  * timestamp set to the current time.
  *
  */
+#ifdef CONFIG_MALI_PM_EVENT_LOG
 struct kbase_pm_event_log_event *kbase_pm_add_log_event(
 	struct kbase_device *kbdev);
+#else
+static inline struct kbase_pm_event_log_event *kbase_pm_add_log_event(
+	struct kbase_device *kbdev)
+{
+	return NULL;
+}
+#endif
 
 #endif /* _KBASE_BACKEND_PM_INTERNAL_H_ */

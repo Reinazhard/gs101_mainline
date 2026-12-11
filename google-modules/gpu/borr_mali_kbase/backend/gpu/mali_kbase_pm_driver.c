@@ -1336,9 +1336,11 @@ static int kbase_pm_mcu_update_state(struct kbase_device *kbdev)
 		if (backend->mcu_state != prev_state) {
 			struct kbase_pm_event_log_event *event =
 					kbase_pm_add_log_event(kbdev);
-			event->type = KBASE_PM_LOG_EVENT_MCU_STATE;
-			event->state.prev = prev_state;
-			event->state.next = backend->mcu_state;
+			if (event) {
+				event->type = KBASE_PM_LOG_EVENT_MCU_STATE;
+				event->state.prev = prev_state;
+				event->state.next = backend->mcu_state;
+			}
 
 			dev_dbg(kbdev->dev, "MCU state transition: %s to %s\n",
 				kbase_mcu_state_to_string(prev_state),
@@ -1930,9 +1932,11 @@ static int kbase_pm_l2_update_state(struct kbase_device *kbdev)
 		if (backend->l2_state != prev_state) {
 			struct kbase_pm_event_log_event *event =
 					kbase_pm_add_log_event(kbdev);
-			event->type = KBASE_PM_LOG_EVENT_L2_STATE;
-			event->state.prev = prev_state;
-			event->state.next = backend->l2_state;
+			if (event) {
+				event->type = KBASE_PM_LOG_EVENT_L2_STATE;
+				event->state.prev = prev_state;
+				event->state.next = backend->l2_state;
+			}
 
 			dev_dbg(kbdev->dev, "L2 state transition: %s to %s\n",
 				kbase_l2_core_state_to_string(prev_state),
@@ -2357,9 +2361,11 @@ static int kbase_pm_shaders_update_state(struct kbase_device *kbdev)
 		if (backend->shaders_state != prev_state) {
 			struct kbase_pm_event_log_event *event =
 					kbase_pm_add_log_event(kbdev);
-			event->type = KBASE_PM_LOG_EVENT_SHADERS_STATE;
-			event->state.prev = prev_state;
-			event->state.next = backend->shaders_state;
+			if (event) {
+				event->type = KBASE_PM_LOG_EVENT_SHADERS_STATE;
+				event->state.prev = prev_state;
+				event->state.next = backend->shaders_state;
+			}
 
 			dev_dbg(kbdev->dev, "Shader state transition: %s to %s\n",
 				kbase_shader_core_state_to_string(prev_state),
@@ -2428,16 +2434,18 @@ static void kbase_pm_trace_power_state(struct kbase_device *kbdev)
 	{
 		struct kbase_pm_event_log_event *event =
 				kbase_pm_add_log_event(kbdev);
-		event->type = KBASE_PM_LOG_EVENT_CORES;
-		event->cores.l2 = kbase_pm_get_state(
-				kbdev, KBASE_PM_CORE_L2, ACTION_READY);
-		event->cores.shader = kbase_pm_get_state(
-				kbdev, KBASE_PM_CORE_SHADER, ACTION_READY);
-		event->cores.tiler = kbase_pm_get_state(
-				kbdev, KBASE_PM_CORE_TILER, ACTION_READY);
-		if (corestack_driver_control) {
-			event->cores.stack = kbase_pm_get_state(
-					kbdev, KBASE_PM_CORE_STACK, ACTION_READY);
+		if (event) {
+			event->type = KBASE_PM_LOG_EVENT_CORES;
+			event->cores.l2 = kbase_pm_get_state(
+					kbdev, KBASE_PM_CORE_L2, ACTION_READY);
+			event->cores.shader = kbase_pm_get_state(
+					kbdev, KBASE_PM_CORE_SHADER, ACTION_READY);
+			event->cores.tiler = kbase_pm_get_state(
+					kbdev, KBASE_PM_CORE_TILER, ACTION_READY);
+			if (corestack_driver_control) {
+				event->cores.stack = kbase_pm_get_state(
+						kbdev, KBASE_PM_CORE_STACK, ACTION_READY);
+			}
 		}
 	}
 
