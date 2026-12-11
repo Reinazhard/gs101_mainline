@@ -283,7 +283,7 @@ failed_input_alloc:
 }
 
 static inline void jd_resolve_dep(struct list_head *out_list, struct kbase_jd_atom *katom, u8 d,
-				  bool ctx_is_dying)
+				  bool ctx_is_dying, bool *need_to_try_schedule_context)
 {
 	u8 other_d = !d;
 
@@ -307,6 +307,17 @@ static inline void jd_resolve_dep(struct list_head *out_list, struct kbase_jd_at
 		}
 		other_dep_atom =
 			(struct kbase_jd_atom *)kbase_jd_katom_dep_atom(&dep_atom->dep[other_d]);
+
+		if ((dep_atom->atom_flags & KBASE_KATOM_FLAG_SIMPLE_FRAME_FRAGMENT) &&
+		    other_dep_atom &&
+		    (other_dep_atom->atom_flags & KBASE_KATOM_FLAG_DEFER_WHILE_POWEROFF)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&katom->kctx->kbdev->hwaccess_lock, flags);
+			other_dep_atom->atom_flags &= ~KBASE_KATOM_FLAG_DEFER_WHILE_POWEROFF;
+			spin_unlock_irqrestore(&katom->kctx->kbdev->hwaccess_lock, flags);
+			*need_to_try_schedule_context = true;
+		}
 
 		if (!dep_atom->in_jd_list &&
 		    (!other_dep_atom ||
@@ -651,7 +662,8 @@ bool kbase_jd_done_nolock(struct kbase_jd_atom *katom, bool post_immediately)
 		KBASE_DEBUG_ASSERT(katom->status == KBASE_JD_ATOM_STATE_COMPLETED);
 
 		for (i = 0; i < 2; i++)
-			jd_resolve_dep(&runnable_jobs, katom, i, kbase_ctx_flag(kctx, KCTX_DYING));
+			jd_resolve_dep(&runnable_jobs, katom, i, kbase_ctx_flag(kctx, KCTX_DYING),
+				       &need_to_try_schedule_context);
 
 		if (katom->core_req & BASE_JD_REQ_EXTERNAL_RESOURCES)
 			kbase_jd_post_external_resources(katom);
