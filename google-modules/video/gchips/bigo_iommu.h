@@ -17,5 +17,7 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 	     struct bigo_ioc_mapping *mapping);
 int bigo_unmap(struct bigo_inst *inst, struct bigo_ioc_mapping *mapping);
 int bigo_dma_sync(struct bigo_buf_sync *sync);
+int bigo_bufinfo_cache_init(void);
+void bigo_bufinfo_cache_exit(void);
 
 #endif //_BIGO_IOMMU_H_

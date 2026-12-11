@@ -12,6 +12,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/hashtable.h>
 #include <linux/kref.h>
 #include <linux/platform_device.h>
 #include <linux/wait.h>
@@ -30,7 +31,7 @@
 #define BO_MAX_PRIO 2
 
 struct bufinfo {
-	struct list_head list;
+	struct hlist_node hnode;
 	struct dma_buf *dmabuf;
 	struct sg_table *sgt;
 	struct dma_buf_attachment *attachment;
@@ -151,7 +152,7 @@ struct bigo_core {
 
 struct bigo_inst {
 	struct list_head list;
-	struct list_head buffers;
+	DECLARE_HASHTABLE(buffers, 5);
 	/* mutex protecting this data structure */
 	struct mutex lock;
 	struct kref refcount;

@@ -15,6 +15,22 @@
 
 #include "bigo_iommu.h"
 
+static struct kmem_cache *bigo_bufinfo_cache;
+
+int __init bigo_bufinfo_cache_init(void)
+{
+	bigo_bufinfo_cache = kmem_cache_create("bigo_bufinfo",
+					       sizeof(struct bufinfo), 0,
+					       SLAB_HWCACHE_ALIGN, NULL);
+	return bigo_bufinfo_cache ? 0 : -ENOMEM;
+}
+
+void bigo_bufinfo_cache_exit(void)
+{
+	kmem_cache_destroy(bigo_bufinfo_cache);
+	bigo_bufinfo_cache = NULL;
+}
+
 static void bigo_unmap_one(struct bufinfo *binfo)
 {
 	dma_buf_unmap_attachment_unlocked(binfo->attachment, binfo->sgt,
@@ -25,17 +41,22 @@ static void bigo_unmap_one(struct bufinfo *binfo)
 
 void bigo_unmap_all(struct bigo_inst *inst)
 {
-	struct bufinfo *curr, *next;
-	LIST_HEAD(unmap_list);
+	struct bufinfo *curr;
+	struct hlist_node *tmp;
+	HLIST_HEAD(unmap_list);
+	int bkt;
 
 	mutex_lock(&inst->lock);
-	list_splice_init(&inst->buffers, &unmap_list);
+	hash_for_each_safe(inst->buffers, bkt, tmp, curr, hnode) {
+		hash_del(&curr->hnode);
+		hlist_add_head(&curr->hnode, &unmap_list);
+	}
 	mutex_unlock(&inst->lock);
 
-	list_for_each_entry_safe(curr, next, &unmap_list, list) {
-		list_del(&curr->list);
+	hlist_for_each_entry_safe(curr, tmp, &unmap_list, hnode) {
+		hlist_del(&curr->hnode);
 		bigo_unmap_one(curr);
-		kfree(curr);
+		kmem_cache_free(bigo_bufinfo_cache, curr);
 	}
 }
 
@@ -44,7 +65,8 @@ static struct bufinfo *find_mapped_buf_locked(struct bigo_inst *inst,
 {
 	struct bufinfo *binfo;
 
-	list_for_each_entry(binfo, &inst->buffers, list) {
+	hash_for_each_possible(inst->buffers, binfo, hnode,
+			       (unsigned long)dmabuf) {
 		if (binfo->dmabuf == dmabuf)
 			return binfo;
 	}
@@ -80,7 +102,7 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 	}
 	mutex_unlock(&inst->lock);
 
-	binfo = kzalloc(sizeof(*binfo), GFP_KERNEL);
+	binfo = kmem_cache_zalloc(bigo_bufinfo_cache, GFP_KERNEL);
 	if (!binfo) {
 		dma_buf_put(dmabuf);
 		return -ENOMEM;
@@ -94,10 +116,8 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 		goto fail_attach;
 	}
 
-#if IS_ENABLED(CONFIG_SOC_ZUMA)
 	if (mapping->skip_cmo)
 		binfo->attachment->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
-#endif
 
 	binfo->sgt = dma_buf_map_attachment_unlocked(binfo->attachment,
 						     DMA_BIDIRECTIONAL);
@@ -143,11 +163,11 @@ int bigo_map(struct bigo_core *core, struct bigo_inst *inst,
 		mapping->iova = existing->iova;
 		mutex_unlock(&inst->lock);
 		bigo_unmap_one(binfo);
-		kfree(binfo);
+		kmem_cache_free(bigo_bufinfo_cache, binfo);
 		return 0;
 	}
 	mapping->iova = binfo->iova;
-	list_add_tail(&binfo->list, &inst->buffers);
+	hash_add(inst->buffers, &binfo->hnode, (unsigned long)dmabuf);
 	mutex_unlock(&inst->lock);
 	return 0;
 
@@ -158,24 +178,36 @@ fail_map_attachment:
 	dma_buf_detach(binfo->dmabuf, binfo->attachment);
 fail_attach:
 	dma_buf_put(binfo->dmabuf);
-	kfree(binfo);
+	kmem_cache_free(bigo_bufinfo_cache, binfo);
 	return rc;
 }
 
 int bigo_unmap(struct bigo_inst *inst, struct bigo_ioc_mapping *mapping)
 {
-	struct bufinfo *curr, *next;
+	struct bufinfo *curr;
+	struct hlist_node *tmp;
 	struct bufinfo *found = NULL;
 	struct dma_buf *dmabuf;
+	int bkt;
 
 	dmabuf = dma_buf_get(mapping->fd);
 	mutex_lock(&inst->lock);
-	list_for_each_entry_safe(curr, next, &inst->buffers, list) {
-		if (!IS_ERR(dmabuf) ? curr->dmabuf == dmabuf :
-				      curr->fd == mapping->fd) {
-			list_del(&curr->list);
-			found = curr;
-			break;
+	if (!IS_ERR(dmabuf)) {
+		hash_for_each_possible_safe(inst->buffers, curr, tmp, hnode,
+					    (unsigned long)dmabuf) {
+			if (curr->dmabuf == dmabuf) {
+				hash_del(&curr->hnode);
+				found = curr;
+				break;
+			}
+		}
+	} else {
+		hash_for_each_safe(inst->buffers, bkt, tmp, curr, hnode) {
+			if (curr->fd == mapping->fd) {
+				hash_del(&curr->hnode);
+				found = curr;
+				break;
+			}
 		}
 	}
 	mutex_unlock(&inst->lock);
@@ -186,7 +218,7 @@ int bigo_unmap(struct bigo_inst *inst, struct bigo_ioc_mapping *mapping)
 		return -ENOENT;
 
 	bigo_unmap_one(found);
-	kfree(found);
+	kmem_cache_free(bigo_bufinfo_cache, found);
 	return 0;
 }
 

@@ -163,7 +163,7 @@ static int bigo_open(struct inode *inode, struct file *file)
 		goto err;
 	}
 	INIT_LIST_HEAD(&inst->list);
-	INIT_LIST_HEAD(&inst->buffers);
+	hash_init(inst->buffers);
 	INIT_LIST_HEAD(&inst->job.list);
 	kref_init(&inst->refcount);
 	mutex_init(&inst->lock);
@@ -1092,7 +1092,29 @@ static struct platform_driver bigo_driver = {
 	},
 };
 
-module_platform_driver(bigo_driver);
+static int __init bigo_init(void)
+{
+	int rc;
+
+	rc = bigo_bufinfo_cache_init();
+	if (rc)
+		return rc;
+
+	rc = platform_driver_register(&bigo_driver);
+	if (rc)
+		bigo_bufinfo_cache_exit();
+
+	return rc;
+}
+
+static void __exit bigo_exit(void)
+{
+	platform_driver_unregister(&bigo_driver);
+	bigo_bufinfo_cache_exit();
+}
+
+module_init(bigo_init);
+module_exit(bigo_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Vinay Kalia <vinaykalia@google.com>");
