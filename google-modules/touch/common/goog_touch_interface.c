@@ -4638,10 +4638,11 @@ void goog_init_options(struct goog_touch_interface *gti,
 	}
 }
 
-int goog_pm_wake_lock_nosync(struct goog_touch_interface *gti,
-		enum gti_pm_wakelock_type type, bool skip_pm_resume)
+static int goog_pm_wake_lock_internal(struct goog_touch_interface *gti,
+		enum gti_pm_wakelock_type type, bool skip_pm_resume,
+		bool *need_flush)
 {
-	struct gti_pm* pm = NULL;
+	struct gti_pm *pm = NULL;
 
 	if ((gti == NULL) || !gti->pm.enabled)
 		return -ENODEV;
@@ -4669,6 +4670,10 @@ int goog_pm_wake_lock_nosync(struct goog_touch_interface *gti,
 	pm->locks |= type;
 
 	if (skip_pm_resume) {
+		if (need_flush)
+			/* Pairs with smp_store_release() in goog_pm_resume(). */
+			*need_flush = (smp_load_acquire(&pm->state) != GTI_PM_RESUME) ||
+				      pm->update_state;
 		mutex_unlock(&pm->lock_mutex);
 		return 0;
 	}
@@ -4677,25 +4682,30 @@ int goog_pm_wake_lock_nosync(struct goog_touch_interface *gti,
 	pm->update_state = true;
 	if (gti->event_wq != NULL)
 		queue_work(gti->event_wq, &pm->state_update_work);
+	if (need_flush)
+		*need_flush = true;
 	mutex_unlock(&pm->lock_mutex);
 	return 0;
+}
+
+int goog_pm_wake_lock_nosync(struct goog_touch_interface *gti,
+		enum gti_pm_wakelock_type type, bool skip_pm_resume)
+{
+	return goog_pm_wake_lock_internal(gti, type, skip_pm_resume, NULL);
 }
 EXPORT_SYMBOL_GPL(goog_pm_wake_lock_nosync);
 
 int goog_pm_wake_lock(struct goog_touch_interface *gti,
 		enum gti_pm_wakelock_type type, bool skip_pm_resume)
 {
-	struct gti_pm* pm = NULL;
-	int ret = 0;
+	bool need_flush = false;
+	int ret;
 
-	if ((gti == NULL) || !gti->pm.enabled)
-		return -ENODEV;
-	pm = &gti->pm;
-
-	ret = goog_pm_wake_lock_nosync(gti, type, skip_pm_resume);
-	if (ret < 0) return ret;
-	if (gti->event_wq != NULL)
-		flush_workqueue(gti->event_wq);
+	ret = goog_pm_wake_lock_internal(gti, type, skip_pm_resume, &need_flush);
+	if (ret < 0)
+		return ret;
+	if (need_flush && gti->event_wq != NULL)
+		flush_work(&gti->pm.state_update_work);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(goog_pm_wake_lock);
@@ -4840,7 +4850,8 @@ static void goog_pm_resume(struct gti_pm *pm)
 	 * could base on up-to-date mf_mode to change accordingly.
 	 */
 	gti->mf_state = GTI_MF_STATE_FILTERED;
-	pm->state = GTI_PM_RESUME;
+	/* Order resume work completion before publishing GTI_PM_RESUME. */
+	smp_store_release(&pm->state, GTI_PM_RESUME);
 }
 
 void goog_pm_state_update_work(struct work_struct *work) {
