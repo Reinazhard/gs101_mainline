@@ -150,7 +150,6 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 	struct mfc_raw_info *raw;
 	unsigned int index = vb->index;
 	struct mfc_buf *buf = vb_to_mfc_buf(vb);
-	struct dma_buf *bufcon_dmabuf[MFC_MAX_PLANES];
 	int i;
 	size_t buf_size;
 
@@ -197,18 +196,20 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 			}
 		}
 
+#if IS_ENABLED(CONFIG_MFC_USE_DMABUF_CONTAINER)
 		for (i = 0; i < ctx->src_fmt->mem_planes; i++) {
-			bufcon_dmabuf[i] = dma_buf_get(vb->planes[i].m.fd);
-			if (IS_ERR(bufcon_dmabuf[i])) {
+			struct dma_buf *dbuf = vb->planes[i].dbuf;
+
+			if (!dbuf) {
 				mfc_ctx_err("failed to get bufcon dmabuf\n");
 				goto err_mem_put;
 			}
 
-			buf->num_bufs_in_batch = mfc_bufcon_get_buf_count(bufcon_dmabuf[i]);
-			mfc_debug(3, "[BUFCON] num bufs in batch: %d\n", buf->num_bufs_in_batch);
+			buf->num_bufs_in_batch = mfc_bufcon_get_buf_count(dbuf);
+			mfc_debug(3, "[BUFCON] num bufs in batch: %d\n",
+				  buf->num_bufs_in_batch);
 			if (buf->num_bufs_in_batch == 0) {
 				mfc_ctx_err("[BUFCON] bufs count couldn't be zero\n");
-				dma_buf_put(bufcon_dmabuf[i]);
 				goto err_mem_put;
 			}
 
@@ -221,21 +222,21 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 			}
 
 			if (buf->num_bufs_in_batch > 0) {
-				if (mfc_bufcon_get_daddr(ctx, buf, bufcon_dmabuf[i], i)) {
+				if (mfc_bufcon_get_daddr(ctx, buf, dbuf, i)) {
 					mfc_ctx_err("[BUFCON] failed to get daddr[%d] in buffer container\n", i);
-					dma_buf_put(bufcon_dmabuf[i]);
 					goto err_mem_put;
 				}
 
 				ctx->framerate = buf->num_valid_bufs * ENC_DEFAULT_CAM_CAPTURE_FPS;
 				mfc_debug(3, "[BUFCON] framerate: %ld\n", ctx->framerate);
-
-				dma_buf_put(bufcon_dmabuf[i]);
-			} else {
-				dma_buf_put(bufcon_dmabuf[i]);
-				mfc_calc_base_addr(ctx, vb, ctx->src_fmt);
 			}
 		}
+		if (!buf->num_bufs_in_batch)
+			mfc_calc_base_addr(ctx, vb, ctx->src_fmt);
+#else
+		buf->num_bufs_in_batch = 0;
+		mfc_calc_base_addr(ctx, vb, ctx->src_fmt);
+#endif
 
 		if (call_cop(ctx, to_buf_ctrls, ctx, &ctx->src_ctrls[index]) < 0)
 			mfc_ctx_err("failed in to_buf_ctrls\n");
@@ -254,6 +255,7 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 	mfc_debug_leave();
 	return 0;
 
+#if IS_ENABLED(CONFIG_MFC_USE_DMABUF_CONTAINER)
 err_mem_put:
 	if (buf->num_bufs_in_batch > 0) {
 		while (--i >= 0)
@@ -261,6 +263,7 @@ err_mem_put:
 	}
 
 	return -ENOMEM;
+#endif
 }
 
 static void mfc_enc_buf_finish(struct vb2_buffer *vb)
