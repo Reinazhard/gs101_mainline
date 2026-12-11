@@ -502,9 +502,9 @@ static void get_and_init_fw_core_dump(struct kbase_device *kbdev, struct sscd_se
 			write_size = size < core_dump_size ? min(core_dump_size - size, (size_t) FW_PAGE_SIZE) : 0;
 			if (write_size)
 			{
-				p = kmap_atomic(page);
+				p = kmap_local_page(page);
 				memcpy(fw_core_dump->core_dump + size, p, write_size);
-				kunmap_atomic(p);
+				kunmap_local(p);
 			}
 			size += FW_PAGE_SIZE;
 
