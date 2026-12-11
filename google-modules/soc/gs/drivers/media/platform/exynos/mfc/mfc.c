@@ -133,6 +133,9 @@ static void __mfc_deinit_dec_ctx(struct mfc_ctx *ctx)
 	if (dec->hdr10_plus_full)
 		vfree(dec->hdr10_plus_full);
 
+	kfree(dec->unmap_ring);
+	dec->unmap_ring = NULL;
+
 	if (dec->hdr10_plus_info)
 		vfree(dec->hdr10_plus_info);
 
@@ -205,7 +208,8 @@ static int __mfc_init_dec_ctx(struct mfc_ctx *ctx)
 	dec->sh_handle_dpb.fd = -1;
 	mutex_init(&dec->dpb_mutex);
 	spin_lock_init(&dec->unmap_lock);
-	INIT_LIST_HEAD(&dec->unmap_list);
+	dec->unmap_ring = kcalloc(MFC_DPB_UNMAP_RING_SIZE,
+				  sizeof(*dec->unmap_ring), GFP_KERNEL);
 	INIT_WORK(&dec->unmap_work, mfc_dpb_unmap_worker);
 	mutex_init(&ctx->cpb_mutex);
 

@@ -2135,8 +2135,17 @@ struct mfc_dec {
 	/* for Dynamic DPB */
 	struct dpb_table dpb[MFC_MAX_DPBS];
 	struct mutex dpb_mutex;
+#define MFC_DPB_UNMAP_RING_SIZE 128
 	spinlock_t unmap_lock;
-	struct list_head unmap_list;
+	struct mfc_dpb_unmap_entry {
+		int num_planes;
+		bool skip_lazy_unmap;
+		struct dma_buf *dmabufs[MFC_MAX_PLANES];
+		struct dma_buf_attachment *attach[MFC_MAX_PLANES];
+		struct sg_table *sgt[MFC_MAX_PLANES];
+	} *unmap_ring;
+	u32 unmap_head;
+	u32 unmap_tail;
 	struct work_struct unmap_work;
 	unsigned long dpb_table_used;
 	struct dec_dpb_ref_info *ref_info;

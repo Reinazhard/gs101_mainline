@@ -351,15 +351,6 @@ err_get_daddr:
 }
 #endif
 
-struct mfc_dpb_unmap_entry {
-	struct list_head list;
-	int num_planes;
-	bool skip_lazy_unmap;
-	struct dma_buf *dmabufs[MFC_MAX_PLANES];
-	struct dma_buf_attachment *attach[MFC_MAX_PLANES];
-	struct sg_table *sgt[MFC_MAX_PLANES];
-};
-
 static void __mfc_unmap_dpb_entry(struct mfc_dpb_unmap_entry *entry)
 {
 	int i;
@@ -380,23 +371,28 @@ static void __mfc_unmap_dpb_entry(struct mfc_dpb_unmap_entry *entry)
 		if (entry->dmabufs[i])
 			dma_buf_put(entry->dmabufs[i]);
 	}
-	kfree(entry);
 }
 
 void mfc_dpb_unmap_worker(struct work_struct *work)
 {
 	struct mfc_dec *dec = container_of(work, struct mfc_dec, unmap_work);
-	struct mfc_dpb_unmap_entry *entry, *tmp;
-	LIST_HEAD(local_list);
+	struct mfc_dpb_unmap_entry entry;
 	unsigned long flags;
+	bool has_entry;
 
-	spin_lock_irqsave(&dec->unmap_lock, flags);
-	list_splice_init(&dec->unmap_list, &local_list);
-	spin_unlock_irqrestore(&dec->unmap_lock, flags);
+	for (;;) {
+		spin_lock_irqsave(&dec->unmap_lock, flags);
+		has_entry = dec->unmap_ring && dec->unmap_head != dec->unmap_tail;
+		if (has_entry) {
+			entry = dec->unmap_ring[dec->unmap_tail & (MFC_DPB_UNMAP_RING_SIZE - 1)];
+			dec->unmap_tail++;
+		}
+		spin_unlock_irqrestore(&dec->unmap_lock, flags);
 
-	list_for_each_entry_safe(entry, tmp, &local_list, list) {
-		list_del(&entry->list);
-		__mfc_unmap_dpb_entry(entry);
+		if (!has_entry)
+			break;
+
+		__mfc_unmap_dpb_entry(&entry);
 	}
 }
 
@@ -404,17 +400,12 @@ void mfc_put_iovmm_deferred(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_
 {
 	struct mfc_dev *dev = ctx->dev;
 	struct mfc_dec *dec = ctx->dec_priv;
-	struct mfc_dpb_unmap_entry *entry;
+	struct mfc_dpb_unmap_entry entry;
 	unsigned long flags;
+	bool queued = false;
 	int i;
 
-	if (!dec || num_planes <= 0 || num_planes > MFC_MAX_PLANES) {
-		mfc_put_iovmm(ctx, dpb, num_planes, index);
-		return;
-	}
-
-	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
-	if (!entry) {
+	if (!dec || !dec->unmap_ring || num_planes <= 0 || num_planes > MFC_MAX_PLANES) {
 		mfc_put_iovmm(ctx, dpb, num_planes, index);
 		return;
 	}
@@ -422,14 +413,29 @@ void mfc_put_iovmm_deferred(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_
 	MFC_TRACE_CTX("DPB[%d] fd: %d addr: %#llx put(%d)\n",
 			index, dpb[index].fd[0], dpb[index].addr[0], dpb[index].mapcnt);
 
-	entry->num_planes = num_planes;
-	entry->skip_lazy_unmap = (dev->skip_lazy_unmap || ctx->skip_lazy_unmap);
+	entry.num_planes = num_planes;
+	entry.skip_lazy_unmap = (dev->skip_lazy_unmap || ctx->skip_lazy_unmap);
 
 	for (i = 0; i < num_planes; i++) {
-		entry->dmabufs[i] = dpb[index].dmabufs[i];
-		entry->attach[i] = dpb[index].attach[i];
-		entry->sgt[i] = dpb[index].sgt[i];
+		entry.dmabufs[i] = dpb[index].dmabufs[i];
+		entry.attach[i] = dpb[index].attach[i];
+		entry.sgt[i] = dpb[index].sgt[i];
+	}
 
+	spin_lock_irqsave(&dec->unmap_lock, flags);
+	if ((dec->unmap_head - dec->unmap_tail) < MFC_DPB_UNMAP_RING_SIZE) {
+		dec->unmap_ring[dec->unmap_head & (MFC_DPB_UNMAP_RING_SIZE - 1)] = entry;
+		dec->unmap_head++;
+		queued = true;
+	}
+	spin_unlock_irqrestore(&dec->unmap_lock, flags);
+
+	if (!queued) {
+		mfc_put_iovmm(ctx, dpb, num_planes, index);
+		return;
+	}
+
+	for (i = 0; i < num_planes; i++) {
 		dpb[index].fd[i] = -1;
 		dpb[index].addr[i] = 0;
 		dpb[index].attach[i] = NULL;
@@ -450,9 +456,6 @@ void mfc_put_iovmm_deferred(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_
 		dpb[index].mapcnt = 0;
 	}
 
-	spin_lock_irqsave(&dec->unmap_lock, flags);
-	list_add_tail(&entry->list, &dec->unmap_list);
-	spin_unlock_irqrestore(&dec->unmap_lock, flags);
 	schedule_work(&dec->unmap_work);
 }
 
