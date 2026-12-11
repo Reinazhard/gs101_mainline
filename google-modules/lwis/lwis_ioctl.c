@@ -77,11 +77,14 @@ static void ioctl_pr_err(struct lwis_device *lwis_dev, unsigned int ioctl_type, 
 	}
 }
 
+#define LWIS_IO_BATCH_STACK_BUF_SIZE 64
+
 static int register_read(struct lwis_device *lwis_dev, struct lwis_io_entry *read_entry,
 			 struct lwis_io_entry *user_msg)
 {
 	int ret = 0;
 	uint8_t *user_buf;
+	uint8_t stack_buf[LWIS_IO_BATCH_STACK_BUF_SIZE];
 	bool batch_mode = false;
 
 	if (read_entry->type == LWIS_IO_ENTRY_READ_BATCH ||
@@ -91,13 +94,17 @@ static int register_read(struct lwis_device *lwis_dev, struct lwis_io_entry *rea
 		batch_mode = true;
 		/* Save the userspace buffer address */
 		user_buf = read_entry->rw_batch.buf;
-		/* Allocate read buffer */
-		read_entry->rw_batch.buf =
-			kvmalloc(read_entry->rw_batch.size_in_bytes, GFP_KERNEL);
-		if (!read_entry->rw_batch.buf) {
-			dev_err_ratelimited(lwis_dev->dev,
-					    "Failed to allocate register read buffer\n");
-			return -ENOMEM;
+		if (read_entry->rw_batch.size_in_bytes <= sizeof(stack_buf)) {
+			read_entry->rw_batch.buf = stack_buf;
+		} else {
+			/* Allocate read buffer */
+			read_entry->rw_batch.buf =
+				kvmalloc(read_entry->rw_batch.size_in_bytes, GFP_KERNEL);
+			if (!read_entry->rw_batch.buf) {
+				dev_err_ratelimited(lwis_dev->dev,
+						    "Failed to allocate register read buffer\n");
+				return -ENOMEM;
+			}
 		}
 	} else if (read_entry->type != LWIS_IO_ENTRY_READ &&
 		   read_entry->type != LWIS_IO_ENTRY_READ_V2) {
@@ -132,7 +139,8 @@ static int register_read(struct lwis_device *lwis_dev, struct lwis_io_entry *rea
 
 reg_read_exit:
 	if (batch_mode) {
-		kvfree(read_entry->rw_batch.buf);
+		if (read_entry->rw_batch.buf != stack_buf)
+			kvfree(read_entry->rw_batch.buf);
 		read_entry->rw_batch.buf = NULL;
 	}
 	return ret;
@@ -142,6 +150,7 @@ static int register_write(struct lwis_device *lwis_dev, struct lwis_io_entry *wr
 {
 	int ret = 0;
 	uint8_t *user_buf;
+	uint8_t stack_buf[LWIS_IO_BATCH_STACK_BUF_SIZE];
 	bool batch_mode = false;
 
 	if (write_entry->type == LWIS_IO_ENTRY_WRITE_BATCH ||
@@ -151,13 +160,17 @@ static int register_write(struct lwis_device *lwis_dev, struct lwis_io_entry *wr
 		batch_mode = true;
 		/* Save the userspace buffer address */
 		user_buf = write_entry->rw_batch.buf;
-		/* Allocate write buffer and copy contents from userspace */
-		write_entry->rw_batch.buf =
-			kvmalloc(write_entry->rw_batch.size_in_bytes, GFP_KERNEL);
-		if (!write_entry->rw_batch.buf) {
-			dev_err_ratelimited(lwis_dev->dev,
-					    "Failed to allocate register write buffer\n");
-			return -ENOMEM;
+		if (write_entry->rw_batch.size_in_bytes <= sizeof(stack_buf)) {
+			write_entry->rw_batch.buf = stack_buf;
+		} else {
+			/* Allocate write buffer and copy contents from userspace */
+			write_entry->rw_batch.buf =
+				kvmalloc(write_entry->rw_batch.size_in_bytes, GFP_KERNEL);
+			if (!write_entry->rw_batch.buf) {
+				dev_err_ratelimited(lwis_dev->dev,
+						    "Failed to allocate register write buffer\n");
+				return -ENOMEM;
+			}
 		}
 
 		if (copy_from_user(write_entry->rw_batch.buf, (void __user *)user_buf,
@@ -180,7 +193,8 @@ static int register_write(struct lwis_device *lwis_dev, struct lwis_io_entry *wr
 
 reg_write_exit:
 	if (batch_mode) {
-		kvfree(write_entry->rw_batch.buf);
+		if (write_entry->rw_batch.buf != stack_buf)
+			kvfree(write_entry->rw_batch.buf);
 		write_entry->rw_batch.buf = NULL;
 	}
 	return ret;
