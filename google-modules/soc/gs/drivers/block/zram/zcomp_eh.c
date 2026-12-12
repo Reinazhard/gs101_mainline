@@ -9,75 +9,70 @@
 
 static struct kmem_cache *zcomp_cookie_cachep;
 
-static int zcomp_flush(struct zcomp_eh *zcomp_eh)
+struct zcomp_eh_plug_cb {
+	struct blk_plug_cb cb;
+	struct list_head req_list;
+	unsigned int count;
+};
+
+static int zcomp_flush_list(struct zcomp_eh *zcomp_eh,
+			    struct list_head *req_list, unsigned int *count)
 {
-	int err = 0;
-	LIST_HEAD(req_list);
+	unsigned int nr = *count;
+	int err;
 
-	spin_lock(&zcomp_eh->request_lock);
-	list_splice_init(&zcomp_eh->request_list, &req_list);
-	zcomp_eh->pend_request = 0;
-	spin_unlock(&zcomp_eh->request_lock);
-
-	if (!list_empty(&req_list)) {
-		struct zcomp_cookie *first;
-
-		first = list_first_entry(&req_list, struct zcomp_cookie, list);
-		zram_perf_inc(first->zram, ZRAM_PERF_PLUG_FLUSHES);
+	if (!nr || list_empty(req_list)) {
+		*count = 0;
+		return 0;
 	}
 
-	while (!list_empty(&req_list)) {
-		struct zcomp_cookie *cookie;
+	zram_perf_inc(list_first_entry(req_list, struct zcomp_cookie, list)->zram,
+		      ZRAM_PERF_PLUG_FLUSHES);
 
-		cookie = list_last_entry(&req_list, struct zcomp_cookie, list);
-		list_del(&cookie->list);
-
-		err = eh_compress_page(zcomp_eh->eh_dev, cookie->page, cookie);
-		if (!err)
-			continue;
-
+	err = eh_compress_batch(zcomp_eh->eh_dev, req_list, nr);
+	if (unlikely(err)) {
 		/*
-		 * Refused: admission is closed, so every further submission
-		 * would be refused too. Put this cookie back at the tail --
-		 * where it came from, so it stays the oldest -- and keep the
-		 * rest of the batch behind it, live for a later flush.
-		 * Dropping them, as this used to, took each cookie's BIO
-		 * reference with it: the submitter waits on a BIO nothing will
-		 * complete, holding its page, and the write is lost.
+		 * Admission closed (suspend/remove): park the refused batch on
+		 * the shared fallback list so eh_resume() -> zcomp_eh_drain()
+		 * or zcomp_eh_destroy() -> zcomp_abandon_requests() retires it.
 		 */
-		list_add_tail(&cookie->list, &req_list);
-		break;
-	}
-
-	if (err) {
-		struct zcomp_cookie *cookie;
-		unsigned int requeued = 0;
-
-		list_for_each_entry(cookie, &req_list, list)
-			requeued++;
-
 		spin_lock(&zcomp_eh->request_lock);
-		list_splice_tail(&req_list, &zcomp_eh->request_list);
-		zcomp_eh->pend_request += requeued;
+		list_splice_tail_init(req_list, &zcomp_eh->request_list);
+		zcomp_eh->pend_request += nr;
 		spin_unlock(&zcomp_eh->request_lock);
 	}
 
+	*count = 0;
 	return err;
+}
+
+static int zcomp_flush(struct zcomp_eh *zcomp_eh)
+{
+	LIST_HEAD(req_list);
+	unsigned int count;
+
+	spin_lock(&zcomp_eh->request_lock);
+	list_splice_init(&zcomp_eh->request_list, &req_list);
+	count = zcomp_eh->pend_request;
+	zcomp_eh->pend_request = 0;
+	spin_unlock(&zcomp_eh->request_lock);
+
+	return zcomp_flush_list(zcomp_eh, &req_list, &count);
 }
 
 static void zcomp_unplug(struct blk_plug_cb *cb, bool from_schedule)
 {
-	zcomp_flush((struct zcomp_eh *)(cb->data));
-	kfree(cb);
+	struct zcomp_eh_plug_cb *plug_cb =
+		container_of(cb, struct zcomp_eh_plug_cb, cb);
+	struct zcomp_eh *zcomp_eh = cb->data;
+
+	if (plug_cb->count)
+		zcomp_flush_list(zcomp_eh, &plug_cb->req_list, &plug_cb->count);
+	kfree(plug_cb);
 }
 
 /*
- * Hand every batched request to the device, whoever is holding it.
- *
- * The request list is shared, so this releases cookies still sitting on
- * other tasks' plugs as well -- which is the point. eh_suspend() calls it,
- * because a task the freezer has stopped will never unplug, and anything it
- * is still holding would otherwise be stranded with the clock gated.
+ * Hand any cookies parked on the suspend fallback list back to the device.
  */
 static void zcomp_eh_drain(void *priv)
 {
@@ -85,9 +80,8 @@ static void zcomp_eh_drain(void *priv)
 	unsigned int noio_flag;
 
 	/*
-	 * This runs on behalf of the suspending task, not the submitter, so it
-	 * does not carry the submitter's PF_MEMALLOC, which eh_compress_page()
-	 * and the backends need to make progress under memory pressure.
+	 * This runs on behalf of the suspending/resuming task, not the
+	 * submitter, so it does not carry the submitter's PF_MEMALLOC.
 	 */
 	noio_flag = memalloc_noreclaim_save();
 	zcomp_flush(zcomp_eh);
@@ -95,137 +89,9 @@ static void zcomp_eh_drain(void *priv)
 }
 
 /*
- * If there is room in the batch, append the cookie to the request list and
- * return true; otherwise return false.
- *
- * The limit is checked under the same lock that takes the cookie, rather
- * than in a separate locked read beforehand. request_lock is shared by every
- * CPU submitting to this device, so the old check-then-append pair paid for
- * it twice on every page.
- */
-static bool zcomp_append_request(struct zcomp_eh *zcomp_eh,
-				 struct zcomp_cookie *cookie)
-{
-	bool appended = false;
-
-	spin_lock(&zcomp_eh->request_lock);
-	if (zcomp_eh->pend_request < ZCOMP_BLK_MAX_REQUEST_COUNT) {
-		list_add(&cookie->list, &zcomp_eh->request_list);
-		zcomp_eh->pend_request++;
-		appended = true;
-	}
-	spin_unlock(&zcomp_eh->request_lock);
-
-	if (appended)
-		zram_perf_inc(cookie->zram, ZRAM_PERF_PLUG_APPENDED);
-
-	return appended;
-}
-
-/*
- * Must not be called with cookie_pool.lock held: it allocates
- * BATCH_ZCOMP_REQUEST cookies and takes the lock itself, for the splice
- * only.
- */
-static bool refill_zcomp_cookie(struct zcomp_eh *zcomp_eh)
-{
-	int i, allocated = 0;
-	struct zcomp_cookie *cookie;
-	LIST_HEAD(local_list);
-
-	/*
-	 * Sleeping is fine here: alloc_zcomp_cookie() drops the pool lock
-	 * before calling in, and cannot be reached from interrupt context.
-	 * GFP_ATOMIC gave this a way to fail that would have propagated all
-	 * the way up as a failed swap-out, which reclaim only retries.
-	 */
-	for (i = 0; i < BATCH_ZCOMP_REQUEST; i++) {
-		cookie = kmem_cache_alloc(zcomp_cookie_cachep, GFP_KERNEL);
-		if (!cookie)
-			break;
-		list_add(&cookie->list, &local_list);
-		allocated++;
-	}
-
-	if (allocated) {
-		spin_lock(&zcomp_eh->cookie_pool.lock);
-		list_splice(&local_list, &zcomp_eh->cookie_pool.head);
-		zcomp_eh->cookie_pool.count += allocated;
-		spin_unlock(&zcomp_eh->cookie_pool.lock);
-	}
-
-	return allocated == 0;
-}
-
-static struct zcomp_cookie *alloc_zcomp_cookie(struct zcomp_eh *zcomp_eh,
-					       struct zram *zram)
-{
-	struct zcomp_cookie *cookie = NULL;
-
-	WARN_ON(in_interrupt());
-
-	spin_lock(&zcomp_eh->cookie_pool.lock);
-	if (list_empty(&zcomp_eh->cookie_pool.head)) {
-		spin_unlock(&zcomp_eh->cookie_pool.lock);
-		zram_perf_inc(zram, ZRAM_PERF_COOKIE_REFILLS);
-		if (refill_zcomp_cookie(zcomp_eh))
-			return NULL;
-		spin_lock(&zcomp_eh->cookie_pool.lock);
-	}
-
-	if (unlikely(list_empty(&zcomp_eh->cookie_pool.head)))
-		goto out;
-
-	cookie = list_first_entry(&zcomp_eh->cookie_pool.head,
-					struct zcomp_cookie, list);
-	list_del(&cookie->list);
-	zcomp_eh->cookie_pool.count--;
-out:
-	spin_unlock(&zcomp_eh->cookie_pool.lock);
-
-	return cookie;
-}
-
-static void free_zcomp_cookie(struct zcomp_eh *zcomp_eh, struct zcomp_cookie *cookie)
-{
-	LIST_HEAD(released);
-	struct zcomp_cookie *victim;
-
-	spin_lock(&zcomp_eh->cookie_pool.lock);
-	list_add(&cookie->list, &zcomp_eh->cookie_pool.head);
-	zcomp_eh->cookie_pool.count++;
-
-	if (zcomp_eh->cookie_pool.count >= BATCH_ZCOMP_REQUEST * 2) {
-		int i;
-
-		/*
-		 * Take the surplus off the pool but free it after dropping
-		 * the lock. Freeing a whole batch with the lock held stalls
-		 * every other CPU trying to allocate or return a cookie, and
-		 * this runs on the compression thread's completion path.
-		 */
-		for (i = 0; i < BATCH_ZCOMP_REQUEST; i++) {
-			victim = list_last_entry(&zcomp_eh->cookie_pool.head,
-						 struct zcomp_cookie, list);
-			list_del(&victim->list);
-			zcomp_eh->cookie_pool.count--;
-			list_add(&victim->list, &released);
-		}
-	}
-	spin_unlock(&zcomp_eh->cookie_pool.lock);
-
-	while ((victim = list_first_entry_or_null(&released,
-						  struct zcomp_cookie, list))) {
-		list_del(&victim->list);
-		kmem_cache_free(zcomp_cookie_cachep, victim);
-	}
-}
-
-/*
- * Retire batched cookies the device refused. zcomp_flush() hands such a
- * cookie back to request_list for a later flush that cannot come once
- * this object is gone, so the BIO reference zcomp_eh_compress() took
- * would never be dropped and the cookie would never return to the pool.
+ * Retire batched cookies the device refused. zcomp_flush_list() parks refused
+ * cookies on request_list for a later flush that cannot come once this object
+ * is gone, so fail their BIOs and free them here.
  */
 static void zcomp_abandon_requests(struct zcomp_eh *zcomp_eh)
 {
@@ -237,41 +103,12 @@ static void zcomp_abandon_requests(struct zcomp_eh *zcomp_eh)
 	zcomp_eh->pend_request = 0;
 	spin_unlock(&zcomp_eh->request_lock);
 
-	if (!list_empty(&req_list)) {
-		struct zcomp_cookie *first;
-
-		first = list_first_entry(&req_list, struct zcomp_cookie, list);
-		zram_perf_inc(first->zram, ZRAM_PERF_PLUG_FLUSHES);
-	}
-
 	while ((cookie = list_first_entry_or_null(&req_list,
 						  struct zcomp_cookie, list))) {
 		list_del(&cookie->list);
 		bio_io_error(cookie->bio);
-		free_zcomp_cookie(zcomp_eh, cookie);
-	}
-}
-
-static void init_zcomp_cookie_pool(struct zcomp_eh *zcomp_eh)
-{
-	INIT_LIST_HEAD(&zcomp_eh->cookie_pool.head);
-	spin_lock_init(&zcomp_eh->cookie_pool.lock);
-	zcomp_eh->cookie_pool.count = 0;
-}
-
-static void destroy_zcomp_cookie_pool(struct zcomp_eh *zcomp_eh)
-{
-	struct zcomp_cookie *cookie;
-
-	spin_lock(&zcomp_eh->cookie_pool.lock);
-	while (!list_empty(&zcomp_eh->cookie_pool.head)) {
-		cookie = list_first_entry(&zcomp_eh->cookie_pool.head,
-					struct zcomp_cookie, list);
-		list_del(&cookie->list);
 		kmem_cache_free(zcomp_cookie_cachep, cookie);
-		zcomp_eh->cookie_pool.count--;
 	}
-	spin_unlock(&zcomp_eh->cookie_pool.lock);
 }
 
 static struct zcomp_eh_done_batch *zcomp_eh_get_batch(struct zcomp_eh *zcomp_eh)
@@ -290,6 +127,7 @@ static void zcomp_eh_done_run(struct zcomp_eh *zcomp_eh,
 			      struct zcomp_eh_done_batch *batch,
 			      bool inline_run)
 {
+	void *cookies[ZCOMP_EH_DONE_BATCH_SIZE];
 	unsigned int i, nr = batch->nr;
 
 	for (i = 0; i < nr; i++) {
@@ -305,9 +143,10 @@ static void zcomp_eh_done_run(struct zcomp_eh *zcomp_eh,
 			      ZRAM_PERF_DONE_INLINE_PAGES :
 			      ZRAM_PERF_DONE_WQ_PAGES);
 #endif
-		free_zcomp_cookie(zcomp_eh, it->cookie);
+		cookies[i] = it->cookie;
 	}
 
+	kmem_cache_free_bulk(zcomp_cookie_cachep, nr, cookies);
 	batch->nr = 0;
 
 	/*
@@ -405,7 +244,7 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 		else
 			atomic64_inc(&zram->stats.failed_reads);
 		bio_io_error(bio);
-		free_zcomp_cookie(zcomp_eh, cookie);
+		kmem_cache_free(zcomp_cookie_cachep, cookie);
 		return false;
 	}
 
@@ -426,7 +265,7 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 					      cookie->submit_ns);
 			zram_perf_inc(zram, ZRAM_PERF_DONE_INLINE_PAGES);
 #endif
-			free_zcomp_cookie(zcomp_eh, cookie);
+			kmem_cache_free(zcomp_cookie_cachep, cookie);
 			return false;
 		}
 		batch->nr = 0;
@@ -453,10 +292,13 @@ static int zcomp_eh_compress(struct zcomp *comp, u32 index, struct page *page,
 				struct bio *bio)
 {
 	struct zcomp_eh *zcomp_eh = comp->private;
+	struct blk_plug_cb *cb;
 	struct zcomp_cookie *cookie;
 	int err;
 
-	cookie = alloc_zcomp_cookie(zcomp_eh, comp->zram);
+	WARN_ON(in_interrupt());
+
+	cookie = kmem_cache_alloc(zcomp_cookie_cachep, GFP_KERNEL);
 	if (!cookie)
 		return -ENOMEM;
 
@@ -471,11 +313,24 @@ static int zcomp_eh_compress(struct zcomp *comp, u32 index, struct page *page,
 
 	bio_inc_remaining(bio);
 
-	if (blk_check_plugged(zcomp_unplug, zcomp_eh, sizeof(struct blk_plug_cb)) &&
-	    zcomp_append_request(zcomp_eh, cookie))
-		return 0;
+	cb = blk_check_plugged(zcomp_unplug, zcomp_eh,
+			       sizeof(struct zcomp_eh_plug_cb));
+	if (cb) {
+		struct zcomp_eh_plug_cb *plug_cb =
+			container_of(cb, struct zcomp_eh_plug_cb, cb);
 
-	zcomp_flush(zcomp_eh);
+		if (!plug_cb->req_list.next)
+			INIT_LIST_HEAD(&plug_cb->req_list);
+
+		list_add_tail(&cookie->list, &plug_cb->req_list);
+		plug_cb->count++;
+		zram_perf_inc(comp->zram, ZRAM_PERF_PLUG_APPENDED);
+
+		if (plug_cb->count >= ZCOMP_BLK_MAX_REQUEST_COUNT)
+			zcomp_flush_list(zcomp_eh, &plug_cb->req_list,
+					 &plug_cb->count);
+		return 0;
+	}
 
 	err = eh_compress_page(zcomp_eh->eh_dev, page, cookie);
 	if (err) {
@@ -488,7 +343,7 @@ static int zcomp_eh_compress(struct zcomp *comp, u32 index, struct page *page,
 		 * submitter waits on the BIO forever, holding the swap page.
 		 */
 		bio_io_error(bio);
-		free_zcomp_cookie(zcomp_eh, cookie);
+		kmem_cache_free(zcomp_cookie_cachep, cookie);
 	}
 
 	return err;
@@ -531,7 +386,6 @@ static void zcomp_eh_destroy(struct zcomp *comp)
 	eh_destroy(zcomp_eh->eh_dev);
 	free_percpu(zcomp_eh->scratch);
 	destroy_workqueue(zcomp_eh->done_wq);
-	destroy_zcomp_cookie_pool(zcomp_eh);
 	kvfree(zcomp_eh->done_batches);
 	kfree(zcomp_eh);
 	module_put(THIS_MODULE);
@@ -586,7 +440,6 @@ static int zcomp_eh_create(struct zcomp *comp, const char *name)
 	if (!zcomp_eh)
 		return -ENOMEM;
 
-	init_zcomp_cookie_pool(zcomp_eh);
 	INIT_LIST_HEAD(&zcomp_eh->request_list);
 	spin_lock_init(&zcomp_eh->request_lock);
 	zcomp_eh->pend_request = 0;

@@ -7,8 +7,6 @@
 #include <linux/bio.h>
 #include <linux/llist.h>
 
-#define BATCH_ZCOMP_REQUEST (128)
-
 /* The 32 is align with SWAP_CLUSTER_MAX and BLK_MAX_REQUEST_COUNT */
 #define ZCOMP_BLK_MAX_REQUEST_COUNT 32
 
@@ -36,15 +34,9 @@ struct zcomp_cookie {
 	u64 submit_ns;
 #endif
 	union {
-		struct list_head list; /* cookie_pool / plug request_list */
+		struct list_head list; /* task-local plug / suspend fallback list */
 		struct llist_node eh_node; /* lockless eh sw_fifo node */
 	};
-};
-
-struct zcomp_cookie_pool {
-	struct list_head head;
-	int count;
-	spinlock_t lock;
 };
 
 /*
@@ -72,9 +64,8 @@ struct zcomp_eh_done_batch {
 struct zcomp_eh {
 	struct eh_device *eh_dev;
 	unsigned long __percpu *scratch;
-	struct zcomp_cookie_pool cookie_pool;
 	unsigned long pend_request;
-	struct list_head request_list;
+	struct list_head request_list; /* cold fallback for suspend -EBUSY */
 	u32 prio;
 	spinlock_t request_lock;
 
