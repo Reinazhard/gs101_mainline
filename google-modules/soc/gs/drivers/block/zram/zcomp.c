@@ -219,6 +219,7 @@ int zcomp_compress(struct zcomp *comp, u32 index, struct page *page,
 	unsigned long element;
 
 	if (unlikely(zcomp_page_same_pattern(page, &element))) {
+		zram_perf_inc(comp->zram, ZRAM_PERF_WRITE_SAME);
 		zram_slot_update(comp->zram, index, element, 0, comp->prio);
 		return 0;
 	}

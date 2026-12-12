@@ -19,6 +19,10 @@
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 #include <linux/rcupdate.h>
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+#include <linux/bitops.h>
+#include <linux/ktime.h>
+#endif
 
 #if IS_ENABLED(CONFIG_ZRAM_GS_ANDROID_IOCTL)
 #include <linux/xarray.h>
@@ -118,6 +122,45 @@ struct zram_stats {
 #endif
 };
 
+enum zram_perf_counter {
+	ZRAM_PERF_READ_SAME,
+	ZRAM_PERF_READ_HUGE,
+	ZRAM_PERF_READ_COMPR,
+	ZRAM_PERF_WRITE_PAGES,
+	ZRAM_PERF_WRITE_SAME,
+	ZRAM_PERF_PLUG_APPENDED,
+	ZRAM_PERF_PLUG_FLUSHES,
+	ZRAM_PERF_COOKIE_REFILLS,
+	ZRAM_PERF_DONE_WQ_ENQUEUES,
+	ZRAM_PERF_DONE_WQ_PAGES,
+	ZRAM_PERF_DONE_INLINE_PAGES,
+	ZRAM_PERF_NR_COUNTERS,
+};
+
+enum zram_perf_hist {
+	ZRAM_HIST_READ_TOTAL,
+	ZRAM_HIST_READ_SLOT_LOCK,
+	ZRAM_HIST_WRITE_SUBMIT,
+	ZRAM_HIST_WRITE_E2E,
+	ZRAM_HIST_NR,
+};
+
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+#define ZRAM_PERF_HIST_BUCKETS 16
+
+struct zram_lat_hist {
+	u64 count;
+	u64 total_ns;
+	u64 max_ns;
+	u64 buckets[ZRAM_PERF_HIST_BUCKETS];
+};
+
+struct zram_perf_stat {
+	struct zram_lat_hist hist[ZRAM_HIST_NR];
+	u64 cnt[ZRAM_PERF_NR_COUNTERS];
+};
+#endif
+
 #ifdef CONFIG_ZRAM_GS_MULTI_COMP
 #define ZRAM_PRIMARY_COMP	0U
 #define ZRAM_SECONDARY_COMP	1U
@@ -189,7 +232,53 @@ struct zram {
 	bool slowpath_comp;
 #endif
 	atomic_t pp_in_progress;
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	struct zram_perf_stat __percpu *perf;
+#endif
 };
+
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+static inline void zram_perf_hist_record(struct zram_lat_hist *hist, u64 ns)
+{
+	unsigned int bucket = 0;
+	u64 shifted = ns >> 8;
+
+	if (shifted) {
+		bucket = fls64(shifted);
+		if (bucket >= ZRAM_PERF_HIST_BUCKETS)
+			bucket = ZRAM_PERF_HIST_BUCKETS - 1;
+	}
+
+	hist->count++;
+	hist->total_ns += ns;
+	if (ns > hist->max_ns)
+		hist->max_ns = ns;
+	hist->buckets[bucket]++;
+}
+
+static inline void zram_perf_inc(struct zram *zram, enum zram_perf_counter c)
+{
+	this_cpu_inc(zram->perf->cnt[c]);
+}
+
+static inline void zram_perf_record_hist(struct zram *zram,
+					 enum zram_perf_hist h, u64 ns)
+{
+	struct zram_perf_stat *p = get_cpu_ptr(zram->perf);
+
+	zram_perf_hist_record(&p->hist[h], ns);
+	put_cpu_ptr(zram->perf);
+}
+#else
+static inline void zram_perf_inc(struct zram *zram, enum zram_perf_counter c)
+{
+}
+
+static inline void zram_perf_record_hist(struct zram *zram,
+					 enum zram_perf_hist h, u64 ns)
+{
+}
+#endif
 
 bool init_done(struct zram *zram);
 

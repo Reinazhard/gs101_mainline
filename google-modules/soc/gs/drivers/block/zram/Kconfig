@@ -200,3 +200,14 @@ config ZRAM_GS_VENDOR_HOOK
 	  to implement their own logic.
 	  For example, vendor could implement their block device read/write
 	  page functions to improve performance.
+
+config ZRAM_GS_PERF_STAT
+	bool "Enable sysfs performance statistics for ZRAM_GS"
+	depends on ZRAM_GS
+	select GOOGLE_EH_PERF_STAT if GOOGLE_EH
+	default n
+	help
+	  Expose lock-free per-CPU read/write latency histograms, slot-lock
+	  hold durations, plug batching counters, and completion workqueue
+	  statistics via /sys/block/zramX/perf_stat. Writing any value to
+	  perf_stat resets all per-CPU counters.

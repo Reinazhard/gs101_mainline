@@ -19,6 +19,13 @@ static int zcomp_flush(struct zcomp_eh *zcomp_eh)
 	zcomp_eh->pend_request = 0;
 	spin_unlock(&zcomp_eh->request_lock);
 
+	if (!list_empty(&req_list)) {
+		struct zcomp_cookie *first;
+
+		first = list_first_entry(&req_list, struct zcomp_cookie, list);
+		zram_perf_inc(first->zram, ZRAM_PERF_PLUG_FLUSHES);
+	}
+
 	while (!list_empty(&req_list)) {
 		struct zcomp_cookie *cookie;
 
@@ -109,6 +116,9 @@ static bool zcomp_append_request(struct zcomp_eh *zcomp_eh,
 	}
 	spin_unlock(&zcomp_eh->request_lock);
 
+	if (appended)
+		zram_perf_inc(cookie->zram, ZRAM_PERF_PLUG_APPENDED);
+
 	return appended;
 }
 
@@ -147,7 +157,8 @@ static bool refill_zcomp_cookie(struct zcomp_eh *zcomp_eh)
 	return allocated == 0;
 }
 
-static struct zcomp_cookie *alloc_zcomp_cookie(struct zcomp_eh *zcomp_eh)
+static struct zcomp_cookie *alloc_zcomp_cookie(struct zcomp_eh *zcomp_eh,
+					       struct zram *zram)
 {
 	struct zcomp_cookie *cookie = NULL;
 
@@ -156,6 +167,7 @@ static struct zcomp_cookie *alloc_zcomp_cookie(struct zcomp_eh *zcomp_eh)
 	spin_lock(&zcomp_eh->cookie_pool.lock);
 	if (list_empty(&zcomp_eh->cookie_pool.head)) {
 		spin_unlock(&zcomp_eh->cookie_pool.lock);
+		zram_perf_inc(zram, ZRAM_PERF_COOKIE_REFILLS);
 		if (refill_zcomp_cookie(zcomp_eh))
 			return NULL;
 		spin_lock(&zcomp_eh->cookie_pool.lock);
@@ -224,6 +236,13 @@ static void zcomp_abandon_requests(struct zcomp_eh *zcomp_eh)
 	list_splice_init(&zcomp_eh->request_list, &req_list);
 	zcomp_eh->pend_request = 0;
 	spin_unlock(&zcomp_eh->request_lock);
+
+	if (!list_empty(&req_list)) {
+		struct zcomp_cookie *first;
+
+		first = list_first_entry(&req_list, struct zcomp_cookie, list);
+		zram_perf_inc(first->zram, ZRAM_PERF_PLUG_FLUSHES);
+	}
 
 	while ((cookie = list_first_entry_or_null(&req_list,
 						  struct zcomp_cookie, list))) {
@@ -295,6 +314,11 @@ static void zcomp_eh_done_work(struct work_struct *work)
 	zcomp_publish_buffer(done->zram, done->index, done->handle, done->len,
 			     zcomp_eh->prio);
 	bio_endio(done->bio);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	zram_perf_record_hist(done->zram, ZRAM_HIST_WRITE_E2E,
+			      ktime_get_ns() - done->cookie->submit_ns);
+	zram_perf_inc(done->zram, ZRAM_PERF_DONE_WQ_PAGES);
+#endif
 	free_zcomp_cookie(zcomp_eh, done->cookie);
 	memalloc_noreclaim_restore(noreclaim);
 
@@ -353,6 +377,11 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 		 */
 		zcomp_publish_buffer(zram, index, handle, len, zcomp_eh->prio);
 		bio_endio(bio);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+		zram_perf_record_hist(zram, ZRAM_HIST_WRITE_E2E,
+				      ktime_get_ns() - cookie->submit_ns);
+		zram_perf_inc(zram, ZRAM_PERF_DONE_INLINE_PAGES);
+#endif
 		free_zcomp_cookie(zcomp_eh, cookie);
 		return false;
 	}
@@ -366,6 +395,7 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 	done->index = index;
 
 	INIT_WORK(&done->work, zcomp_eh_done_work);
+	zram_perf_inc(zram, ZRAM_PERF_DONE_WQ_ENQUEUES);
 	queue_work(zcomp_eh->done_wq, &done->work);
 
 	return true;
@@ -378,7 +408,7 @@ static int zcomp_eh_compress(struct zcomp *comp, u32 index, struct page *page,
 	struct zcomp_cookie *cookie;
 	int err;
 
-	cookie = alloc_zcomp_cookie(zcomp_eh);
+	cookie = alloc_zcomp_cookie(zcomp_eh, comp->zram);
 	if (!cookie)
 		return -ENOMEM;
 
@@ -387,6 +417,9 @@ static int zcomp_eh_compress(struct zcomp *comp, u32 index, struct page *page,
 	cookie->index = index;
 	cookie->page = page;
 	cookie->bio = bio;
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	cookie->submit_ns = ktime_get_ns();
+#endif
 
 	bio_inc_remaining(bio);
 

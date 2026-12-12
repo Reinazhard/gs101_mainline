@@ -2588,6 +2588,141 @@ static DEVICE_ATTR_RO(proc_wb_stat);
 #endif
 static DEVICE_ATTR_RO(debug_stat);
 
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+static void zram_perf_hist_merge(struct zram_lat_hist *dst,
+				 const struct zram_lat_hist *src)
+{
+	int i;
+
+	dst->count += src->count;
+	dst->total_ns += src->total_ns;
+	if (src->max_ns > dst->max_ns)
+		dst->max_ns = src->max_ns;
+	for (i = 0; i < ZRAM_PERF_HIST_BUCKETS; i++)
+		dst->buckets[i] += src->buckets[i];
+}
+
+static int zram_perf_emit_hist(char *buf, int len, const char *name,
+			       const struct zram_lat_hist *hist)
+{
+	int i;
+
+	len += sysfs_emit_at(buf, len, "%s:", name);
+	for (i = 0; i < ZRAM_PERF_HIST_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, " %llu", hist->buckets[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct zram_perf_stat sum = {};
+	u64 disksize, orig_pages, compr_bytes, mem_used = 0, table_bytes = 0;
+	u64 same_pages, huge_pages, miss_free;
+	u64 r_avg, rl_avg, ws_avg, we_avg;
+	int cpu, len = 0;
+
+	down_read(&zram->init_lock);
+	disksize = zram->disksize;
+	if (init_done(zram)) {
+		mem_used = zs_get_total_pages(zram->mem_pool);
+		table_bytes = (disksize >> PAGE_SHIFT) *
+			      sizeof(struct zram_table_entry);
+	}
+	orig_pages = atomic64_read(&zram->stats.pages_stored);
+	compr_bytes = atomic64_read(&zram->stats.compr_data_size);
+	same_pages = atomic64_read(&zram->stats.same_pages);
+	huge_pages = atomic64_read(&zram->stats.huge_pages);
+	miss_free = atomic64_read(&zram->stats.miss_free);
+	up_read(&zram->init_lock);
+
+	for_each_possible_cpu(cpu) {
+		const struct zram_perf_stat *p = per_cpu_ptr(zram->perf, cpu);
+		int i;
+
+		for (i = 0; i < ZRAM_HIST_NR; i++)
+			zram_perf_hist_merge(&sum.hist[i], &p->hist[i]);
+		for (i = 0; i < ZRAM_PERF_NR_COUNTERS; i++)
+			sum.cnt[i] += p->cnt[i];
+	}
+
+	r_avg = sum.hist[ZRAM_HIST_READ_TOTAL].count ?
+		div64_u64(sum.hist[ZRAM_HIST_READ_TOTAL].total_ns,
+			  sum.hist[ZRAM_HIST_READ_TOTAL].count) : 0;
+	rl_avg = sum.hist[ZRAM_HIST_READ_SLOT_LOCK].count ?
+		 div64_u64(sum.hist[ZRAM_HIST_READ_SLOT_LOCK].total_ns,
+			   sum.hist[ZRAM_HIST_READ_SLOT_LOCK].count) : 0;
+	ws_avg = sum.hist[ZRAM_HIST_WRITE_SUBMIT].count ?
+		 div64_u64(sum.hist[ZRAM_HIST_WRITE_SUBMIT].total_ns,
+			   sum.hist[ZRAM_HIST_WRITE_SUBMIT].count) : 0;
+	we_avg = sum.hist[ZRAM_HIST_WRITE_E2E].count ?
+		 div64_u64(sum.hist[ZRAM_HIST_WRITE_E2E].total_ns,
+			   sum.hist[ZRAM_HIST_WRITE_E2E].count) : 0;
+
+	len += sysfs_emit_at(buf, len,
+			     "meta: disksize=%llu table_entry_bytes=%zu table_bytes=%llu lock_table_bytes=%zu orig_bytes=%llu compr_bytes=%llu mem_used_bytes=%llu same_pages=%llu huge_pages=%llu miss_free=%llu\n",
+			     disksize, sizeof(struct zram_table_entry),
+			     table_bytes, (size_t)0,
+			     orig_pages << PAGE_SHIFT, compr_bytes,
+			     mem_used << PAGE_SHIFT, same_pages, huge_pages,
+			     miss_free);
+	len += sysfs_emit_at(buf, len,
+			     "read: count=%llu avg_ns=%llu max_ns=%llu same=%llu huge=%llu compr=%llu\n",
+			     sum.hist[ZRAM_HIST_READ_TOTAL].count, r_avg,
+			     sum.hist[ZRAM_HIST_READ_TOTAL].max_ns,
+			     sum.cnt[ZRAM_PERF_READ_SAME],
+			     sum.cnt[ZRAM_PERF_READ_HUGE],
+			     sum.cnt[ZRAM_PERF_READ_COMPR]);
+	len = zram_perf_emit_hist(buf, len, "read_total_ns_hist",
+				  &sum.hist[ZRAM_HIST_READ_TOTAL]);
+	len += sysfs_emit_at(buf, len,
+			     "read_slot_lock: count=%llu avg_ns=%llu max_ns=%llu\n",
+			     sum.hist[ZRAM_HIST_READ_SLOT_LOCK].count, rl_avg,
+			     sum.hist[ZRAM_HIST_READ_SLOT_LOCK].max_ns);
+	len = zram_perf_emit_hist(buf, len, "read_slot_lock_ns_hist",
+				  &sum.hist[ZRAM_HIST_READ_SLOT_LOCK]);
+	len += sysfs_emit_at(buf, len,
+			     "write_submit: count=%llu avg_ns=%llu max_ns=%llu pages=%llu same=%llu plug_appended=%llu plug_flushes=%llu cookie_refills=%llu\n",
+			     sum.hist[ZRAM_HIST_WRITE_SUBMIT].count, ws_avg,
+			     sum.hist[ZRAM_HIST_WRITE_SUBMIT].max_ns,
+			     sum.cnt[ZRAM_PERF_WRITE_PAGES],
+			     sum.cnt[ZRAM_PERF_WRITE_SAME],
+			     sum.cnt[ZRAM_PERF_PLUG_APPENDED],
+			     sum.cnt[ZRAM_PERF_PLUG_FLUSHES],
+			     sum.cnt[ZRAM_PERF_COOKIE_REFILLS]);
+	len = zram_perf_emit_hist(buf, len, "write_submit_ns_hist",
+				  &sum.hist[ZRAM_HIST_WRITE_SUBMIT]);
+	len += sysfs_emit_at(buf, len,
+			     "write_e2e: count=%llu avg_ns=%llu max_ns=%llu wq_enqueues=%llu wq_pages=%llu inline_pages=%llu\n",
+			     sum.hist[ZRAM_HIST_WRITE_E2E].count, we_avg,
+			     sum.hist[ZRAM_HIST_WRITE_E2E].max_ns,
+			     sum.cnt[ZRAM_PERF_DONE_WQ_ENQUEUES],
+			     sum.cnt[ZRAM_PERF_DONE_WQ_PAGES],
+			     sum.cnt[ZRAM_PERF_DONE_INLINE_PAGES]);
+	len = zram_perf_emit_hist(buf, len, "write_e2e_ns_hist",
+				  &sum.hist[ZRAM_HIST_WRITE_E2E]);
+
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(zram->perf, cpu), 0,
+		       sizeof(struct zram_perf_stat));
+
+	return len;
+}
+static DEVICE_ATTR_RW(perf_stat);
+#endif
+
 static void zram_meta_free(struct zram *zram, u64 disksize)
 {
 	size_t num_pages = disksize >> PAGE_SHIFT;
@@ -2888,13 +3023,18 @@ static int read_from_zspool_raw(struct zram *zram, struct page *page, u32 index)
 static int read_from_zspool(struct zram *zram, struct page *page, u32 index)
 {
 	if (zram_test_flag(zram, index, ZRAM_SAME) ||
-	    !zram_get_handle(zram, index))
+	    !zram_get_handle(zram, index)) {
+		zram_perf_inc(zram, ZRAM_PERF_READ_SAME);
 		return read_same_filled_page(zram, page, index);
+	}
 
-	if (!zram_test_flag(zram, index, ZRAM_HUGE))
+	if (!zram_test_flag(zram, index, ZRAM_HUGE)) {
+		zram_perf_inc(zram, ZRAM_PERF_READ_COMPR);
 		return read_compressed_page(zram, page, index);
-	else
-		return read_incompressible_page(zram, page, index);
+	}
+
+	zram_perf_inc(zram, ZRAM_PERF_READ_HUGE);
+	return read_incompressible_page(zram, page, index);
 }
 
 int zram_read_page(struct zram *zram, struct page *page, u32 index,
@@ -2902,16 +3042,27 @@ int zram_read_page(struct zram *zram, struct page *page, u32 index,
 {
 	int ret;
 	u32 prio = zram_get_priority(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	u64 t_start = ktime_get_ns();
+	u64 t_lock;
+#endif
 
 	/* zcomp_prepare_decompress might sleep. Call before the slot lock */
 	zcomp_prepare_decompress(zram->comps[prio]);
 
 	zram_slot_lock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	t_lock = ktime_get_ns();
+#endif
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
 		/* Slot should be locked through out the function call */
 		ret = read_from_zspool(zram, page, index);
 		zram_accessed(zram, index);
 		zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+		zram_perf_record_hist(zram, ZRAM_HIST_READ_SLOT_LOCK,
+				      ktime_get_ns() - t_lock);
+#endif
 	} else {
 		unsigned long blk_idx = zram_get_handle(zram, index);
 
@@ -2921,12 +3072,21 @@ int zram_read_page(struct zram *zram, struct page *page, u32 index,
 		 */
 		zram_accessed(zram, index);
 		zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+		zram_perf_record_hist(zram, ZRAM_HIST_READ_SLOT_LOCK,
+				      ktime_get_ns() - t_lock);
+#endif
 
 		if (!parent)
 			return -EOPNOTSUPP;
 
 		ret = read_from_bdev(zram, page, index, blk_idx, parent);
 	}
+
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	zram_perf_record_hist(zram, ZRAM_HIST_READ_TOTAL,
+			      ktime_get_ns() - t_start);
+#endif
 
 	/*
 	 * -EBUSY is a refusal, not a failure: the engine was suspended or
@@ -2952,13 +3112,23 @@ static int zram_write_page(struct zram *zram, struct page *page,
 				u32 index, struct bio *bio)
 {
 	unsigned int prio;
+	int ret;
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	u64 t_start = ktime_get_ns();
+#endif
 
 	if (unlikely(zram->limit_pages &&
 		     zs_get_total_pages(zram->mem_pool) > zram->limit_pages))
 		return -ENOMEM;
 
+	zram_perf_inc(zram, ZRAM_PERF_WRITE_PAGES);
 	prio = zram_calc_prio(zram);
-	return zcomp_compress(zram->comps[prio], index, page, bio);
+	ret = zcomp_compress(zram->comps[prio], index, page, bio);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	zram_perf_record_hist(zram, ZRAM_HIST_WRITE_SUBMIT,
+			      ktime_get_ns() - t_start);
+#endif
+	return ret;
 }
 
 static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
@@ -3841,6 +4011,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_proc_wb_stat.attr,
 #endif
 	&dev_attr_debug_stat.attr,
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	&dev_attr_perf_stat.attr,
+#endif
 #ifdef CONFIG_ZRAM_GS_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,
@@ -3867,6 +4040,14 @@ static int zram_add(void)
 	zram = kzalloc(sizeof(struct zram), GFP_KERNEL);
 	if (!zram)
 		return -ENOMEM;
+
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	zram->perf = alloc_percpu(struct zram_perf_stat);
+	if (!zram->perf) {
+		kfree(zram);
+		return -ENOMEM;
+	}
+#endif
 
 	ret = idr_alloc(&zram_index_idr, zram, 0, 0, GFP_KERNEL);
 	if (ret < 0)
@@ -3929,6 +4110,9 @@ out_cleanup_disk:
 out_free_idr:
 	idr_remove(&zram_index_idr, device_id);
 out_free_dev:
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	free_percpu(zram->perf);
+#endif
 	kfree(zram);
 	return ret;
 }
@@ -3977,6 +4161,9 @@ static int zram_remove(struct zram *zram)
 	zram_reset_device(zram);
 
 	put_disk(zram->disk);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	free_percpu(zram->perf);
+#endif
 	kfree(zram);
 	return 0;
 }

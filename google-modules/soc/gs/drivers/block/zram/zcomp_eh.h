@@ -29,6 +29,9 @@ struct zcomp_cookie {
 	u32 index; /* requested page-sized block index in zram block */
 	struct page *page; /* requested page for compression */
 	struct bio *bio;
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+	u64 submit_ns;
+#endif
 	union {
 		struct list_head list; /* cookie_pool / plug request_list */
 		struct llist_node eh_node; /* lockless eh sw_fifo node */
