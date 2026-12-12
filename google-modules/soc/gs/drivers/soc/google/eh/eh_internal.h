@@ -82,6 +82,14 @@ struct eh_sw_fifo {
 	bool draining;
 };
 
+/*
+ * Dedicated cacheline per decompression command set so concurrent CPUs
+ * waiting via ARM64 WFE on coherent status writes do not false-share.
+ */
+struct eh_dcmd_status_slot {
+	unsigned long status;
+} ____cacheline_aligned_in_smp;
+
 struct eh_device {
 	struct list_head eh_dev_list;
 
@@ -118,10 +126,9 @@ struct eh_device {
 	struct page **compr_pages;
 	dma_addr_t *compr_dma;
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	unsigned long decompr_status[EH_MAX_DCMD] ____cacheline_aligned;
+	struct eh_dcmd_status_slot decompr_status[EH_MAX_DCMD] ____cacheline_aligned;
 	dma_addr_t decompr_status_dma;
-#endif
+	bool dcmd_status_in_mem;
 	/* Per-CPU bounce pages for unaligned/non-linear decompression input */
 	struct page * __percpu *bounce_pages;
 

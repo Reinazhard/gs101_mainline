@@ -264,19 +264,21 @@ static inline unsigned long eh_read_dcmd_status(struct eh_device *eh_dev,
 {
 	unsigned long status;
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	if (unlikely(!(eh_dev->coh_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC)))
-		dma_sync_single_range_for_cpu(eh_dev->dev,
-					      eh_dev->decompr_status_dma,
-					      index * sizeof(unsigned long),
-					      sizeof(unsigned long),
-					      DMA_BIDIRECTIONAL);
-	kmsan_unpoison_memory(&eh_dev->decompr_status[index],
-			      sizeof(eh_dev->decompr_status[index]));
-	status = smp_load_acquire(&eh_dev->decompr_status[index]);
-#else
-	status = eh_read_register(eh_dev, EH_REG_DCMD_DEST(index));
-#endif
+	if (likely(eh_dev->dcmd_status_in_mem)) {
+		size_t slot_sz = sizeof(eh_dev->decompr_status[0]);
+
+		if (unlikely(!(eh_dev->coh_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC)))
+			dma_sync_single_range_for_cpu(eh_dev->dev,
+						      eh_dev->decompr_status_dma,
+						      index * slot_sz, slot_sz,
+						      DMA_BIDIRECTIONAL);
+		kmsan_unpoison_memory(&eh_dev->decompr_status[index].status,
+				      sizeof(eh_dev->decompr_status[index].status));
+		/* Order destination buffer reads after hardware status write */
+		status = smp_load_acquire(&eh_dev->decompr_status[index].status);
+	} else {
+		status = eh_read_register(eh_dev, EH_REG_DCMD_DEST(index));
+	}
 	return EH_DCMD_DEST_STATUS(status);
 }
 
@@ -1315,7 +1317,6 @@ static void eh_deinit_decompression(struct eh_device *eh_dev)
 {
 	int cpu;
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
 	if (!dma_mapping_error(eh_dev->dev, eh_dev->decompr_status_dma)) {
 		dma_unmap_single_attrs(eh_dev->dev, eh_dev->decompr_status_dma,
 				       sizeof(eh_dev->decompr_status),
@@ -1323,7 +1324,6 @@ static void eh_deinit_decompression(struct eh_device *eh_dev)
 				       eh_dev->coh_dma_attrs);
 		eh_dev->decompr_status_dma = DMA_MAPPING_ERROR;
 	}
-#endif
 	if (!eh_dev->bounce_pages)
 		return;
 
@@ -1343,9 +1343,7 @@ static int eh_init_decompression(struct eh_device *eh_dev)
 {
 	int cpu, ret = 0;
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
 	eh_dev->decompr_status_dma = DMA_MAPPING_ERROR;
-#endif
 	eh_dev->bounce_pages = alloc_percpu(struct page *);
 	if (!eh_dev->bounce_pages)
 		return -ENOMEM;
@@ -1360,17 +1358,19 @@ static int eh_init_decompression(struct eh_device *eh_dev)
 		*per_cpu_ptr(eh_dev->bounce_pages, cpu) = page;
 	}
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	eh_dev->decompr_status_dma = dma_map_single_attrs(eh_dev->dev,
-							  eh_dev->decompr_status,
-							  sizeof(eh_dev->decompr_status),
-							  DMA_BIDIRECTIONAL,
-							  eh_dev->coh_dma_attrs);
-	if (dma_mapping_error(eh_dev->dev, eh_dev->decompr_status_dma)) {
-		ret = -EIO;
-		goto out_cleanup;
+	if (eh_dev->dcmd_status_in_mem) {
+		eh_dev->decompr_status_dma =
+			dma_map_single_attrs(eh_dev->dev,
+					     eh_dev->decompr_status,
+					     sizeof(eh_dev->decompr_status),
+					     DMA_BIDIRECTIONAL,
+					     eh_dev->coh_dma_attrs);
+		if (dma_mapping_error(eh_dev->dev,
+				      eh_dev->decompr_status_dma)) {
+			ret = -EIO;
+			goto out_cleanup;
+		}
 	}
-#endif
 
 	return 0;
 
@@ -1423,6 +1423,10 @@ static int eh_hw_init(struct eh_device *eh_dev, u32 fifo_size,
 	eh_dev->wr_dma_attrs = wr_coherent ? DMA_ATTR_SKIP_CPU_SYNC : 0;
 	eh_dev->coh_dma_attrs = (rd_coherent && wr_coherent) ?
 				DMA_ATTR_SKIP_CPU_SYNC : 0;
+	eh_dev->dcmd_status_in_mem =
+		EH_FEATURES2_RESULT_WR(feature) &&
+		((rd_coherent && wr_coherent) ||
+		 IS_ENABLED(CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY));
 
 	/*
 	 * Since EH uses per-cpu mapping for decompression bounce buffer, it
@@ -1557,20 +1561,22 @@ static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 	csize_data = slen << EH_DCMD_CSIZE_SIZE_SHIFT;
 	writeq_relaxed(csize_data, eh_dev->regs + EH_REG_DCMD_CSIZE(index));
 
-#ifdef CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY
-	eh_dev->decompr_status[index] = EH_DCMD_PENDING
-					<< EH_DCMD_DEST_STATUS_SHIFT;
-	if (unlikely(!(eh_dev->coh_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC)))
-		dma_sync_single_range_for_device(eh_dev->dev,
-						 eh_dev->decompr_status_dma,
-						 index * sizeof(unsigned long),
-						 sizeof(unsigned long),
-						 DMA_BIDIRECTIONAL);
-	writeq_relaxed((1UL << EH_DCMD_RES_ENABLE_SHIFT) |
-		       (eh_dev->decompr_status_dma +
-			index * sizeof(unsigned long)),
-		       eh_dev->regs + EH_REG_DCMD_RES(index));
-#endif
+	if (likely(eh_dev->dcmd_status_in_mem)) {
+		size_t slot_sz = sizeof(eh_dev->decompr_status[0]);
+
+		WRITE_ONCE(eh_dev->decompr_status[index].status,
+			   (unsigned long)EH_DCMD_PENDING <<
+			   EH_DCMD_DEST_STATUS_SHIFT);
+		if (unlikely(!(eh_dev->coh_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC)))
+			dma_sync_single_range_for_device(eh_dev->dev,
+							 eh_dev->decompr_status_dma,
+							 index * slot_sz,
+							 slot_sz,
+							 DMA_BIDIRECTIONAL);
+		writeq_relaxed((1UL << EH_DCMD_RES_ENABLE_SHIFT) |
+			       (eh_dev->decompr_status_dma + index * slot_sz),
+			       eh_dev->regs + EH_REG_DCMD_RES(index));
+	}
 
 	src_data = ((u64)(__ffs(alignment) - 5)) << EH_DCMD_BUF_SIZE_SHIFT;
 	src_data |= src_dma;
@@ -1725,25 +1731,51 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	t_poll = ktime_get_ns();
 #endif
 	timeout = jiffies + msecs_to_jiffies(EH_POLL_DELAY_MS);
-	do {
-#ifdef CONFIG_GOOGLE_EH_PERF_STAT
-		poll_iters++;
-#endif
+	if (likely(eh_dev->dcmd_status_in_mem &&
+		   (eh_dev->coh_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC))) {
 		/*
-		 * Back off a little between status reads instead of spinning
-		 * on the register at full speed. This runs with preemption
-		 * disabled (get_cpu above) while the caller holds the zram slot
-		 * lock, so keep the poll cheap; the ceiling is unchanged.
+		 * Spin directly in L1D on this CPU's dedicated coherent status
+		 * cacheline instead of entering WFE (which incurs ~600 ns core
+		 * wake latency on GS101 for a ~1.5-2 us DMA operation) or
+		 * polling uncached MMIO.
 		 */
-		udelay(1);
-		if (time_after(jiffies, timeout)) {
-			pr_err("poll timeout on decompression\n");
-			eh_dump_regs(eh_dev);
-			ret = -ETIME;
-			goto out_unmap;
+		for (;;) {
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+			poll_iters++;
+#endif
+			status = EH_DCMD_DEST_STATUS(
+				READ_ONCE(eh_dev->decompr_status[index].status));
+			if (status != EH_DCMD_PENDING)
+				break;
+			if (unlikely(time_after(jiffies, timeout))) {
+				pr_err("poll timeout on decompression\n");
+				eh_dump_regs(eh_dev);
+				ret = -ETIME;
+				goto out_unmap;
+			}
+			cpu_relax();
 		}
-		status = eh_read_dcmd_status(eh_dev, index);
-	} while (status == EH_DCMD_PENDING);
+		/* Order destination page reads after hardware completion write */
+		smp_rmb();
+		kmsan_unpoison_memory(&eh_dev->decompr_status[index].status,
+				      sizeof(eh_dev->decompr_status[index].status));
+	} else {
+		for (;;) {
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+			poll_iters++;
+#endif
+			status = eh_read_dcmd_status(eh_dev, index);
+			if (status != EH_DCMD_PENDING)
+				break;
+			if (unlikely(time_after(jiffies, timeout))) {
+				pr_err("poll timeout on decompression\n");
+				eh_dump_regs(eh_dev);
+				ret = -ETIME;
+				goto out_unmap;
+			}
+			cpu_relax();
+		}
+	}
 
 #ifdef CONFIG_GOOGLE_EH_PERF_STAT
 	{
@@ -1970,7 +2002,7 @@ static ssize_t perf_stat_show(struct device *dev,
 			     "config: fifo_size=%u size_limit_bytes=%u dcmd_status_in_mem=%u rd_skip_sync=%u wr_skip_sync=%u\n",
 			     eh_dev->fifo_size,
 			     IS_ENABLED(CONFIG_GOOGLE_EH_CFIFO_DST_BUFFER_3KB) ? 3072 : 4096,
-			     IS_ENABLED(CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY),
+			     eh_dev->dcmd_status_in_mem,
 			     !!(eh_dev->rd_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC),
 			     !!(eh_dev->wr_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC));
 	len += sysfs_emit_at(buf, len,
