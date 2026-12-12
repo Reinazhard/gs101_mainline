@@ -1726,6 +1726,157 @@ int eh_compress_page(struct eh_device *eh_dev, struct page *page, void *priv)
 EXPORT_SYMBOL(eh_compress_page);
 
 /*
+ * Submit a batch of @count cookies on @list (oldest-first via cookie->list)
+ * with a single nr_inflight accounting step, a single fifo_prod_lock trylock +
+ * MMIO WRIDX doorbell for whatever fits in the HW ring, and a single
+ * llist_add_batch() push into sw_fifo for any overflow.
+ *
+ * Returns 0 once all @count cookies have been accepted (leaving @list empty),
+ * or -EBUSY with @list untouched when admission is closed.
+ */
+int eh_compress_batch(struct eh_device *eh_dev, struct list_head *list,
+		      unsigned int count)
+{
+	struct llist_node *failed = NULL;
+
+	if (unlikely(!count || list_empty(list)))
+		return 0;
+
+	if (unlikely(eh_admission_closed(eh_dev)))
+		return -EBUSY;
+
+	atomic_add(count, &eh_dev->nr_inflight);
+
+	/*
+	 * Pair with smp_store_mb() in eh_suspend()/eh_of_remove()/eh_destroy()
+	 * so neither side misses the Dekker check.
+	 */
+	smp_mb__after_atomic();
+
+	if (unlikely(eh_admission_closed(eh_dev))) {
+		eh_request_done_batch(eh_dev, count);
+		return -EBUSY;
+	}
+
+	if (eh_sw_fifo_empty(eh_dev) && !fifo_full(eh_dev) &&
+	    spin_trylock(&eh_dev->fifo_prod_lock)) {
+		u32 submitted = 0;
+
+		if (eh_sw_fifo_empty(eh_dev) && !fifo_full(eh_dev)) {
+			while (!list_empty(list) &&
+			       atomic_read(&eh_dev->nr_request) + submitted <
+			       eh_dev->fifo_size) {
+				struct zcomp_cookie *c;
+				unsigned int write_idx;
+				struct eh_completion *compl;
+				dma_addr_t src_dma;
+
+				c = list_first_entry(list, struct zcomp_cookie,
+						     list);
+				list_del(&c->list);
+
+				src_dma = dma_map_page_attrs(eh_dev->dev,
+							     c->page, 0,
+							     PAGE_SIZE,
+							     DMA_TO_DEVICE,
+							     eh_dev->rd_dma_attrs);
+				if (unlikely(dma_mapping_error(eh_dev->dev,
+							       src_dma))) {
+					c->eh_node.next = failed;
+					failed = &c->eh_node;
+					continue;
+				}
+
+				write_idx = fifo_write_index(eh_dev);
+				eh_setup_descriptor(eh_dev, src_dma, write_idx);
+
+				compl = &eh_dev->completions[write_idx];
+				compl->priv = c;
+				compl->src_dma = src_dma;
+
+				eh_dev->write_index =
+					(eh_dev->write_index + 1) &
+					eh_dev->fifo_color_mask;
+				submitted++;
+			}
+
+			if (likely(submitted)) {
+#ifdef CONFIG_SOC_ZUMA
+				exynos_update_ip_idle_status(eh_dev->ip_index,
+							     0);
+#endif
+				atomic_add(submitted, &eh_dev->nr_request);
+				/*
+				 * Order nr_request visibility before the
+				 * hardware doorbell and comp_wq wakeup check.
+				 */
+				smp_mb__after_atomic();
+				eh_write_register(eh_dev, EH_REG_CDESC_WRIDX,
+						  eh_dev->write_index);
+				eh_perf_add(eh_dev,
+					    EH_PERF_COMP_PAGES_SUBMITTED,
+					    submitted);
+				eh_perf_add(eh_dev,
+					    EH_PERF_COMP_DIRECT_SUBMITS,
+					    submitted);
+				eh_perf_inc(eh_dev, EH_PERF_COMP_DOORBELLS);
+			}
+		}
+
+		spin_unlock(&eh_dev->fifo_prod_lock);
+
+		/* spin_unlock() orders nr_request before waitqueue_active() */
+		if (submitted && waitqueue_active(&eh_dev->comp_wq))
+			wake_up(&eh_dev->comp_wq);
+	}
+
+	while (failed) {
+		struct llist_node *next = failed->next;
+		struct zcomp_cookie *c = llist_entry(failed,
+						     struct zcomp_cookie,
+						     eh_node);
+		bool deferred = (*eh_dev->comp_callback)(1, NULL, 0, c);
+
+		if (!deferred)
+			eh_request_done(eh_dev);
+		failed = next;
+	}
+
+	if (!list_empty(list)) {
+		struct llist_node *head = NULL, *tail = NULL;
+		struct zcomp_cookie *c, *tmp;
+		u32 rem = 0;
+
+		/*
+		 * Build newest-first [head .. tail] so eh_sw_fifo_pull()'s
+		 * reversal restores the original oldest-first FIFO order.
+		 */
+		list_for_each_entry_safe(c, tmp, list, list) {
+			list_del(&c->list);
+			c->eh_node.next = head;
+			head = &c->eh_node;
+			if (!tail)
+				tail = &c->eh_node;
+			rem++;
+		}
+
+		eh_perf_add(eh_dev, EH_PERF_COMP_SW_FIFO_FALLBACKS, rem);
+		if (llist_add_batch(head, tail,
+				    &eh_dev->sw_fifo.submit_list)) {
+			/*
+			 * llist_add_batch() executes try_cmpxchg() (full
+			 * smp_mb()) before waitqueue_active() checks comp_wq.
+			 */
+			if (waitqueue_active(&eh_dev->comp_wq))
+				wake_up(&eh_dev->comp_wq);
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL(eh_compress_batch);
+
+/*
  * eh_decompress_page
  *
  * Decompress a page synchronously. Uses polling for completion.
