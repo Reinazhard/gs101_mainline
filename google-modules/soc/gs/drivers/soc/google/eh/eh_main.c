@@ -171,6 +171,13 @@ void eh_request_done(struct eh_device *eh_dev)
 }
 EXPORT_SYMBOL(eh_request_done);
 
+void eh_request_done_batch(struct eh_device *eh_dev, int count)
+{
+	if (atomic_sub_and_test(count, &eh_dev->nr_inflight))
+		wake_up(&eh_dev->idle_wq);
+}
+EXPORT_SYMBOL(eh_request_done_batch);
+
 /*
  * - Primitive functions for Emerald Hill HW
  */
@@ -866,6 +873,18 @@ static unsigned int eh_wait_next_index(struct eh_device *eh_dev,
 		return end;
 
 	/*
+	 * Flush any partial completion batch held by the upper layer before
+	 * arming the completion IRQ and sleeping; re-check the ring afterward
+	 * in case hardware finished while flushing.
+	 */
+	if (eh_dev->flush_done_cb) {
+		eh_dev->flush_done_cb(eh_dev->drain_priv, true);
+		end = fifo_next_complete_index(eh_dev);
+		if (end != i)
+			return end;
+	}
+
+	/*
 	 * Ensure no previous IRQ handler is still running before unmasking
 	 * EH_REG_INTRP_MASK_CMP, preventing a late IRQ mask store from racing
 	 * after our unmask below.
@@ -965,6 +984,9 @@ static int eh_process_compress(struct eh_device *eh_dev)
 						atomic_sub(reaped,
 							   &eh_dev->nr_request);
 					}
+					if (eh_dev->flush_done_cb)
+						eh_dev->flush_done_cb(eh_dev->drain_priv,
+								      true);
 					return ret;
 				}
 			} while (i != end && ++batch < EH_REAP_BATCH);
@@ -975,6 +997,13 @@ static int eh_process_compress(struct eh_device *eh_dev)
 			}
 
 			refill_hw_fifo(eh_dev);
+			if (eh_dev->flush_done_cb) {
+				bool idle = (i == end) &&
+					    !atomic_read(&eh_dev->nr_request) &&
+					    eh_sw_fifo_empty(eh_dev);
+
+				eh_dev->flush_done_cb(eh_dev->drain_priv, idle);
+			}
 			cond_resched();
 		}
 	}
@@ -1894,11 +1923,18 @@ struct eh_device *eh_create(eh_cb_fn comp, eh_drain_fn drain, void *drain_priv)
 
 	ret->comp_callback = comp;
 	ret->drain_cb = drain;
+	ret->flush_done_cb = NULL;
 	ret->drain_priv = drain_priv;
 
 	return ret;
 }
 EXPORT_SYMBOL(eh_create);
+
+void eh_set_flush_done(struct eh_device *eh_dev, eh_flush_done_fn flush_done)
+{
+	eh_dev->flush_done_cb = flush_done;
+}
+EXPORT_SYMBOL(eh_set_flush_done);
 
 /*
  * Progress-tracked drain of eh_dev->nr_inflight.
@@ -1974,6 +2010,7 @@ void eh_destroy(struct eh_device *eh_dev)
 	eh_dev->comp_callback = NULL;
 	/* Don't leave suspend a way into a device that's been handed back */
 	eh_dev->drain_cb = NULL;
+	eh_dev->flush_done_cb = NULL;
 	eh_dev->drain_priv = NULL;
 	WRITE_ONCE(eh_dev->destroying, false);
 

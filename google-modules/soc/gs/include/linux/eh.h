@@ -55,6 +55,13 @@ typedef bool (*eh_cb_fn)(int compr_result, void *data, unsigned int size,
  */
 typedef void (*eh_drain_fn)(void *priv);
 
+/*
+ * Flush any deferred completions buffered by the upper layer at the end of a
+ * hardware reap batch. @ring_idle is true when no further work is currently
+ * pending in the hardware ring or software FIFO.
+ */
+typedef void (*eh_flush_done_fn)(void *priv, bool ring_idle);
+
 /* tear down hardware block, mostly done when eh_device is unloaded */
 void eh_remove(struct eh_device *eh_dev);
 
@@ -73,15 +80,17 @@ void *eh_dcmd_scratch(struct eh_device *eh_dev, unsigned int cpu);
 /* create eh_device for user */
 struct eh_device *eh_create(eh_cb_fn comp, eh_drain_fn drain,
 			    void *drain_priv);
+void eh_set_flush_done(struct eh_device *eh_dev, eh_flush_done_fn flush_done);
 
 /* destroty eh_device */
 void eh_destroy(struct eh_device *eh_dev);
 
 /*
- * Release one request's slot in the in-flight count. A completion callback
- * that returned true takes responsibility for calling this, once the work it
- * deferred has released the upper layer's resources.
+ * Release one or more requests' slots in the in-flight count. A completion
+ * callback that returned true takes responsibility for calling this once the
+ * work it deferred has released the upper layer's resources.
  */
 void eh_request_done(struct eh_device *eh_dev);
+void eh_request_done_batch(struct eh_device *eh_dev, int count);
 
 #endif /* _EH_H_ */

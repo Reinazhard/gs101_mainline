@@ -214,6 +214,7 @@ struct eh_device {
 	 * has already stopped will never unplug.
 	 */
 	eh_drain_fn drain_cb;
+	eh_flush_done_fn flush_done_cb;
 	void *drain_priv;
 
 	/* keep pending request */
