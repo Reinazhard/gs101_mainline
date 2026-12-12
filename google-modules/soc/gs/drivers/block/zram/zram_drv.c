@@ -23,6 +23,7 @@
 #include <linux/buffer_head.h>
 #include <linux/device.h>
 #include <linux/highmem.h>
+#include <linux/hash.h>
 #include <linux/slab.h>
 #include <linux/backing-dev.h>
 #include <linux/string.h>
@@ -88,19 +89,24 @@ static const struct block_device_operations zram_devops;
 
 static void zram_free_page(struct zram *zram, size_t index);
 
+static inline spinlock_t *zram_slot_lock_ptr(struct zram *zram, u32 index)
+{
+	return &zram->slot_locks[hash_32(index, ZRAM_SLOT_LOCK_BITS)].lock;
+}
+
 static int zram_slot_trylock(struct zram *zram, u32 index)
 {
-	return spin_trylock(&zram->table[index].lock);
+	return spin_trylock(zram_slot_lock_ptr(zram, index));
 }
 
 void zram_slot_lock(struct zram *zram, u32 index)
 {
-	spin_lock(&zram->table[index].lock);
+	spin_lock(zram_slot_lock_ptr(zram, index));
 }
 
 void zram_slot_unlock(struct zram *zram, u32 index)
 {
-	spin_unlock(&zram->table[index].lock);
+	spin_unlock(zram_slot_lock_ptr(zram, index));
 }
 
 bool init_done(struct zram *zram)
@@ -2664,7 +2670,8 @@ static ssize_t perf_stat_show(struct device *dev,
 	len += sysfs_emit_at(buf, len,
 			     "meta: disksize=%llu table_entry_bytes=%zu table_bytes=%llu lock_table_bytes=%zu orig_bytes=%llu compr_bytes=%llu mem_used_bytes=%llu same_pages=%llu huge_pages=%llu miss_free=%llu\n",
 			     disksize, sizeof(struct zram_table_entry),
-			     table_bytes, (size_t)0,
+			     table_bytes,
+			     ZRAM_SLOT_LOCK_COUNT * sizeof(*zram->slot_locks),
 			     orig_pages << PAGE_SHIFT, compr_bytes,
 			     mem_used << PAGE_SHIFT, same_pages, huge_pages,
 			     miss_free);
@@ -2753,7 +2760,7 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 
 static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 {
-	size_t num_pages, index;
+	size_t num_pages;
 
 	num_pages = disksize >> PAGE_SHIFT;
 	zram->table = vzalloc(array_size(num_pages, sizeof(*zram->table)));
@@ -2778,8 +2785,6 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 	}
 #endif
 
-	for (index = 0; index < num_pages; index++)
-		spin_lock_init(&zram->table[index].lock);
 	return true;
 }
 
@@ -4102,14 +4107,25 @@ static int zram_add(void)
 {
 	struct zram *zram;
 	int ret, device_id;
+	unsigned int i;
 
 	zram = kzalloc(sizeof(struct zram), GFP_KERNEL);
 	if (!zram)
 		return -ENOMEM;
 
+	zram->slot_locks = kcalloc(ZRAM_SLOT_LOCK_COUNT,
+				   sizeof(*zram->slot_locks), GFP_KERNEL);
+	if (!zram->slot_locks) {
+		kfree(zram);
+		return -ENOMEM;
+	}
+	for (i = 0; i < ZRAM_SLOT_LOCK_COUNT; i++)
+		spin_lock_init(&zram->slot_locks[i].lock);
+
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	zram->perf = alloc_percpu(struct zram_perf_stat);
 	if (!zram->perf) {
+		kfree(zram->slot_locks);
 		kfree(zram);
 		return -ENOMEM;
 	}
@@ -4179,6 +4195,7 @@ out_free_dev:
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	free_percpu(zram->perf);
 #endif
+	kfree(zram->slot_locks);
 	kfree(zram);
 	return ret;
 }
@@ -4230,6 +4247,7 @@ static int zram_remove(struct zram *zram)
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	free_percpu(zram->perf);
 #endif
+	kfree(zram->slot_locks);
 	kfree(zram);
 	return 0;
 }

@@ -70,14 +70,26 @@ enum zram_pageflags {
 
 /*-- Data structures */
 
-/* Allocated for each disk page */
+#define ZRAM_SLOT_LOCK_BITS	8
+#define ZRAM_SLOT_LOCK_COUNT	(1U << ZRAM_SLOT_LOCK_BITS)
+
+/*
+ * Cacheline-aligned striped slot locks (256 x 64B = 16 KiB per device):
+ * keeps ARM64 qspinlock FIFO fairness and lockdep while removing 8 bytes
+ * (4B lock + 4B padding) from every zram_table_entry and eliminating
+ * inter-stripe cacheline false sharing.
+ */
+struct zram_slot_lock_bucket {
+	spinlock_t lock;
+} ____cacheline_aligned_in_smp;
+
+/* Allocated for each disk page (16 bytes -> 4 entries per 64B cacheline) */
 struct zram_table_entry {
 	union {
 		unsigned long handle;
 		unsigned long element;
 	};
 	unsigned long flags;
-	spinlock_t lock;
 #ifdef CONFIG_ZRAM_GS_TRACK_ENTRY_ACTIME
 	ktime_t ac_time;
 #endif
@@ -180,6 +192,7 @@ struct zram_perf_stat {
 
 struct zram {
 	struct zram_table_entry *table;
+	struct zram_slot_lock_bucket *slot_locks;
 	struct zs_pool *mem_pool;
 	struct zcomp *comps[ZRAM_MAX_COMPS];
 	struct zcomp_params params[ZRAM_MAX_COMPS];
