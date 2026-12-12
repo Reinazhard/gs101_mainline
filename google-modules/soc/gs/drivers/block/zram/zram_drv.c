@@ -298,6 +298,23 @@ static inline void zram_fill_page(void *ptr, unsigned long len,
 	memset_l(ptr, value, len / sizeof(unsigned long));
 }
 
+static inline void zram_pcpu_stat_add(struct zram *zram,
+				      enum zram_pcpu_stat_idx idx, s64 val)
+{
+	this_cpu_add(zram->pcpu_stats->cnt[idx], val);
+}
+
+static u64 zram_pcpu_stat_read(struct zram *zram, enum zram_pcpu_stat_idx idx)
+{
+	s64 sum = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		sum += READ_ONCE(per_cpu_ptr(zram->pcpu_stats, cpu)->cnt[idx]);
+
+	return sum > 0 ? (u64)sum : 0;
+}
+
 static inline void update_used_max(struct zram *zram,
 					const unsigned long pages)
 {
@@ -522,14 +539,14 @@ static unsigned int zram_calc_prio(struct zram *zram)
 
 static void zram_stat_page_stored_inc(struct zram *zram, unsigned int prio)
 {
-	atomic64_inc(&zram->stats.pages_stored);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_PAGES_STORED, 1);
 	if (prio == ZRAM_SLOWPATH_COMP)
 		atomic64_inc(&zram->stats.slowpath_pages_stored);
 }
 
 static void zram_stat_page_stored_dec(struct zram *zram, unsigned int prio)
 {
-	atomic64_dec(&zram->stats.pages_stored);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_PAGES_STORED, -1);
 	if (prio == ZRAM_SLOWPATH_COMP)
 		atomic64_dec(&zram->stats.slowpath_pages_stored);
 }
@@ -537,7 +554,7 @@ static void zram_stat_page_stored_dec(struct zram *zram, unsigned int prio)
 static void zram_stat_compr_data_inc(struct zram *zram, unsigned int prio,
 				     unsigned int comp_len)
 {
-	atomic64_add(comp_len, &zram->stats.compr_data_size);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, comp_len);
 	if (prio == ZRAM_SLOWPATH_COMP)
 		atomic64_add(comp_len,
 			     &zram->stats.slowpath_compr_data_size);
@@ -546,7 +563,7 @@ static void zram_stat_compr_data_inc(struct zram *zram, unsigned int prio,
 static void zram_stat_compr_data_dec(struct zram *zram, unsigned int prio,
 				     unsigned int comp_len)
 {
-	atomic64_sub(comp_len, &zram->stats.compr_data_size);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, -(s64)comp_len);
 	if (prio == ZRAM_SLOWPATH_COMP)
 		atomic64_sub(comp_len,
 			     &zram->stats.slowpath_compr_data_size);
@@ -559,24 +576,24 @@ static unsigned int zram_calc_prio(struct zram *zram)
 
 static void zram_stat_page_stored_inc(struct zram *zram, unsigned int prio)
 {
-	atomic64_inc(&zram->stats.pages_stored);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_PAGES_STORED, 1);
 }
 
 static void zram_stat_page_stored_dec(struct zram *zram, unsigned int prio)
 {
-	atomic64_dec(&zram->stats.pages_stored);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_PAGES_STORED, -1);
 }
 
 static void zram_stat_compr_data_inc(struct zram *zram, unsigned int prio,
 				     unsigned int comp_len)
 {
-	atomic64_add(comp_len, &zram->stats.compr_data_size);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, comp_len);
 }
 
 static void zram_stat_compr_data_dec(struct zram *zram, unsigned int prio,
 				     unsigned int comp_len)
 {
-	atomic64_sub(comp_len, &zram->stats.compr_data_size);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, -(s64)comp_len);
 }
 #endif
 
@@ -1044,9 +1061,9 @@ static int zram_writeback_complete(struct zram *zram, struct zram_wb_req *req)
 
 	zram_clear_flag(zram, index, ZRAM_IDLE);
 	if (zram_test_flag(zram, index, ZRAM_HUGE))
-		atomic64_dec(&zram->stats.huge_pages);
-	atomic64_sub(zram_get_obj_size(zram, index),
-		     &zram->stats.compr_data_size);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES, -1);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE,
+			   -(s64)zram_get_obj_size(zram, index));
 	zs_free(zram->mem_pool, zram_get_handle(zram, index));
 	zram_set_handle(zram, index, req->blk_idx);
 	zram_set_flag(zram, index, ZRAM_WB);
@@ -1208,9 +1225,9 @@ int zram_prefetch_cache_reuse(struct zram *zram, u32 index)
 
 	zram_clear_flag(zram, index, ZRAM_IDLE);
 	if (zram_test_flag(zram, index, ZRAM_HUGE))
-		atomic64_dec(&zram->stats.huge_pages);
-	atomic64_sub(zram_get_obj_size(zram, index),
-		     &zram->stats.compr_data_size);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES, -1);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE,
+			   -(s64)zram_get_obj_size(zram, index));
 	zs_free(zram->mem_pool, zram_get_handle(zram, index));
 	zram_set_handle(zram, index, blk_idx);
 	zram_set_flag(zram, index, ZRAM_WB);
@@ -1300,9 +1317,9 @@ static int zram_populate_table(struct zram *zram, struct page *page, u32 index)
 	zram_proc_wb_stat_dec(zram, index);
 	zram_clear_flag(zram, index, ZRAM_WB);
 	zram_set_handle(zram, index, handle);
-	atomic64_add(size, &zram->stats.compr_data_size);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_COMPR_DATA_SIZE, size);
 	if (zram_test_flag(zram, index, ZRAM_HUGE))
-		atomic64_inc(&zram->stats.huge_pages);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES, 1);
 	zram_slot_unlock(zram, index);
 
 	return 0;
@@ -2474,7 +2491,7 @@ static ssize_t io_stat_show(struct device *dev,
 			"%8llu %8llu 0 %8llu\n",
 			(u64)atomic64_read(&zram->stats.failed_reads),
 			(u64)atomic64_read(&zram->stats.failed_writes),
-			(u64)atomic64_read(&zram->stats.notify_free));
+			zram_pcpu_stat_read(zram, ZRAM_STAT_NOTIFY_FREE));
 	up_read(&zram->init_lock);
 
 	return ret;
@@ -2496,10 +2513,11 @@ static ssize_t mm_stat_show(struct device *dev,
 	down_read(&zram->init_lock);
 	if (init_done(zram)) {
 		mem_used = zs_get_total_pages(zram->mem_pool);
+		update_used_max(zram, mem_used);
 		zs_pool_stats(zram->mem_pool, &pool_stats);
 	}
 
-	orig_size = atomic64_read(&zram->stats.pages_stored);
+	orig_size = zram_pcpu_stat_read(zram, ZRAM_STAT_PAGES_STORED);
 	max_used = atomic_long_read(&zram->stats.max_used_pages);
 
 #if IS_ENABLED(CONFIG_ZRAM_GS_SLOWPATH_COMP)
@@ -2510,14 +2528,14 @@ static ssize_t mm_stat_show(struct device *dev,
 	ret = scnprintf(buf, PAGE_SIZE,
 			"%8llu %8llu %8llu %8lu %8ld %8llu %8lu %8llu %8llu %8llu %8llu\n",
 			orig_size << PAGE_SHIFT,
-			(u64)atomic64_read(&zram->stats.compr_data_size),
+			zram_pcpu_stat_read(zram, ZRAM_STAT_COMPR_DATA_SIZE),
 			mem_used << PAGE_SHIFT,
 			zram->limit_pages << PAGE_SHIFT,
 			max_used << PAGE_SHIFT,
-			(u64)atomic64_read(&zram->stats.same_pages),
+			zram_pcpu_stat_read(zram, ZRAM_STAT_SAME_PAGES),
 			atomic_long_read(&pool_stats.pages_compacted),
-			(u64)atomic64_read(&zram->stats.huge_pages),
-			(u64)atomic64_read(&zram->stats.huge_pages_since),
+			zram_pcpu_stat_read(zram, ZRAM_STAT_HUGE_PAGES),
+			zram_pcpu_stat_read(zram, ZRAM_STAT_HUGE_PAGES_SINCE),
 			slowpath_orig_size << PAGE_SHIFT,
 			slowpath_compr_data_size);
 	up_read(&zram->init_lock);
@@ -2637,10 +2655,10 @@ static ssize_t perf_stat_show(struct device *dev,
 		table_bytes = (disksize >> PAGE_SHIFT) *
 			      sizeof(struct zram_table_entry);
 	}
-	orig_pages = atomic64_read(&zram->stats.pages_stored);
-	compr_bytes = atomic64_read(&zram->stats.compr_data_size);
-	same_pages = atomic64_read(&zram->stats.same_pages);
-	huge_pages = atomic64_read(&zram->stats.huge_pages);
+	orig_pages = zram_pcpu_stat_read(zram, ZRAM_STAT_PAGES_STORED);
+	compr_bytes = zram_pcpu_stat_read(zram, ZRAM_STAT_COMPR_DATA_SIZE);
+	same_pages = zram_pcpu_stat_read(zram, ZRAM_STAT_SAME_PAGES);
+	huge_pages = zram_pcpu_stat_read(zram, ZRAM_STAT_HUGE_PAGES);
 	miss_free = atomic64_read(&zram->stats.miss_free);
 	up_read(&zram->init_lock);
 
@@ -2805,12 +2823,12 @@ void zram_slot_update(struct zram *zram, u32 index,
 	if (comp_len == 0) {
 		zram_set_flag(zram, index, ZRAM_SAME);
 		zram_set_element(zram, index, handle);
-		atomic64_inc(&zram->stats.same_pages);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_SAME_PAGES, 1);
 	} else {
 		if (unlikely(comp_len == PAGE_SIZE)) {
 			zram_set_flag(zram, index, ZRAM_HUGE);
-			atomic64_inc(&zram->stats.huge_pages);
-			atomic64_inc(&zram->stats.huge_pages_since);
+			zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES, 1);
+			zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES_SINCE, 1);
 		}
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
@@ -2820,8 +2838,10 @@ void zram_slot_update(struct zram *zram, u32 index,
 	zram_slot_unlock(zram, index);
 	if (comp_len) {
 		zram_stat_compr_data_inc(zram, prio, comp_len);
-		alloced_pages = zs_get_total_pages(zram->mem_pool);
-		update_used_max(zram, alloced_pages);
+		if (!(this_cpu_inc_return(zram->pcpu_stats->used_max_ticks) & 63)) {
+			alloced_pages = zs_get_total_pages(zram->mem_pool);
+			update_used_max(zram, alloced_pages);
+		}
 	}
 }
 
@@ -2878,7 +2898,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 		 * ZRAM_HUGE flag for deferred decompression path.
 		 */
 		if (!zram_test_flag(zram, index, ZRAM_WB))
-			atomic64_dec(&zram->stats.huge_pages);
+			zram_pcpu_stat_add(zram, ZRAM_STAT_HUGE_PAGES, -1);
 		zram_clear_flag(zram, index, ZRAM_HUGE);
 	}
 
@@ -2897,7 +2917,7 @@ static void zram_free_page(struct zram *zram, size_t index)
 	 */
 	if (zram_test_flag(zram, index, ZRAM_SAME)) {
 		zram_clear_flag(zram, index, ZRAM_SAME);
-		atomic64_dec(&zram->stats.same_pages);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_SAME_PAGES, -1);
 		goto out;
 	}
 
@@ -3676,7 +3696,7 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 		 */
 		zram_prefetch_cache_drop(zram, index);
 		zram_slot_unlock(zram, index);
-		atomic64_inc(&zram->stats.notify_free);
+		zram_pcpu_stat_add(zram, ZRAM_STAT_NOTIFY_FREE, 1);
 		index++;
 		n -= PAGE_SIZE;
 	}
@@ -3783,7 +3803,7 @@ static void zram_slot_free_notify(struct block_device *bdev,
 
 	zram = bdev->bd_disk->private_data;
 
-	atomic64_inc(&zram->stats.notify_free);
+	zram_pcpu_stat_add(zram, ZRAM_STAT_NOTIFY_FREE, 1);
 	if (!zram_slot_trylock(zram, index)) {
 		atomic64_inc(&zram->stats.miss_free);
 		/*
@@ -3872,6 +3892,13 @@ static void zram_reset_device(struct zram *zram)
 	zram->slowpath_comp = false;
 #endif
 	memset(&zram->stats, 0, sizeof(zram->stats));
+	{
+		int cpu;
+
+		for_each_possible_cpu(cpu)
+			memset(per_cpu_ptr(zram->pcpu_stats, cpu), 0,
+			       sizeof(struct zram_pcpu_stats));
+	}
 	atomic_set(&zram->pp_in_progress, 0);
 	reset_bdev(zram);
 
@@ -4122,9 +4149,17 @@ static int zram_add(void)
 	for (i = 0; i < ZRAM_SLOT_LOCK_COUNT; i++)
 		spin_lock_init(&zram->slot_locks[i].lock);
 
+	zram->pcpu_stats = alloc_percpu(struct zram_pcpu_stats);
+	if (!zram->pcpu_stats) {
+		kfree(zram->slot_locks);
+		kfree(zram);
+		return -ENOMEM;
+	}
+
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	zram->perf = alloc_percpu(struct zram_perf_stat);
 	if (!zram->perf) {
+		free_percpu(zram->pcpu_stats);
 		kfree(zram->slot_locks);
 		kfree(zram);
 		return -ENOMEM;
@@ -4195,6 +4230,7 @@ out_free_dev:
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	free_percpu(zram->perf);
 #endif
+	free_percpu(zram->pcpu_stats);
 	kfree(zram->slot_locks);
 	kfree(zram);
 	return ret;
@@ -4247,6 +4283,7 @@ static int zram_remove(struct zram *zram)
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
 	free_percpu(zram->perf);
 #endif
+	free_percpu(zram->pcpu_stats);
 	kfree(zram->slot_locks);
 	kfree(zram);
 	return 0;

@@ -95,25 +95,24 @@ struct zram_table_entry {
 #endif
 };
 
-struct zram_stats {
-	/*
-	 * The counters below are updated on every page store/free and are
-	 * grouped on their own cache lines so that those hot atomic updates
-	 * do not ping-pong with the rarely updated ones.
-	 */
-	atomic64_t pages_stored ____cacheline_aligned_in_smp;
-					/* no. of pages currently stored */
-	atomic64_t compr_data_size ____cacheline_aligned_in_smp;
-					/* compressed size of pages stored */
-	atomic64_t same_pages ____cacheline_aligned_in_smp;
-					/* no. of same element filled pages */
-	atomic64_t huge_pages ____cacheline_aligned_in_smp;
-					/* no. of huge pages */
+enum zram_pcpu_stat_idx {
+	ZRAM_STAT_PAGES_STORED,
+	ZRAM_STAT_COMPR_DATA_SIZE,
+	ZRAM_STAT_SAME_PAGES,
+	ZRAM_STAT_HUGE_PAGES,
+	ZRAM_STAT_HUGE_PAGES_SINCE,
+	ZRAM_STAT_NOTIFY_FREE,
+	ZRAM_STAT_NR,
+};
 
+struct zram_pcpu_stats {
+	s64 cnt[ZRAM_STAT_NR];
+	u32 used_max_ticks;
+};
+
+struct zram_stats {
 	atomic64_t failed_reads;	/* can happen when memory is too low */
 	atomic64_t failed_writes;	/* can happen when memory is too low */
-	atomic64_t notify_free;	/* no. of swap slot free notifications */
-	atomic64_t huge_pages_since;	/* no. of huge pages since zram set up */
 	atomic_long_t max_used_pages;	/* no. of maximum pages stored */
 	atomic64_t writestall;		/* no. of write slow paths */
 	atomic64_t miss_free;		/* no. of missed free */
@@ -205,6 +204,7 @@ struct zram {
 	unsigned long limit_pages;
 
 	struct zram_stats stats;
+	struct zram_pcpu_stats __percpu *pcpu_stats;
 	/*
 	 * This is the limit on amount of *uncompressed* worth of data
 	 * we can store in a disk.
