@@ -19,3 +19,13 @@ config GOOGLE_EH_DEBUG
         bool "Enable debugging for Google Emerald Hill driver"
         depends on GOOGLE_EH
         default n
+
+config GOOGLE_EH_PERF_STAT
+        bool "Enable sysfs performance statistics for Emerald Hill"
+        depends on GOOGLE_EH
+        default n
+        help
+          Expose lock-free per-CPU decompression latency histograms,
+          compression FIFO doorbell counts, descriptor outcome counters,
+          and live hardware feature registers via the Emerald Hill
+          platform device perf_stat sysfs attribute.

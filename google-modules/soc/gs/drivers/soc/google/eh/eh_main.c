@@ -60,6 +60,7 @@
 #include <linux/kthread.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/timer.h>
 #include <linux/wait.h>
 #include <linux/freezer.h>
@@ -231,6 +232,7 @@ static inline void update_fifo_write_index(struct eh_device *eh_dev)
 
 	eh_dev->write_index = next_write_idx;
 	eh_write_register(eh_dev, EH_REG_CDESC_WRIDX, next_write_idx);
+	eh_perf_inc(eh_dev, EH_PERF_COMP_DOORBELLS);
 }
 
 static inline void update_fifo_complete_index(struct eh_device *eh_dev)
@@ -408,6 +410,8 @@ static void request_to_sw_fifo(struct eh_device *eh_dev,
 {
 	struct eh_sw_fifo *fifo = &eh_dev->sw_fifo;
 
+	eh_perf_inc(eh_dev, EH_PERF_COMP_SW_FIFO_FALLBACKS);
+
 	/*
 	 * llist_add() executes try_cmpxchg() (full smp_mb()) and returns true
 	 * only on the empty -> non-empty transition, eliding redundant wakeups
@@ -478,6 +482,8 @@ static int try_request_to_hw_fifo(struct eh_device *eh_dev,
 	smp_mb__after_atomic();
 
 	update_fifo_write_index(eh_dev);
+	eh_perf_inc(eh_dev, EH_PERF_COMP_PAGES_SUBMITTED);
+	eh_perf_inc(eh_dev, EH_PERF_COMP_DIRECT_SUBMITS);
 	spin_unlock(&eh_dev->fifo_prod_lock);
 
 	/* spin_unlock() provides a barrier before waitqueue_active() */
@@ -588,6 +594,9 @@ static void refill_hw_fifo(struct eh_device *eh_dev)
 		/* writeq() supplies __iowmb() before ringing WRIDX once */
 		eh_write_register(eh_dev, EH_REG_CDESC_WRIDX,
 				  eh_dev->write_index);
+		eh_perf_add(eh_dev, EH_PERF_COMP_PAGES_SUBMITTED, submitted);
+		eh_perf_inc(eh_dev, EH_PERF_COMP_DOORBELLS);
+		eh_perf_inc(eh_dev, EH_PERF_COMP_REFILL_BATCHES);
 	}
 	spin_unlock(&eh_dev->fifo_prod_lock);
 
@@ -628,6 +637,8 @@ static irqreturn_t eh_error_irq(int irq, void *data)
 static irqreturn_t eh_compress_irq(int irq, void *data)
 {
 	struct eh_device *eh_dev = data;
+
+	eh_perf_inc(eh_dev, EH_PERF_COMP_IRQS);
 
 	/*
 	 * Mask unconditionally before clearing status so an unexpected
@@ -683,6 +694,7 @@ static int eh_process_completed_descriptor(struct eh_device *eh_dev,
 	switch (compr_status) {
 	/* normal case, page copied */
 	case EH_CDESC_COPIED:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_COPIED);
 		compr_size = PAGE_SIZE;
 		if (unlikely(offset + compr_size > PAGE_SIZE)) {
 			pr_err_ratelimited("descriptor 0x%x invalid copied offset %u\n",
@@ -701,6 +713,7 @@ static int eh_process_completed_descriptor(struct eh_device *eh_dev,
 
 	/* normal case, compression completed successfully */
 	case EH_CDESC_COMPRESSED:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_COMPRESSED);
 		if (unlikely(!compr_size || offset + compr_size > PAGE_SIZE)) {
 			pr_err_ratelimited("descriptor 0x%x invalid compr_len %u (offset %u)\n",
 					   fifo_index, compr_size, offset);
@@ -718,21 +731,25 @@ static int eh_process_completed_descriptor(struct eh_device *eh_dev,
 
 	/* normal case, hardware detected page of all zeros */
 	case EH_CDESC_ZERO:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_ZERO);
 		break;
 
 	/* normal case, incompressible page, did not fit into 3K buffer */
 	case EH_CDESC_ABORT:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_ABORT);
 		compr_size = PAGE_SIZE;
 		break;
 
 	/* an error occurred, but hardware is still progressing */
 	case EH_CDESC_ERROR_CONTINUE:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_ERR);
 		pr_err("got error on descriptor 0x%x\n", fifo_index);
 		compr_result = 1;
 		break;
 
 	/* a fairly bad error occurred, need to reset the fifo */
 	case EH_CDESC_ERROR_HALTED:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_ERR);
 		pr_err("got fifo error on descriptor 0x%x\n", fifo_index);
 		ret = -EINVAL;
 		compr_result = 1;
@@ -744,6 +761,7 @@ static int eh_process_completed_descriptor(struct eh_device *eh_dev,
 	 */
 	case EH_CDESC_IDLE:
 	case EH_CDESC_PENDING:
+		eh_perf_inc(eh_dev, EH_PERF_CDESC_ERR);
 		eh_dump_regs(eh_dev);
 		pr_err("descriptor 0x%x pend or idle 0x%x: ",
 		       fifo_index, compr_status);
@@ -889,6 +907,7 @@ static unsigned int eh_wait_next_index(struct eh_device *eh_dev,
 			return end;
 		}
 
+		eh_perf_inc(eh_dev, EH_PERF_COMP_IRQ_WAITS);
 		rem = schedule_timeout(rem);
 		writeq_relaxed(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_CMP);
 		eh_dev->sync_comp_irq = true;
@@ -1365,6 +1384,10 @@ static void eh_hw_deinit(struct eh_device *eh_dev)
 {
 	eh_deinit_decompression(eh_dev);
 	eh_deinit_compression(eh_dev);
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	free_percpu(eh_dev->perf);
+	eh_dev->perf = NULL;
+#endif
 	iounmap(eh_dev->regs);
 	eh_dev->regs = NULL;
 }
@@ -1384,6 +1407,15 @@ static int eh_hw_init(struct eh_device *eh_dev, u32 fifo_size,
 		return -ENOMEM;
 
 	feature = eh_read_register(eh_dev, EH_REG_HWFEATURES2);
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	eh_dev->hwid = eh_read_register(eh_dev, EH_REG_HWID);
+	eh_dev->hwfeatures2 = feature;
+	eh_dev->perf = alloc_percpu(struct eh_perf_stat);
+	if (!eh_dev->perf) {
+		ret = -ENOMEM;
+		goto iounmap;
+	}
+#endif
 	eh_dev->decompr_cmd_count = EH_FEATURES2_DECOMPR_CMDS(feature);
 	rd_coherent = EH_FEATURES2_RD_COHERENT(feature);
 	wr_coherent = EH_FEATURES2_WR_COHERENT(feature);
@@ -1433,6 +1465,10 @@ deinit_decompr:
 deinit_compr:
 	eh_deinit_compression(eh_dev);
 iounmap:
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	free_percpu(eh_dev->perf);
+	eh_dev->perf = NULL;
+#endif
 	iounmap(eh_dev->regs);
 	eh_dev->regs = NULL;
 
@@ -1496,6 +1532,7 @@ static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 		src_off = 0;
 		memcpy(page_address(src_page), src, slen);
 		alignment = PAGE_SIZE;
+		eh_perf_inc(eh_dev, EH_PERF_DCMD_BOUNCE_COPIES);
 	} else {
 		src_page = virt_to_page(src);
 		src_off = offset_in_page(src);
@@ -1515,6 +1552,7 @@ static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 				     eh_dev->rd_dma_attrs);
 		return -EIO;
 	}
+	eh_perf_add(eh_dev, EH_PERF_DCMD_DMA_MAPS, 2);
 
 	csize_data = slen << EH_DCMD_CSIZE_SIZE_SHIFT;
 	writeq_relaxed(csize_data, eh_dev->regs + EH_REG_DCMD_CSIZE(index));
@@ -1619,6 +1657,9 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	unsigned long timeout;
 	unsigned long status;
 	dma_addr_t src_dma = 0, dst_dma = 0;
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	u64 t_start, t_poll, poll_iters = 0;
+#endif
 
 	/*
 	 * Since it uses per-cpu bounce buffer, it doesn't allow to be called
@@ -1669,6 +1710,9 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	index = get_cpu();
 	pr_devel("[%s]: submit: cpu %u slen %u\n", current->comm, index, slen);
 
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	t_start = ktime_get_ns();
+#endif
 	/* program decompress register (no IRQ) */
 	ret = eh_setup_dcmd(eh_dev, index, src, slen, page, &src_dma, &dst_dma);
 	if (unlikely(ret)) {
@@ -1677,8 +1721,14 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 		return ret;
 	}
 
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	t_poll = ktime_get_ns();
+#endif
 	timeout = jiffies + msecs_to_jiffies(EH_POLL_DELAY_MS);
 	do {
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+		poll_iters++;
+#endif
 		/*
 		 * Back off a little between status reads instead of spinning
 		 * on the register at full speed. This runs with preemption
@@ -1695,6 +1745,14 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 		status = eh_read_dcmd_status(eh_dev, index);
 	} while (status == EH_DCMD_PENDING);
 
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	{
+		struct eh_perf_stat *p = this_cpu_ptr(eh_dev->perf);
+
+		p->cnt[EH_PERF_DCMD_POLL_ITERS] += poll_iters;
+		eh_perf_hist_record(&p->dcmd_poll, ktime_get_ns() - t_poll);
+	}
+#endif
 	pr_devel("dcmd [%u] status = %lu\n", index, status);
 
 	if (status != EH_DCMD_DECOMPRESSED) {
@@ -1708,6 +1766,10 @@ out_unmap:
 			     eh_dev->wr_dma_attrs);
 	dma_unmap_page_attrs(eh_dev->dev, src_dma, slen, DMA_TO_DEVICE,
 			     eh_dev->rd_dma_attrs);
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	eh_perf_hist_record(&this_cpu_ptr(eh_dev->perf)->dcmd_total,
+			    ktime_get_ns() - t_start);
+#endif
 	put_cpu();
 
 	/*
@@ -1842,6 +1904,125 @@ void eh_destroy(struct eh_device *eh_dev)
 EXPORT_SYMBOL(eh_destroy);
 
 #ifdef CONFIG_OF
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+static void eh_perf_hist_merge(struct eh_lat_hist *dst,
+			       const struct eh_lat_hist *src)
+{
+	int i;
+
+	dst->count += src->count;
+	dst->total_ns += src->total_ns;
+	if (src->max_ns > dst->max_ns)
+		dst->max_ns = src->max_ns;
+	for (i = 0; i < EH_PERF_HIST_BUCKETS; i++)
+		dst->buckets[i] += src->buckets[i];
+}
+
+static int eh_perf_emit_hist(char *buf, int len, const char *name,
+			     const struct eh_lat_hist *hist)
+{
+	int i;
+
+	len += sysfs_emit_at(buf, len, "%s:", name);
+	for (i = 0; i < EH_PERF_HIST_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, " %llu", hist->buckets[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct eh_device *eh_dev = dev_get_drvdata(dev);
+	struct eh_perf_stat sum = {};
+	unsigned long f = eh_dev->hwfeatures2;
+	u64 dcmd_avg, poll_avg;
+	int cpu, len = 0;
+
+	for_each_possible_cpu(cpu) {
+		const struct eh_perf_stat *p = per_cpu_ptr(eh_dev->perf, cpu);
+		int i;
+
+		eh_perf_hist_merge(&sum.dcmd_total, &p->dcmd_total);
+		eh_perf_hist_merge(&sum.dcmd_poll, &p->dcmd_poll);
+		for (i = 0; i < EH_PERF_NR_COUNTERS; i++)
+			sum.cnt[i] += p->cnt[i];
+	}
+
+	dcmd_avg = sum.dcmd_total.count ?
+		   sum.dcmd_total.total_ns / sum.dcmd_total.count : 0;
+	poll_avg = sum.dcmd_poll.count ?
+		   sum.dcmd_poll.total_ns / sum.dcmd_poll.count : 0;
+
+	len += sysfs_emit_at(buf, len,
+			     "hwfeatures2: raw=0x%lx hwid=0x%lx result_wr=%lu wide_reg=%lu desc_fixed=%lu wr_coh=%lu rd_coh=%lu buf_max=%lu decompr_cmds=%lu desc_type=%lu fifos=%lu\n",
+			     f, eh_dev->hwid,
+			     EH_FEATURES2_RESULT_WR(f),
+			     EH_FEATURES2_WIDE_REG(f),
+			     EH_FEATURES2_DESC_FIXED(f),
+			     EH_FEATURES2_WR_COHERENT(f),
+			     EH_FEATURES2_RD_COHERENT(f),
+			     EH_FEATURES2_BUF_MAX(f),
+			     EH_FEATURES2_DECOMPR_CMDS(f),
+			     EH_FEATURES2_DESC_TYPE(f),
+			     EH_FEATURES2_FIFOS(f));
+	len += sysfs_emit_at(buf, len,
+			     "config: fifo_size=%u size_limit_bytes=%u dcmd_status_in_mem=%u rd_skip_sync=%u wr_skip_sync=%u\n",
+			     eh_dev->fifo_size,
+			     IS_ENABLED(CONFIG_GOOGLE_EH_CFIFO_DST_BUFFER_3KB) ? 3072 : 4096,
+			     IS_ENABLED(CONFIG_GOOGLE_EH_DCMD_STATUS_IN_MEMORY),
+			     !!(eh_dev->rd_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC),
+			     !!(eh_dev->wr_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC));
+	len += sysfs_emit_at(buf, len,
+			     "dcmd: count=%llu avg_ns=%llu max_ns=%llu poll_iters=%llu dma_maps=%llu bounce=%llu\n",
+			     sum.dcmd_total.count, dcmd_avg,
+			     sum.dcmd_total.max_ns,
+			     sum.cnt[EH_PERF_DCMD_POLL_ITERS],
+			     sum.cnt[EH_PERF_DCMD_DMA_MAPS],
+			     sum.cnt[EH_PERF_DCMD_BOUNCE_COPIES]);
+	len = eh_perf_emit_hist(buf, len, "dcmd_total_ns_hist",
+				&sum.dcmd_total);
+	len += sysfs_emit_at(buf, len,
+			     "dcmd_poll: count=%llu avg_ns=%llu max_ns=%llu\n",
+			     sum.dcmd_poll.count, poll_avg,
+			     sum.dcmd_poll.max_ns);
+	len = eh_perf_emit_hist(buf, len, "dcmd_poll_ns_hist", &sum.dcmd_poll);
+	len += sysfs_emit_at(buf, len,
+			     "comp: submitted=%llu direct=%llu sw_fifo=%llu doorbells=%llu refill_batches=%llu irq_waits=%llu irqs=%llu\n",
+			     sum.cnt[EH_PERF_COMP_PAGES_SUBMITTED],
+			     sum.cnt[EH_PERF_COMP_DIRECT_SUBMITS],
+			     sum.cnt[EH_PERF_COMP_SW_FIFO_FALLBACKS],
+			     sum.cnt[EH_PERF_COMP_DOORBELLS],
+			     sum.cnt[EH_PERF_COMP_REFILL_BATCHES],
+			     sum.cnt[EH_PERF_COMP_IRQ_WAITS],
+			     sum.cnt[EH_PERF_COMP_IRQS]);
+	len += sysfs_emit_at(buf, len,
+			     "cdesc: compressed=%llu copied=%llu abort=%llu zero=%llu err=%llu\n",
+			     sum.cnt[EH_PERF_CDESC_COMPRESSED],
+			     sum.cnt[EH_PERF_CDESC_COPIED],
+			     sum.cnt[EH_PERF_CDESC_ABORT],
+			     sum.cnt[EH_PERF_CDESC_ZERO],
+			     sum.cnt[EH_PERF_CDESC_ERR]);
+
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct eh_device *eh_dev = dev_get_drvdata(dev);
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(eh_dev->perf, cpu), 0,
+		       sizeof(struct eh_perf_stat));
+
+	return count;
+}
+static DEVICE_ATTR_RW(perf_stat);
+#endif
+
 static int eh_of_probe(struct platform_device *pdev)
 {
 	struct eh_device *eh_dev;
@@ -1934,6 +2115,12 @@ static int eh_of_probe(struct platform_device *pdev)
 #endif
 	eh_dev->clk = clk;
 	platform_set_drvdata(pdev, eh_dev);
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	ret = device_create_file(&pdev->dev, &dev_attr_perf_stat);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to create perf_stat sysfs: %d\n",
+			 ret);
+#endif
 
 	pr_info("starting probing done\n");
 	return 0;
@@ -1973,6 +2160,10 @@ static void eh_of_remove(struct platform_device *pdev)
 {
 	struct eh_device *eh_dev = platform_get_drvdata(pdev);
 	bool claimed;
+
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	device_remove_file(&pdev->dev, &dev_attr_perf_stat);
+#endif
 
 	/*
 	 * Unlink first. eh_dev_list is the pool eh_create() hands devices

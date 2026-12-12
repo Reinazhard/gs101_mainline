@@ -10,10 +10,48 @@
 
 #include <linux/eh.h>
 #include "eh_regs.h"
+#include <linux/bitops.h>
+#include <linux/ktime.h>
 #include <linux/llist.h>
 #include <linux/pm_qos.h>
 #include <linux/spinlock_types.h>
 #include <linux/wait.h>
+
+enum eh_perf_counter {
+	EH_PERF_DCMD_POLL_ITERS,
+	EH_PERF_DCMD_DMA_MAPS,
+	EH_PERF_DCMD_BOUNCE_COPIES,
+	EH_PERF_COMP_PAGES_SUBMITTED,
+	EH_PERF_COMP_DIRECT_SUBMITS,
+	EH_PERF_COMP_SW_FIFO_FALLBACKS,
+	EH_PERF_COMP_DOORBELLS,
+	EH_PERF_COMP_REFILL_BATCHES,
+	EH_PERF_COMP_IRQ_WAITS,
+	EH_PERF_COMP_IRQS,
+	EH_PERF_CDESC_COMPRESSED,
+	EH_PERF_CDESC_COPIED,
+	EH_PERF_CDESC_ABORT,
+	EH_PERF_CDESC_ZERO,
+	EH_PERF_CDESC_ERR,
+	EH_PERF_NR_COUNTERS,
+};
+
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+#define EH_PERF_HIST_BUCKETS 16
+
+struct eh_lat_hist {
+	u64 count;
+	u64 total_ns;
+	u64 max_ns;
+	u64 buckets[EH_PERF_HIST_BUCKETS];
+};
+
+struct eh_perf_stat {
+	struct eh_lat_hist dcmd_total;
+	struct eh_lat_hist dcmd_poll;
+	u64 cnt[EH_PERF_NR_COUNTERS];
+};
+#endif
 
 /*
  * Compact per-slot completion metadata (16 bytes -> 4 slots per 64B cacheline).
@@ -167,7 +205,54 @@ struct eh_device {
 #ifdef CONFIG_SOC_ZUMA
 	int ip_index;
 #endif
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+	unsigned long hwid;
+	unsigned long hwfeatures2;
+	struct eh_perf_stat __percpu *perf;
+#endif
 
 	struct pm_qos_request pm_qos_req;
 };
+
+#ifdef CONFIG_GOOGLE_EH_PERF_STAT
+static inline void eh_perf_hist_record(struct eh_lat_hist *hist, u64 ns)
+{
+	unsigned int bucket = 0;
+	u64 shifted = ns >> 8;
+
+	if (shifted) {
+		bucket = fls64(shifted);
+		if (bucket >= EH_PERF_HIST_BUCKETS)
+			bucket = EH_PERF_HIST_BUCKETS - 1;
+	}
+
+	hist->count++;
+	hist->total_ns += ns;
+	if (ns > hist->max_ns)
+		hist->max_ns = ns;
+	hist->buckets[bucket]++;
+}
+
+static inline void eh_perf_inc(struct eh_device *eh_dev,
+			       enum eh_perf_counter c)
+{
+	this_cpu_inc(eh_dev->perf->cnt[c]);
+}
+
+static inline void eh_perf_add(struct eh_device *eh_dev,
+			       enum eh_perf_counter c, u64 val)
+{
+	this_cpu_add(eh_dev->perf->cnt[c], val);
+}
+#else
+static inline void eh_perf_inc(struct eh_device *eh_dev,
+			       enum eh_perf_counter c)
+{
+}
+
+static inline void eh_perf_add(struct eh_device *eh_dev,
+			       enum eh_perf_counter c, u64 val)
+{
+}
+#endif
 #endif
