@@ -83,6 +83,15 @@ struct eh_sw_fifo {
 };
 
 /*
+ * Per-CPU pre-mapped decompression input staging page.
+ */
+struct eh_bounce_buf {
+	struct page *page;
+	void *vaddr;
+	dma_addr_t dma;
+};
+
+/*
  * Dedicated cacheline per decompression command set so concurrent CPUs
  * waiting via ARM64 WFE on coherent status writes do not false-share.
  */
@@ -129,8 +138,8 @@ struct eh_device {
 	struct eh_dcmd_status_slot decompr_status[EH_MAX_DCMD] ____cacheline_aligned;
 	dma_addr_t decompr_status_dma;
 	bool dcmd_status_in_mem;
-	/* Per-CPU bounce pages for unaligned/non-linear decompression input */
-	struct page * __percpu *bounce_pages;
+	/* Per-CPU pre-mapped bounce/scratch pages for decompression input */
+	struct eh_bounce_buf __percpu *bounce;
 
 	unsigned long rd_dma_attrs;
 	unsigned long wr_dma_attrs;

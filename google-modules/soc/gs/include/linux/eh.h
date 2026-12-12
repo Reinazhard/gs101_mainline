@@ -68,6 +68,7 @@ void eh_remove(struct eh_device *eh_dev);
 int eh_compress_page(struct eh_device *eh_dev, struct page *page, void *priv);
 int eh_decompress_page(struct eh_device *eh_dev, void *src,
                        unsigned int slen, struct page *page);
+void *eh_dcmd_scratch(struct eh_device *eh_dev, unsigned int cpu);
 
 /* create eh_device for user */
 struct eh_device *eh_create(eh_cb_fn comp, eh_drain_fn drain,

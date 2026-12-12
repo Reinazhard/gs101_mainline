@@ -1324,19 +1324,26 @@ static void eh_deinit_decompression(struct eh_device *eh_dev)
 				       eh_dev->coh_dma_attrs);
 		eh_dev->decompr_status_dma = DMA_MAPPING_ERROR;
 	}
-	if (!eh_dev->bounce_pages)
+	if (!eh_dev->bounce)
 		return;
 
 	for_each_possible_cpu(cpu) {
-		struct page *page = *per_cpu_ptr(eh_dev->bounce_pages, cpu);
+		struct eh_bounce_buf *buf = per_cpu_ptr(eh_dev->bounce, cpu);
 
-		if (page) {
-			__free_page(page);
-			*per_cpu_ptr(eh_dev->bounce_pages, cpu) = NULL;
+		if (!dma_mapping_error(eh_dev->dev, buf->dma)) {
+			dma_unmap_page_attrs(eh_dev->dev, buf->dma, PAGE_SIZE,
+					     DMA_TO_DEVICE,
+					     eh_dev->rd_dma_attrs);
+			buf->dma = DMA_MAPPING_ERROR;
+		}
+		if (buf->page) {
+			__free_page(buf->page);
+			buf->page = NULL;
+			buf->vaddr = NULL;
 		}
 	}
-	free_percpu(eh_dev->bounce_pages);
-	eh_dev->bounce_pages = NULL;
+	free_percpu(eh_dev->bounce);
+	eh_dev->bounce = NULL;
 }
 
 static int eh_init_decompression(struct eh_device *eh_dev)
@@ -1344,18 +1351,35 @@ static int eh_init_decompression(struct eh_device *eh_dev)
 	int cpu, ret = 0;
 
 	eh_dev->decompr_status_dma = DMA_MAPPING_ERROR;
-	eh_dev->bounce_pages = alloc_percpu(struct page *);
-	if (!eh_dev->bounce_pages)
+	eh_dev->bounce = alloc_percpu(struct eh_bounce_buf);
+	if (!eh_dev->bounce)
 		return -ENOMEM;
 
 	for_each_possible_cpu(cpu) {
+		struct eh_bounce_buf *buf = per_cpu_ptr(eh_dev->bounce, cpu);
+
+		buf->page = NULL;
+		buf->vaddr = NULL;
+		buf->dma = DMA_MAPPING_ERROR;
+	}
+
+	for_each_possible_cpu(cpu) {
+		struct eh_bounce_buf *buf = per_cpu_ptr(eh_dev->bounce, cpu);
 		struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 
 		if (!page) {
 			ret = -ENOMEM;
 			goto out_cleanup;
 		}
-		*per_cpu_ptr(eh_dev->bounce_pages, cpu) = page;
+		buf->page = page;
+		buf->vaddr = page_address(page);
+		buf->dma = dma_map_page_attrs(eh_dev->dev, page, 0, PAGE_SIZE,
+					      DMA_TO_DEVICE,
+					      eh_dev->rd_dma_attrs);
+		if (dma_mapping_error(eh_dev->dev, buf->dma)) {
+			ret = -EIO;
+			goto out_cleanup;
+		}
 	}
 
 	if (eh_dev->dcmd_status_in_mem) {
@@ -1508,15 +1532,16 @@ static int eh_init(struct eh_device *eh_dev, u32 fifo_size, phys_addr_t regs,
 
 static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 			 void *src, unsigned int slen, struct page *dst_page,
-			 dma_addr_t *src_dma_out, dma_addr_t *dst_dma_out)
+			 dma_addr_t *src_dma_out, dma_addr_t *dst_dma_out,
+			 bool *src_premapped_out)
 {
-	struct page *src_page;
-	size_t src_off;
+	struct eh_bounce_buf *bounce = per_cpu_ptr(eh_dev->bounce, index);
 	dma_addr_t src_dma, dst_dma;
 	unsigned long alignment;
 	unsigned long csize_data;
 	unsigned long src_data;
 	unsigned long dst_data;
+	bool src_premapped;
 
 	/*
 	 * EH can accept only aligned source buffers for decompression
@@ -1530,33 +1555,54 @@ static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 	 * 2048B aligned, max 2048B of data
 	 * 4096B aligned, max 4096B of data
 	 */
-	alignment = (unsigned long)src ? (1UL << __ffs((unsigned long)src)) : 0;
-	if (!virt_addr_valid(src) || alignment < 64 || slen > alignment) {
-		src_page = *per_cpu_ptr(eh_dev->bounce_pages, index);
-		src_off = 0;
-		memcpy(page_address(src_page), src, slen);
+	if (likely(src == bounce->vaddr)) {
+		src_dma = bounce->dma;
+		if (unlikely(!(eh_dev->rd_dma_attrs & DMA_ATTR_SKIP_CPU_SYNC)))
+			dma_sync_single_for_device(eh_dev->dev, src_dma, slen,
+						   DMA_TO_DEVICE);
 		alignment = PAGE_SIZE;
-		eh_perf_inc(eh_dev, EH_PERF_DCMD_BOUNCE_COPIES);
+		src_premapped = true;
 	} else {
-		src_page = virt_to_page(src);
-		src_off = offset_in_page(src);
-		if (alignment > PAGE_SIZE)
+		alignment = (unsigned long)src ?
+			    (1UL << __ffs((unsigned long)src)) : 0;
+		if (!virt_addr_valid(src) || alignment < 64 ||
+		    slen > alignment) {
+			memcpy(bounce->vaddr, src, slen);
+			src_dma = bounce->dma;
+			if (unlikely(!(eh_dev->rd_dma_attrs &
+				       DMA_ATTR_SKIP_CPU_SYNC)))
+				dma_sync_single_for_device(eh_dev->dev, src_dma,
+							   slen, DMA_TO_DEVICE);
 			alignment = PAGE_SIZE;
-	}
+			src_premapped = true;
+			eh_perf_inc(eh_dev, EH_PERF_DCMD_BOUNCE_COPIES);
+		} else {
+			struct page *src_page = virt_to_page(src);
+			size_t src_off = offset_in_page(src);
 
-	src_dma = dma_map_page_attrs(eh_dev->dev, src_page, src_off, slen,
-				     DMA_TO_DEVICE, eh_dev->rd_dma_attrs);
-	if (unlikely(dma_mapping_error(eh_dev->dev, src_dma)))
-		return -EIO;
+			if (alignment > PAGE_SIZE)
+				alignment = PAGE_SIZE;
+			src_dma = dma_map_page_attrs(eh_dev->dev, src_page,
+						     src_off, slen,
+						     DMA_TO_DEVICE,
+						     eh_dev->rd_dma_attrs);
+			if (unlikely(dma_mapping_error(eh_dev->dev, src_dma)))
+				return -EIO;
+			src_premapped = false;
+			eh_perf_inc(eh_dev, EH_PERF_DCMD_DMA_MAPS);
+		}
+	}
 
 	dst_dma = dma_map_page_attrs(eh_dev->dev, dst_page, 0, PAGE_SIZE,
 				     DMA_FROM_DEVICE, eh_dev->wr_dma_attrs);
 	if (unlikely(dma_mapping_error(eh_dev->dev, dst_dma))) {
-		dma_unmap_page_attrs(eh_dev->dev, src_dma, slen, DMA_TO_DEVICE,
-				     eh_dev->rd_dma_attrs);
+		if (unlikely(!src_premapped))
+			dma_unmap_page_attrs(eh_dev->dev, src_dma, slen,
+					     DMA_TO_DEVICE,
+					     eh_dev->rd_dma_attrs);
 		return -EIO;
 	}
-	eh_perf_add(eh_dev, EH_PERF_DCMD_DMA_MAPS, 2);
+	eh_perf_inc(eh_dev, EH_PERF_DCMD_DMA_MAPS);
 
 	csize_data = slen << EH_DCMD_CSIZE_SIZE_SHIFT;
 	writeq_relaxed(csize_data, eh_dev->regs + EH_REG_DCMD_CSIZE(index));
@@ -1593,8 +1639,15 @@ static int eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
 
 	*src_dma_out = src_dma;
 	*dst_dma_out = dst_dma;
+	*src_premapped_out = src_premapped;
 	return 0;
 }
+
+void *eh_dcmd_scratch(struct eh_device *eh_dev, unsigned int cpu)
+{
+	return per_cpu_ptr(eh_dev->bounce, cpu)->vaddr;
+}
+EXPORT_SYMBOL(eh_dcmd_scratch);
 
 int eh_compress_page(struct eh_device *eh_dev, struct page *page, void *priv)
 {
@@ -1663,6 +1716,7 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	unsigned long timeout;
 	unsigned long status;
 	dma_addr_t src_dma = 0, dst_dma = 0;
+	bool src_premapped = false;
 #ifdef CONFIG_GOOGLE_EH_PERF_STAT
 	u64 t_start, t_poll, poll_iters = 0;
 #endif
@@ -1720,7 +1774,8 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 	t_start = ktime_get_ns();
 #endif
 	/* program decompress register (no IRQ) */
-	ret = eh_setup_dcmd(eh_dev, index, src, slen, page, &src_dma, &dst_dma);
+	ret = eh_setup_dcmd(eh_dev, index, src, slen, page, &src_dma, &dst_dma,
+			    &src_premapped);
 	if (unlikely(ret)) {
 		put_cpu();
 		eh_request_done(eh_dev);
@@ -1796,8 +1851,9 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
 out_unmap:
 	dma_unmap_page_attrs(eh_dev->dev, dst_dma, PAGE_SIZE, DMA_FROM_DEVICE,
 			     eh_dev->wr_dma_attrs);
-	dma_unmap_page_attrs(eh_dev->dev, src_dma, slen, DMA_TO_DEVICE,
-			     eh_dev->rd_dma_attrs);
+	if (unlikely(!src_premapped))
+		dma_unmap_page_attrs(eh_dev->dev, src_dma, slen, DMA_TO_DEVICE,
+				     eh_dev->rd_dma_attrs);
 #ifdef CONFIG_GOOGLE_EH_PERF_STAT
 	eh_perf_hist_record(&this_cpu_ptr(eh_dev->perf)->dcmd_total,
 			    ktime_get_ns() - t_start);
