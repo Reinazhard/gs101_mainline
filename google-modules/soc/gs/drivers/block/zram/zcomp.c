@@ -156,16 +156,50 @@ EXPORT_SYMBOL(zcomp_unregister);
 
 static bool zcomp_page_same_pattern(struct page *page, unsigned long *element)
 {
-	unsigned int pos;
-	unsigned long *mem;
+	const unsigned int words = PAGE_SIZE / sizeof(unsigned long);
+	const unsigned long *mem;
 	unsigned long val;
+	unsigned int pos;
+
+	BUILD_BUG_ON((PAGE_SIZE / sizeof(*mem)) & 7);
 
 	mem = kmap_local_page(page);
 	val = mem[0];
-	for (pos = 1; pos < PAGE_SIZE / sizeof(*mem); pos++) {
-		if (val != mem[pos]) {
-			kunmap_local(mem);
-			return false;
+
+	/*
+	 * Probe tail, midpoint, and second word first so non-uniform pages
+	 * with zero-filled headers or alignment padding reject in four loads
+	 * instead of pulling sequential cachelines into L1D.
+	 */
+	if (likely((mem[words - 1] ^ val) | (mem[words / 2] ^ val) |
+		   (mem[1] ^ val))) {
+		kunmap_local(mem);
+		return false;
+	}
+
+	/*
+	 * 8-way unrolled 64-byte cacheline scan: specialize all-zero pages
+	 * (the dominant same-filled case) to avoid 512 XOR instructions.
+	 */
+	if (likely(!val)) {
+		for (pos = 0; pos < words; pos += 8) {
+			if (unlikely(mem[pos] | mem[pos + 1] |
+				     mem[pos + 2] | mem[pos + 3] |
+				     mem[pos + 4] | mem[pos + 5] |
+				     mem[pos + 6] | mem[pos + 7])) {
+				kunmap_local(mem);
+				return false;
+			}
+		}
+	} else {
+		for (pos = 0; pos < words; pos += 8) {
+			if (unlikely((mem[pos] ^ val) | (mem[pos + 1] ^ val) |
+				     (mem[pos + 2] ^ val) | (mem[pos + 3] ^ val) |
+				     (mem[pos + 4] ^ val) | (mem[pos + 5] ^ val) |
+				     (mem[pos + 6] ^ val) | (mem[pos + 7] ^ val))) {
+				kunmap_local(mem);
+				return false;
+			}
 		}
 	}
 
