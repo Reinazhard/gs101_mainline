@@ -66,6 +66,7 @@ struct zcomp_eh_done {
 
 struct zcomp_eh {
 	struct eh_device *eh_dev;
+	unsigned long __percpu *scratch;
 	struct zcomp_cookie_pool cookie_pool;
 	unsigned long pend_request;
 	struct list_head request_list;

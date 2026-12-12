@@ -2935,6 +2935,7 @@ static int read_incompressible_page(struct zram *zram, struct page *page,
 	return 0;
 }
 
+#if defined(CONFIG_ZRAM_GS_WRITEBACK) || defined(CONFIG_ZRAM_GS_MULTI_COMP)
 static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 {
 	int prio;
@@ -2942,6 +2943,7 @@ static int read_compressed_page(struct zram *zram, struct page *page, u32 index)
 	prio = zram_get_priority(zram, index);
 	return zcomp_decompress(zram->comps[prio], index, page);
 }
+#endif
 
 #if defined CONFIG_ZRAM_GS_WRITEBACK
 /*
@@ -3016,6 +3018,7 @@ static int read_from_zspool_raw(struct zram *zram, struct page *page, u32 index)
 }
 #endif
 
+#if defined(CONFIG_ZRAM_GS_WRITEBACK) || defined(CONFIG_ZRAM_GS_MULTI_COMP)
 /*
  * Reads (decompresses if needed) a page from zspool (zsmalloc).
  * Corresponding ZRAM slot should be locked.
@@ -3036,6 +3039,7 @@ static int read_from_zspool(struct zram *zram, struct page *page, u32 index)
 	zram_perf_inc(zram, ZRAM_PERF_READ_HUGE);
 	return read_incompressible_page(zram, page, index);
 }
+#endif
 
 int zram_read_page(struct zram *zram, struct page *page, u32 index,
 		   struct bio *parent)
@@ -3055,14 +3059,76 @@ int zram_read_page(struct zram *zram, struct page *page, u32 index,
 	t_lock = ktime_get_ns();
 #endif
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
-		/* Slot should be locked through out the function call */
-		ret = read_from_zspool(zram, page, index);
-		zram_accessed(zram, index);
-		zram_slot_unlock(zram, index);
+		if (zram_test_flag(zram, index, ZRAM_SAME) ||
+		    !zram_get_handle(zram, index)) {
+			zram_perf_inc(zram, ZRAM_PERF_READ_SAME);
+			ret = read_same_filled_page(zram, page, index);
+			zram_accessed(zram, index);
+			zram_slot_unlock(zram, index);
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
-		zram_perf_record_hist(zram, ZRAM_HIST_READ_SLOT_LOCK,
-				      ktime_get_ns() - t_lock);
+			zram_perf_record_hist(zram, ZRAM_HIST_READ_SLOT_LOCK,
+					      ktime_get_ns() - t_lock);
 #endif
+		} else if (zram_test_flag(zram, index, ZRAM_HUGE)) {
+			zram_perf_inc(zram, ZRAM_PERF_READ_HUGE);
+			ret = read_incompressible_page(zram, page, index);
+			zram_accessed(zram, index);
+			zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+			zram_perf_record_hist(zram, ZRAM_HIST_READ_SLOT_LOCK,
+					      ktime_get_ns() - t_lock);
+#endif
+		} else {
+			unsigned long handle = zram_get_handle(zram, index);
+			unsigned int src_len = zram_get_obj_size(zram, index);
+			struct zcomp *comp;
+
+			prio = zram_get_priority(zram, index);
+			comp = zram->comps[prio];
+			zram_perf_inc(zram, ZRAM_PERF_READ_COMPR);
+
+			if (unlikely(src_len == PAGE_SIZE)) {
+				ret = read_incompressible_page(zram, page, index);
+				zram_accessed(zram, index);
+				zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+				zram_perf_record_hist(zram,
+						      ZRAM_HIST_READ_SLOT_LOCK,
+						      ktime_get_ns() - t_lock);
+#endif
+			} else {
+				void *scratch, *src;
+
+				/*
+				 * Copy the compressed object into this CPU's
+				 * staging page and release both zsmalloc and
+				 * the slot lock before invoking hardware
+				 * decompression. Keeping preemption disabled
+				 * pins @scratch to this CPU until decompress
+				 * finishes.
+				 */
+				preempt_disable();
+				scratch = (void *)*this_cpu_ptr(comp->scratch);
+				src = zs_obj_read_begin(zram->mem_pool, handle,
+							src_len, scratch);
+				if (src != scratch)
+					memcpy(scratch, src, src_len);
+				zs_obj_read_end(zram->mem_pool, handle,
+						src_len, src);
+
+				zram_accessed(zram, index);
+				zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+				zram_perf_record_hist(zram,
+						      ZRAM_HIST_READ_SLOT_LOCK,
+						      ktime_get_ns() - t_lock);
+#endif
+
+				ret = zcomp_decompress_buf(comp, index, scratch,
+							   src_len, page);
+				preempt_enable();
+			}
+		}
 	} else {
 		unsigned long blk_idx = zram_get_handle(zram, index);
 

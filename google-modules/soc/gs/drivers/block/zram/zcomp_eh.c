@@ -481,6 +481,7 @@ static void zcomp_eh_destroy(struct zcomp *comp)
 	 * be ended and nr_inflight would never return to zero.
 	 */
 	eh_destroy(zcomp_eh->eh_dev);
+	free_percpu(zcomp_eh->scratch);
 	destroy_workqueue(zcomp_eh->done_wq);
 	destroy_zcomp_cookie_pool(zcomp_eh);
 	kfree(zcomp_eh->done_items);
@@ -525,6 +526,7 @@ static int zcomp_eh_init_done(struct zcomp_eh *zcomp_eh)
 static int zcomp_eh_create(struct zcomp *comp, const char *name)
 {
 	struct zcomp_eh *zcomp_eh;
+	int cpu;
 
 	zcomp_eh = kmalloc(sizeof(*zcomp_eh), GFP_KERNEL);
 	if (!zcomp_eh)
@@ -536,6 +538,7 @@ static int zcomp_eh_create(struct zcomp *comp, const char *name)
 	zcomp_eh->pend_request = 0;
 	zcomp_eh->prio = comp->prio;
 	zcomp_eh->done_items = NULL;
+	zcomp_eh->scratch = NULL;
 
 	if (zcomp_eh_init_done(zcomp_eh)) {
 		kfree(zcomp_eh);
@@ -551,6 +554,20 @@ static int zcomp_eh_create(struct zcomp *comp, const char *name)
 		return -ENODEV;
 	}
 
+	zcomp_eh->scratch = alloc_percpu(unsigned long);
+	if (!zcomp_eh->scratch) {
+		eh_destroy(zcomp_eh->eh_dev);
+		destroy_workqueue(zcomp_eh->done_wq);
+		kfree(zcomp_eh->done_items);
+		kfree(zcomp_eh);
+		return -ENOMEM;
+	}
+
+	for_each_possible_cpu(cpu)
+		*per_cpu_ptr(zcomp_eh->scratch, cpu) =
+			(unsigned long)eh_dcmd_scratch(zcomp_eh->eh_dev, cpu);
+
+	comp->scratch = zcomp_eh->scratch;
 	comp->private = zcomp_eh;
 	__module_get(THIS_MODULE);
 
