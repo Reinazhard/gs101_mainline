@@ -274,33 +274,54 @@ static void destroy_zcomp_cookie_pool(struct zcomp_eh *zcomp_eh)
 	spin_unlock(&zcomp_eh->cookie_pool.lock);
 }
 
-static struct zcomp_eh_done *zcomp_eh_get_done(struct zcomp_eh *zcomp_eh)
+static struct zcomp_eh_done_batch *zcomp_eh_get_batch(struct zcomp_eh *zcomp_eh)
 {
-	struct zcomp_eh_done *done;
+	struct llist_node *node;
 
-	spin_lock(&zcomp_eh->done_lock);
-	done = list_first_entry_or_null(&zcomp_eh->done_free,
-					struct zcomp_eh_done, list);
-	if (done)
-		list_del(&done->list);
-	spin_unlock(&zcomp_eh->done_lock);
+	/* eh_comp_thread is the sole consumer of done_free */
+	node = llist_del_first(&zcomp_eh->done_free);
+	if (!node)
+		return NULL;
 
-	return done;
+	return llist_entry(node, struct zcomp_eh_done_batch, free_node);
 }
 
-static void zcomp_eh_put_done(struct zcomp_eh *zcomp_eh,
-			      struct zcomp_eh_done *done)
+static void zcomp_eh_done_run(struct zcomp_eh *zcomp_eh,
+			      struct zcomp_eh_done_batch *batch,
+			      bool inline_run)
 {
-	spin_lock(&zcomp_eh->done_lock);
-	list_add(&done->list, &zcomp_eh->done_free);
-	spin_unlock(&zcomp_eh->done_lock);
+	unsigned int i, nr = batch->nr;
+
+	for (i = 0; i < nr; i++) {
+		struct zcomp_eh_done_item *it = &batch->items[i];
+
+		zcomp_publish_buffer(it->zram, it->index, it->handle,
+				     it->len, zcomp_eh->prio);
+		bio_endio(it->bio);
+#ifdef CONFIG_ZRAM_GS_PERF_STAT
+		zram_perf_record_hist(it->zram, ZRAM_HIST_WRITE_E2E,
+				      ktime_get_ns() - it->cookie->submit_ns);
+		zram_perf_inc(it->zram, inline_run ?
+			      ZRAM_PERF_DONE_INLINE_PAGES :
+			      ZRAM_PERF_DONE_WQ_PAGES);
+#endif
+		free_zcomp_cookie(zcomp_eh, it->cookie);
+	}
+
+	batch->nr = 0;
+
+	/*
+	 * Release nr_inflight only after every BIO in the batch has ended so
+	 * eh_suspend() / eh_destroy() never observe zero with live BIOs.
+	 */
+	eh_request_done_batch(zcomp_eh->eh_dev, nr);
 }
 
 static void zcomp_eh_done_work(struct work_struct *work)
 {
-	struct zcomp_eh_done *done = container_of(work, struct zcomp_eh_done,
-						  work);
-	struct zcomp_eh *zcomp_eh = done->zcomp_eh;
+	struct zcomp_eh_done_batch *batch =
+		container_of(work, struct zcomp_eh_done_batch, work);
+	struct zcomp_eh *zcomp_eh = batch->zcomp_eh;
 	unsigned int noreclaim;
 
 	/*
@@ -310,30 +331,48 @@ static void zcomp_eh_done_work(struct work_struct *work)
 	 * slow write and a failed one. Keep it.
 	 */
 	noreclaim = memalloc_noreclaim_save();
-
-	zcomp_publish_buffer(done->zram, done->index, done->handle, done->len,
-			     zcomp_eh->prio);
-	bio_endio(done->bio);
-#ifdef CONFIG_ZRAM_GS_PERF_STAT
-	zram_perf_record_hist(done->zram, ZRAM_HIST_WRITE_E2E,
-			      ktime_get_ns() - done->cookie->submit_ns);
-	zram_perf_inc(done->zram, ZRAM_PERF_DONE_WQ_PAGES);
-#endif
-	free_zcomp_cookie(zcomp_eh, done->cookie);
+	zcomp_eh_done_run(zcomp_eh, batch, false);
 	memalloc_noreclaim_restore(noreclaim);
 
 	/*
-	 * Last, so that a non-zero in-flight count still means the BIO is
-	 * outstanding even while it is being completed here. This is what
-	 * eh_suspend() waits on, so it must not be released before the BIO.
+	 * Return after eh_request_done_batch(); llist_add() publishes the
+	 * finished batch back to eh_comp_thread locklessly.
 	 */
-	eh_request_done(zcomp_eh->eh_dev);
+	llist_add(&batch->free_node, &zcomp_eh->done_free);
+}
+
+static void zcomp_eh_dispatch_batch(struct zcomp_eh *zcomp_eh,
+				    struct zcomp_eh_done_batch *batch)
+{
+	zram_perf_inc(batch->items[0].zram, ZRAM_PERF_DONE_WQ_ENQUEUES);
+	queue_work(zcomp_eh->done_wq, &batch->work);
+}
+
+static void zcomp_eh_flush_done(void *priv, bool ring_idle)
+{
+	struct zcomp_eh *zcomp_eh = priv;
+	struct zcomp_eh_done_batch *batch = zcomp_eh->cur_batch;
+
+	if (!batch || !batch->nr)
+		return;
 
 	/*
-	 * Returned after the request is released, so no second completion can
-	 * pick this item up and queue work that is still running.
+	 * While hardware is actively retiring more descriptors, let small
+	 * partial batches coalesce to at least half a batch before waking an
+	 * unbound worker. When the ring goes idle or before an IRQ sleep
+	 * (@ring_idle == true), always flush immediately.
 	 */
-	zcomp_eh_put_done(zcomp_eh, done);
+	if (!ring_idle && batch->nr < ZCOMP_EH_DONE_BATCH_SIZE / 2)
+		return;
+
+	zcomp_eh->cur_batch = NULL;
+	if (ring_idle && batch->nr <= ZCOMP_EH_INLINE_MAX) {
+		zcomp_eh_done_run(zcomp_eh, batch, true);
+		llist_add(&batch->free_node, &zcomp_eh->done_free);
+		return;
+	}
+
+	zcomp_eh_dispatch_batch(zcomp_eh, batch);
 }
 
 static bool zcomp_eh_compress_done(int error, void *buffer,
@@ -347,7 +386,8 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 	struct page *page = cookie->page;
 	unsigned long handle = 0;
 	unsigned int len = 0;
-	struct zcomp_eh_done *done;
+	struct zcomp_eh_done_batch *batch;
+	struct zcomp_eh_done_item *it;
 
 	/*
 	 * The store has to happen here. @buffer belongs to the descriptor
@@ -369,34 +409,42 @@ static bool zcomp_eh_compress_done(int error, void *buffer,
 		return false;
 	}
 
-	done = zcomp_eh_get_done(zcomp_eh);
-	if (!done) {
-		/*
-		 * Pool exhausted. Finish inline rather than fail the write --
-		 * reclaim only retries the same page.
-		 */
-		zcomp_publish_buffer(zram, index, handle, len, zcomp_eh->prio);
-		bio_endio(bio);
+	batch = zcomp_eh->cur_batch;
+	if (!batch) {
+		batch = zcomp_eh_get_batch(zcomp_eh);
+		if (unlikely(!batch)) {
+			/*
+			 * Pool exhausted. Finish inline rather than fail the
+			 * write -- reclaim only retries the same page.
+			 */
+			zcomp_publish_buffer(zram, index, handle, len,
+					     zcomp_eh->prio);
+			bio_endio(bio);
 #ifdef CONFIG_ZRAM_GS_PERF_STAT
-		zram_perf_record_hist(zram, ZRAM_HIST_WRITE_E2E,
-				      ktime_get_ns() - cookie->submit_ns);
-		zram_perf_inc(zram, ZRAM_PERF_DONE_INLINE_PAGES);
+			zram_perf_record_hist(zram, ZRAM_HIST_WRITE_E2E,
+					      ktime_get_ns() -
+					      cookie->submit_ns);
+			zram_perf_inc(zram, ZRAM_PERF_DONE_INLINE_PAGES);
 #endif
-		free_zcomp_cookie(zcomp_eh, cookie);
-		return false;
+			free_zcomp_cookie(zcomp_eh, cookie);
+			return false;
+		}
+		batch->nr = 0;
+		zcomp_eh->cur_batch = batch;
 	}
 
-	done->zcomp_eh = zcomp_eh;
-	done->zram = zram;
-	done->cookie = cookie;
-	done->bio = bio;
-	done->handle = handle;
-	done->len = len;
-	done->index = index;
+	it = &batch->items[batch->nr++];
+	it->zram = zram;
+	it->cookie = cookie;
+	it->bio = bio;
+	it->handle = handle;
+	it->len = len;
+	it->index = index;
 
-	INIT_WORK(&done->work, zcomp_eh_done_work);
-	zram_perf_inc(zram, ZRAM_PERF_DONE_WQ_ENQUEUES);
-	queue_work(zcomp_eh->done_wq, &done->work);
+	if (batch->nr == ZCOMP_EH_DONE_BATCH_SIZE) {
+		zcomp_eh->cur_batch = NULL;
+		zcomp_eh_dispatch_batch(zcomp_eh, batch);
+	}
 
 	return true;
 }
@@ -484,39 +532,45 @@ static void zcomp_eh_destroy(struct zcomp *comp)
 	free_percpu(zcomp_eh->scratch);
 	destroy_workqueue(zcomp_eh->done_wq);
 	destroy_zcomp_cookie_pool(zcomp_eh);
-	kfree(zcomp_eh->done_items);
+	kvfree(zcomp_eh->done_batches);
 	kfree(zcomp_eh);
 	module_put(THIS_MODULE);
 }
 
 static int zcomp_eh_init_done(struct zcomp_eh *zcomp_eh)
 {
-	int nr_items = num_possible_cpus() * ZCOMP_EH_DONE_PER_CPU;
-	int i;
+	unsigned int i;
 
-	zcomp_eh->done_items = kcalloc(nr_items, sizeof(struct zcomp_eh_done),
-				       GFP_KERNEL);
-	if (!zcomp_eh->done_items)
+	zcomp_eh->done_batches = kvcalloc(ZCOMP_EH_DONE_BATCH_POOL,
+					  sizeof(*zcomp_eh->done_batches),
+					  GFP_KERNEL);
+	if (!zcomp_eh->done_batches)
 		return -ENOMEM;
 
-	INIT_LIST_HEAD(&zcomp_eh->done_free);
-	spin_lock_init(&zcomp_eh->done_lock);
-	for (i = 0; i < nr_items; i++)
-		list_add(&zcomp_eh->done_items[i].list, &zcomp_eh->done_free);
+	init_llist_head(&zcomp_eh->done_free);
+	zcomp_eh->cur_batch = NULL;
+	for (i = 0; i < ZCOMP_EH_DONE_BATCH_POOL; i++) {
+		struct zcomp_eh_done_batch *b = &zcomp_eh->done_batches[i];
+
+		INIT_WORK(&b->work, zcomp_eh_done_work);
+		b->zcomp_eh = zcomp_eh;
+		llist_add(&b->free_node, &zcomp_eh->done_free);
+	}
 
 	/*
-	 * Unbound, because every completion is handed off from the single
-	 * compression thread -- a bound queue would run them all back on
-	 * that one CPU and defeat the point.
+	 * Unbound and high-priority so batched swap-out completions fan out
+	 * off eh_comp_thread without being starved behind low-priority user
+	 * threads during heavy writeback bursts.
 	 *
 	 * Not WQ_FREEZABLE: the suspend path waits on the in-flight count
 	 * that these workers release, so freezing them there would deadlock.
 	 */
 	zcomp_eh->done_wq = alloc_workqueue("zcomp_eh_done",
-					    WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+					    WQ_UNBOUND | WQ_MEM_RECLAIM |
+					    WQ_HIGHPRI, 0);
 	if (!zcomp_eh->done_wq) {
-		kfree(zcomp_eh->done_items);
-		zcomp_eh->done_items = NULL;
+		kvfree(zcomp_eh->done_batches);
+		zcomp_eh->done_batches = NULL;
 		return -ENOMEM;
 	}
 
@@ -537,7 +591,8 @@ static int zcomp_eh_create(struct zcomp *comp, const char *name)
 	spin_lock_init(&zcomp_eh->request_lock);
 	zcomp_eh->pend_request = 0;
 	zcomp_eh->prio = comp->prio;
-	zcomp_eh->done_items = NULL;
+	zcomp_eh->done_batches = NULL;
+	zcomp_eh->cur_batch = NULL;
 	zcomp_eh->scratch = NULL;
 
 	if (zcomp_eh_init_done(zcomp_eh)) {
@@ -549,16 +604,17 @@ static int zcomp_eh_create(struct zcomp *comp, const char *name)
 				     zcomp_eh);
 	if (IS_ERR(zcomp_eh->eh_dev)) {
 		destroy_workqueue(zcomp_eh->done_wq);
-		kfree(zcomp_eh->done_items);
+		kvfree(zcomp_eh->done_batches);
 		kfree(zcomp_eh);
 		return -ENODEV;
 	}
+	eh_set_flush_done(zcomp_eh->eh_dev, zcomp_eh_flush_done);
 
 	zcomp_eh->scratch = alloc_percpu(unsigned long);
 	if (!zcomp_eh->scratch) {
 		eh_destroy(zcomp_eh->eh_dev);
 		destroy_workqueue(zcomp_eh->done_wq);
-		kfree(zcomp_eh->done_items);
+		kvfree(zcomp_eh->done_batches);
 		kfree(zcomp_eh);
 		return -ENOMEM;
 	}

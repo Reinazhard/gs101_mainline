@@ -13,10 +13,13 @@
 #define ZCOMP_BLK_MAX_REQUEST_COUNT 32
 
 /*
- * Multiplier for the pool of deferred completion items. Sized off the number
- * of CPUs so the pool scales with the machines this runs on.
+ * Sizing for batched completion handoff off eh_comp_thread:
+ * 64 batches x 64 items = 4096 buffered completions (matches EH FIFO depth),
+ * eliminating per-page workqueue churn and pool exhaustion under burst writes.
  */
-#define ZCOMP_EH_DONE_PER_CPU	32
+#define ZCOMP_EH_DONE_BATCH_SIZE	64U
+#define ZCOMP_EH_DONE_BATCH_POOL	64U
+#define ZCOMP_EH_INLINE_MAX		8U
 
 /*
  * For compression request, zcomp generates a cookie and pass it to
@@ -45,23 +48,25 @@ struct zcomp_cookie_pool {
 };
 
 /*
- * A completion that has been handed off the compression thread.
- *
- * Everything here is either a scalar or owned by this item until the work
- * finishes. It holds no reference to the compression engine's buffers: the
- * payload is copied into zsmalloc before the handoff, which is what makes
- * deferring safe.
+ * One completed compression ready to publish into its zram slot and end its
+ * BIO. Holds no reference to EH descriptor ring buffers because the payload
+ * was already copied into zsmalloc inline on eh_comp_thread.
  */
-struct zcomp_eh_done {
-	struct work_struct work;
-	struct zcomp_eh *zcomp_eh;
+struct zcomp_eh_done_item {
 	struct zram *zram;
 	struct zcomp_cookie *cookie;
 	struct bio *bio;
 	unsigned long handle;
 	unsigned int len;
 	u32 index;
-	struct list_head list; /* free list when idle */
+};
+
+struct zcomp_eh_done_batch {
+	struct work_struct work;
+	struct llist_node free_node;
+	struct zcomp_eh *zcomp_eh;
+	unsigned int nr;
+	struct zcomp_eh_done_item items[ZCOMP_EH_DONE_BATCH_SIZE];
 };
 
 struct zcomp_eh {
@@ -74,9 +79,9 @@ struct zcomp_eh {
 	spinlock_t request_lock;
 
 	struct workqueue_struct *done_wq;
-	struct zcomp_eh_done *done_items;
-	struct list_head done_free;
-	spinlock_t done_lock; /* guards done_free */
+	struct zcomp_eh_done_batch *done_batches;
+	struct llist_head done_free; /* MPSC return, eh_comp_thread sole pop */
+	struct zcomp_eh_done_batch *cur_batch; /* eh_comp_thread private */
 };
 
 #endif /* _ZCOMP_EH_H_ */
