@@ -660,6 +660,17 @@ static void apm_interrupt_gen(unsigned int id)
 	writel((1 << id), acpm_ipc->intr + APM_INTGR);
 }
 
+static inline unsigned int acpm_ring_inc(unsigned int idx, unsigned int len)
+{
+	return (++idx >= len) ? 0 : idx;
+}
+
+static inline unsigned int acpm_ring_adv2(unsigned int idx, unsigned int len)
+{
+	idx += 2;
+	return (idx >= len) ? idx - len : idx;
+}
+
 static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 {
 	volatile unsigned int rx_front;
@@ -697,8 +708,7 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 			clear_bit(data - 1, channel->bitmap_seqnum);
 
 		drained++;
-		i++;
-		i = i % channel->rx_ch.len;
+		i = acpm_ring_inc(i, channel->rx_ch.len);
 	}
 
 	acpm_perf_record_rx(drained);
@@ -957,7 +967,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 		tx_front = __raw_readl(channel->tx_ch.front);
 		rx_front = __raw_readl(channel->rx_ch.front);
 
-		if (((tx_front + 2) % channel->tx_ch.len) != rx_front)
+		if (acpm_ring_adv2(tx_front, channel->tx_ch.len) != rx_front)
 			break;
 
 		acpm_perf_inc_tx_full();
@@ -985,7 +995,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	}
 
 	tx_rear = __raw_readl(channel->tx_ch.rear);
-	tmp_index = (tx_front + 1) % channel->tx_ch.len;
+	tmp_index = acpm_ring_inc(tx_front, channel->tx_ch.len);
 
 	/* buffer full check */
 	if (tmp_index == tx_rear) {
