@@ -42,6 +42,8 @@
 #define APM_SYSTICK_PERIOD_US			(20345)
 /* Budget for ACPM to drain the tx queue before a send is failed back. */
 #define IPC_QUEUE_DRAIN_TIMEOUT_NS		(20 * NSEC_PER_MSEC)
+/* Adaptive spin window before sleeping on polling response IPCs. */
+#define IPC_ADAPTIVE_SPIN_NS			(50 * NSEC_PER_USEC)
 
 static struct acpm_ipc_info *acpm_ipc;
 static struct workqueue_struct *update_log_wq;
@@ -974,7 +976,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	unsigned int seq_num;
 	struct acpm_ipc_ch *channel;
 	bool timeout_flag = 0;
-	u64 timeout, now, frc;
+	u64 timeout, spin_deadline, now, frc;
 	u64 drain_timeout = 0;
 	u64 perf_start, perf_tx_start;
 	u32 retry_cnt = 0;
@@ -1090,7 +1092,9 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 
 	if (channel->polling && cfg->response) {
 retry:
-		timeout = sched_clock() + IPC_TIMEOUT;
+		now = sched_clock();
+		timeout = now + IPC_TIMEOUT;
+		spin_deadline = now + IPC_ADAPTIVE_SPIN_NS;
 		timeout_flag = false;
 		cnt_10us = 0;
 		do {
@@ -1145,17 +1149,18 @@ retry:
 					++retry_cnt;
 					continue;
 				}
+			} else if (now < spin_deadline &&
+				   !(preemptible() && need_resched())) {
+				acpm_perf_inc_sync_spin();
+				udelay(2);
+			} else if (preemptible()) {
+				acpm_perf_inc_sync_sleep();
+				usleep_range(25, 50);
+				cnt_10us += 2;
 			} else {
-				if (preemptible()) {
-					/*assume at least 50us delay here*/
-					acpm_perf_inc_sync_sleep();
-					usleep_range(50, 100);
-					cnt_10us += 5;
-				} else {
-					acpm_perf_inc_sync_spin();
-					udelay(10);
-					cnt_10us++;
-				}
+				acpm_perf_inc_sync_spin();
+				udelay(10);
+				cnt_10us++;
 			}
 		} while (true);
 
