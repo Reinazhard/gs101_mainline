@@ -164,8 +164,13 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 	struct pixel_ufs_prdt_entry *prdt =
 		(struct pixel_ufs_prdt_entry *)lrbp->ucd_prdt_ptr;
-	u64 perf_start;
+	const __le32 expected_size = cpu_to_le32(CRYPTO_DATA_UNIT_SIZE - 1);
+	__le32 crypto_des3;
+	u64 perf_start, dun;
 	unsigned int i;
+
+	BUILD_BUG_ON(offsetof(struct pixel_ufs_prdt_entry, des3) !=
+		     offsetof(struct ufshcd_sg_entry, size));
 
 	/*
 	 * There's nothing to do for unencrypted requests, since the "crypto
@@ -176,14 +181,17 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 		return;
 
 	perf_start = exynos_ufs_perf_now();
+	crypto_des3 = expected_size |
+		      cpu_to_le32(CRYPTO_ENABLE |
+				  CRYPTO_KEYSLOT(lrbp->crypto_key_slot));
+	dun = lrbp->data_unit_num;
 
 	/* Configure encryption on each segment of the request. */
 	for (i = 0; i < segments; i++) {
 		struct pixel_ufs_prdt_entry *ent = &prdt[i];
-		struct ufshcd_sg_entry *prd = (struct ufshcd_sg_entry *)ent;
 
 		/* Each segment must be exactly one data unit. */
-		if (le32_to_cpu(prd->size) + 1 != CRYPTO_DATA_UNIT_SIZE) {
+		if (unlikely(ent->des3 != expected_size)) {
 			dev_err(hba->dev,
 				"scatterlist segment is misaligned for crypto\n");
 			*err = -EIO;
@@ -191,8 +199,7 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 		}
 
 		/* Enable crypto and set the keyslot. */
-		ent->des3 |= cpu_to_le32(CRYPTO_ENABLE |
-					 CRYPTO_KEYSLOT(lrbp->crypto_key_slot));
+		ent->des3 = crypto_des3;
 
 		/*
 		 * Set the IV.  The DUN is *supposed* to be formatted as a
@@ -202,7 +209,7 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 		 * the DUN as big endian to get the right ciphertext at the end.
 		 */
 		ent->iv[0] = 0;
-		ent->iv[1] = cpu_to_be64(lrbp->data_unit_num + i);
+		ent->iv[1] = cpu_to_be64(dun + i);
 	}
 
 	/*

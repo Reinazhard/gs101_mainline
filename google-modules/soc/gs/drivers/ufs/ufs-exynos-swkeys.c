@@ -139,9 +139,19 @@ static void exynos_ufs_swkeys_fill_prdt(void *unused, struct ufs_hba *hba,
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 	const struct bio_crypt_ctx *bc;
 	const u8 *enckey, *twkey;
+	const __le32 expected_size = cpu_to_le32(FMP_DATA_UNIT_SIZE - 1);
+	const __le32 crypto_des3 =
+		expected_size |
+		cpu_to_le32((FMP_ALGO_MODE_AES_XTS << 28) | FKL);
+	__be32 key_enc[AES_KEYSIZE_256 / sizeof(u32)];
+	__be32 key_tw[AES_KEYSIZE_256 / sizeof(u32)];
 	u64 dun_lo, dun_hi;
 	struct fmp_sg_entry *table;
 	unsigned int i;
+	int j;
+
+	BUILD_BUG_ON(offsetof(struct fmp_sg_entry, des3) !=
+		     offsetof(struct ufshcd_sg_entry, size));
 
 	/*
 	 * There's nothing to do for unencrypted requests, since the mode field
@@ -165,30 +175,31 @@ static void exynos_ufs_swkeys_fill_prdt(void *unused, struct ufs_hba *hba,
 		return;
 	}
 
+	/* Precompute byte-reversed XTS keys once for all segments. */
+	for (j = 0; j < AES_KEYSIZE_256 / sizeof(u32); j++) {
+		key_enc[j] = fmp_key_word(enckey, j);
+		key_tw[j] = fmp_key_word(twkey, j);
+	}
+
 	/* Configure FMP on each segment of the request. */
 	table = (struct fmp_sg_entry *)lrbp->ucd_prdt_ptr;
 	for (i = 0; i < segments; i++) {
 		struct fmp_sg_entry *ent = &table[i];
-		struct ufshcd_sg_entry *prd = (struct ufshcd_sg_entry *)ent;
-		int j;
 
 		/* Each segment must be exactly one data unit. */
-		if (le32_to_cpu(prd->size) + 1 != FMP_DATA_UNIT_SIZE) {
+		if (unlikely(ent->des3 != expected_size)) {
 			dev_err(hba->dev,
 				"scatterlist segment is misaligned for FMP\n");
 			*err = -EIO;
-			return;
+			goto out;
 		}
 
 		/* Set the algorithm and key length. */
-		SET_FAS(ent, FMP_ALGO_MODE_AES_XTS);
-		SET_KEYLEN(ent, FKL);
+		ent->des3 = crypto_des3;
 
 		/* Set the key. */
-		for (j = 0; j < AES_KEYSIZE_256 / sizeof(u32); j++) {
-			ent->file_enckey[j] = fmp_key_word(enckey, j);
-			ent->file_twkey[j] = fmp_key_word(twkey, j);
-		}
+		memcpy(ent->file_enckey, key_enc, sizeof(key_enc));
+		memcpy(ent->file_twkey, key_tw, sizeof(key_tw));
 
 		/* Set the IV. */
 		ent->file_iv[0] = cpu_to_be32(upper_32_bits(dun_hi));
@@ -201,6 +212,10 @@ static void exynos_ufs_swkeys_fill_prdt(void *unused, struct ufs_hba *hba,
 		if (dun_lo == 0)
 			dun_hi++;
 	}
+
+out:
+	memzero_explicit(key_enc, sizeof(key_enc));
+	memzero_explicit(key_tw, sizeof(key_tw));
 }
 
 static int exynos_ufs_swkeys_register_fips_self_test(struct ufs_hba *hba)
