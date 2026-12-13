@@ -25,6 +25,7 @@
 #include "ufs-pixel-fips.h"
 #endif
 #include "ufs-pixel.h"
+#include "ufs-exynos-gs.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/ufs_pixel.h>
@@ -737,10 +738,12 @@ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
 					struct scsi_cmnd *cmd)
 {
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
+	u64 perf_start = exynos_ufs_perf_now();
 
 	pixel_ufs_update_io_stats(hba, cmd, lrbp, false);
 	pixel_ufs_update_req_stats(hba, cmd, lrbp);
 	pixel_ufs_trace_upiu_cmd(hba, cmd, lrbp, false);
+	exynos_ufs_perf_record_compl(exynos_ufs_perf_now() - perf_start, true);
 }
 
 static void pixel_ufs_prepare_command(void *data, struct ufs_hba *hba,

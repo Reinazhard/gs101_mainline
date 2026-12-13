@@ -164,6 +164,7 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 	struct pixel_ufs_prdt_entry *prdt =
 		(struct pixel_ufs_prdt_entry *)lrbp->ucd_prdt_ptr;
+	u64 perf_start;
 	unsigned int i;
 
 	/*
@@ -173,6 +174,8 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 	 */
 	if (lrbp->crypto_key_slot < 0)
 		return;
+
+	perf_start = exynos_ufs_perf_now();
 
 	/* Configure encryption on each segment of the request. */
 	for (i = 0; i < segments; i++) {
@@ -207,6 +210,7 @@ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
 	 * get filled into the UTRD according to the UFSHCI standard.
 	 */
 	lrbp->crypto_key_slot = -1;
+	exynos_ufs_perf_record_prdt(exynos_ufs_perf_now() - perf_start, segments);
 }
 
 static int pixel_ufs_register_fill_prdt(void)

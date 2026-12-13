@@ -9,6 +9,17 @@ config SCSI_UFS_EXYNOS_GS
 
 	  If you have a controller with this interface, say Y or M here.
 
+config SCSI_UFS_EXYNOS_PERF_STAT
+	bool "Exynos GS UFS sysfs performance statistics"
+	depends on SCSI_UFS_EXYNOS_GS
+	default n
+	help
+	  Expose per-CPU hot-path latency histograms and MMIO/hook counters
+	  via /sys/devices/platform/14700000.ufs/exynos-ufs/perf_stat.
+	  Writing any value resets all counters.
+
+	  Intended for A/B benchmarking; leave disabled in production.
+
 config SCSI_UFS_CRYPTO_SW_KEYS_MODE
 	bool "Enable support for software delivered encryption keys"
 	depends on SCSI_UFS_CRYPTO

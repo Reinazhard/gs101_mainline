@@ -10,6 +10,7 @@
 // (at your option) any later version.
 
 #include <linux/clk.h>
+#include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -902,6 +903,7 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
 					    int tag, bool cmd)
 {
 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+	u64 perf_start = exynos_ufs_perf_now();
 	u32 type;
 
 	lockdep_assert_held(&hba->outstanding_lock);
@@ -922,6 +924,8 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
 	hci_writel(&ufs->handle, type, HCI_UTRL_NEXUS_TYPE);
 
 	ufs->h_state = H_REQ_BUSY;
+	exynos_ufs_perf_record_nexus(exynos_ufs_perf_now() - perf_start,
+				     true, true);
 }
 
 static void exynos_ufs_set_nexus_t_task_mgmt(struct ufs_hba *hba,
@@ -1591,6 +1595,98 @@ UFS_SYSFS_ATTR(eom, 0200, NULL, __sysfs_store_eom, -1);
 UFS_SYSFS_ATTR(eom_res, 0644, __sysfs_show_eom_res, __sysfs_store_eom_res, -1);
 UFS_SYSFS_ATTR(hibern8_status, 0444, hibern8_status_show, NULL, -1);
 
+#ifdef CONFIG_SCSI_UFS_EXYNOS_PERF_STAT
+DEFINE_PER_CPU(struct exynos_ufs_perf_cpu, exynos_ufs_perf);
+
+static ssize_t exynos_ufs_fmt_hist(char *buf, ssize_t len, const char *name,
+				   const u64 hist[EXYNOS_UFS_PERF_BUCKETS])
+{
+	int i;
+
+	len += sysfs_emit_at(buf, len, "%s_hist:", name);
+	for (i = 0; i < EXYNOS_UFS_PERF_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, " %llu", hist[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct exynos_ufs *ufs = dev_get_platdata(dev);
+	struct ufs_hba *hba = ufs ? ufs->hba : NULL;
+	struct exynos_ufs_perf_cpu tot = {};
+	ssize_t len = 0;
+	int cpu, i;
+
+	for_each_possible_cpu(cpu) {
+		const struct exynos_ufs_perf_cpu *p =
+			per_cpu_ptr(&exynos_ufs_perf, cpu);
+
+		tot.nexus_calls += READ_ONCE(p->nexus_calls);
+		tot.nexus_mmio_reads += READ_ONCE(p->nexus_mmio_reads);
+		tot.nexus_mmio_writes += READ_ONCE(p->nexus_mmio_writes);
+		tot.nexus_ns_sum += READ_ONCE(p->nexus_ns_sum);
+		tot.nexus_ns_max = max(tot.nexus_ns_max, READ_ONCE(p->nexus_ns_max));
+		tot.compl_calls += READ_ONCE(p->compl_calls);
+		tot.compl_work += READ_ONCE(p->compl_work);
+		tot.compl_ns_sum += READ_ONCE(p->compl_ns_sum);
+		tot.compl_ns_max = max(tot.compl_ns_max, READ_ONCE(p->compl_ns_max));
+		tot.prdt_calls += READ_ONCE(p->prdt_calls);
+		tot.prdt_segs += READ_ONCE(p->prdt_segs);
+		tot.prdt_ns_sum += READ_ONCE(p->prdt_ns_sum);
+		tot.prdt_ns_max = max(tot.prdt_ns_max, READ_ONCE(p->prdt_ns_max));
+		for (i = 0; i < EXYNOS_UFS_PERF_BUCKETS; i++) {
+			tot.nexus_hist[i] += READ_ONCE(p->nexus_hist[i]);
+			tot.compl_hist[i] += READ_ONCE(p->compl_hist[i]);
+			tot.prdt_hist[i] += READ_ONCE(p->prdt_hist[i]);
+		}
+	}
+
+	if (hba) {
+		len += sysfs_emit_at(buf, len,
+				     "wb_allowed=%u wb_enabled=%u wb_flush_en=%u\n",
+				     !!(hba->caps & UFSHCD_CAP_WB_EN),
+				     hba->dev_info.wb_enabled,
+				     hba->dev_info.wb_buf_flush_enabled);
+	}
+	len += sysfs_emit_at(buf, len,
+			     "nexus_calls=%llu mmio_rd=%llu mmio_wr=%llu avg_ns=%llu max_ns=%llu\n",
+			     tot.nexus_calls, tot.nexus_mmio_reads, tot.nexus_mmio_writes,
+			     tot.nexus_calls ? div64_u64(tot.nexus_ns_sum, tot.nexus_calls) : 0,
+			     tot.nexus_ns_max);
+	len += sysfs_emit_at(buf, len,
+			     "compl_calls=%llu compl_work=%llu avg_ns=%llu max_ns=%llu\n",
+			     tot.compl_calls, tot.compl_work,
+			     tot.compl_calls ? div64_u64(tot.compl_ns_sum, tot.compl_calls) : 0,
+			     tot.compl_ns_max);
+	len += sysfs_emit_at(buf, len,
+			     "prdt_calls=%llu prdt_segs=%llu avg_ns=%llu max_ns=%llu\n",
+			     tot.prdt_calls, tot.prdt_segs,
+			     tot.prdt_calls ? div64_u64(tot.prdt_ns_sum, tot.prdt_calls) : 0,
+			     tot.prdt_ns_max);
+	len = exynos_ufs_fmt_hist(buf, len, "nexus_ns", tot.nexus_hist);
+	len = exynos_ufs_fmt_hist(buf, len, "compl_ns", tot.compl_hist);
+	len = exynos_ufs_fmt_hist(buf, len, "prdt_ns", tot.prdt_hist);
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&exynos_ufs_perf, cpu), 0,
+		       sizeof(struct exynos_ufs_perf_cpu));
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(perf_stat);
+#endif
+
 static struct attribute *exynos_ufs_sysfs_attrs[] = {
 	&ufs_attr_eom_version.dev_attr.attr,
 	&ufs_attr_eom_size.dev_attr.attr,
@@ -1601,6 +1697,9 @@ static struct attribute *exynos_ufs_sysfs_attrs[] = {
 	&ufs_attr_eom.dev_attr.attr,
 	&ufs_attr_eom_res.dev_attr.attr,
 	&ufs_attr_hibern8_status.dev_attr.attr,
+#ifdef CONFIG_SCSI_UFS_EXYNOS_PERF_STAT
+	&dev_attr_perf_stat.attr,
+#endif
 	NULL,
 };
 
