@@ -938,7 +938,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	struct acpm_ipc_ch *channel;
 	bool timeout_flag = 0;
 	u64 timeout, now, frc;
-	u64 drain_timeout;
+	u64 drain_timeout = 0;
 	u64 perf_start, perf_tx_start;
 	u32 retry_cnt = 0;
 	unsigned long flags;
@@ -956,8 +956,6 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	spin_lock_irqsave(&channel->tx_lock, flags);
 	perf_tx_start = acpm_perf_now();
 
-	drain_timeout = sched_clock() + IPC_QUEUE_DRAIN_TIMEOUT_NS;
-
 	/*
 	 * Reserve at least 2 elements in the queue to prevent buffer full and qfull.
 	 * For those channels tx_ch.len = 1, it's not allowed to use acpm_ipc_send_data.
@@ -972,7 +970,10 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 
 		acpm_perf_inc_tx_full();
 
-		if (sched_clock() > drain_timeout) {
+		now = sched_clock();
+		if (!drain_timeout)
+			drain_timeout = now + IPC_QUEUE_DRAIN_TIMEOUT_NS;
+		else if (now > drain_timeout) {
 			spin_unlock_irqrestore(&channel->tx_lock, flags);
 			pr_err_ratelimited("[ACPM] channel %u tx f:%u rx f:%u drain timeout\n",
 					   channel_id, tx_front, rx_front);
