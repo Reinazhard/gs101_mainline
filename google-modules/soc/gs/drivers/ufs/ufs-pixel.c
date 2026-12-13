@@ -742,9 +742,40 @@ static void pixel_ufs_send_command(void *data, struct ufs_hba *hba,
 static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
 					struct scsi_cmnd *cmd)
 {
-	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
+	struct pixel_ufs *ufs = to_pixel_ufs(hba);
+	struct ufshcd_lrb *lrbp;
 	u64 perf_start = exynos_ufs_perf_now();
+	bool did_work = false;
 
+	/*
+	 * ufshcd only updates issue/compl timestamps and invokes the paired
+	 * send_command hook when hba->monitor.enabled is set. Skip stats on
+	 * completions when monitoring is off to avoid IRQ-context overhead and
+	 * started/completed counter underflow in __sync_io_stats().
+	 */
+	if (likely(!hba->monitor.enabled)) {
+		if (unlikely(READ_ONCE(ufs->power_event_mode))) {
+			enum req_type_stats cmd_type;
+
+			if (!pixel_ufs_get_cmd_type(cmd, &cmd_type) &&
+			    (cmd_type == REQ_TYPE_READ ||
+			     cmd_type == REQ_TYPE_WRITE)) {
+				pixel_update_power_event(hba, PE_IO_COMPLETE);
+				did_work = true;
+			}
+		}
+		if (unlikely(READ_ONCE(ufs->enable_cmd_log) ||
+			     !ufshcd_is_scsi_cmd(cmd))) {
+			lrbp = scsi_cmd_priv(cmd);
+			pixel_ufs_trace_upiu_cmd(hba, cmd, lrbp, false);
+			did_work = true;
+		}
+		exynos_ufs_perf_record_compl(exynos_ufs_perf_now() - perf_start,
+					     did_work);
+		return;
+	}
+
+	lrbp = scsi_cmd_priv(cmd);
 	pixel_ufs_update_io_stats(hba, cmd, lrbp, false);
 	pixel_ufs_update_req_stats(hba, cmd, lrbp);
 	pixel_ufs_trace_upiu_cmd(hba, cmd, lrbp, false);
