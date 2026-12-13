@@ -1061,9 +1061,12 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 			channel->seq_num = 1;
 	} while (test_bit(channel->seq_num - 1, channel->bitmap_seqnum));
 
-	/* Clear ch_cfg for upcoming responses */
-	memset(channel->ch_cfg[channel->seq_num - 1].cmd, 0,
-		sizeof(int) * channel->rx_ch.size);
+	/*
+	 * Only response-bearing requests read ch_cfg[].cmd, and check_response()
+	 * matches cmd[0]'s sequence field before copying the full response.
+	 */
+	if (cfg->response)
+		WRITE_ONCE(channel->ch_cfg[channel->seq_num - 1].cmd[0], 0);
 	/* Flag the index based on seq_num. (seq_num: 1~63, bitmap/ch_cfg: 0~62) */
 	set_bit(channel->seq_num - 1, channel->bitmap_seqnum);
 	channel->ch_cfg[channel->seq_num - 1].response = cfg->response;
