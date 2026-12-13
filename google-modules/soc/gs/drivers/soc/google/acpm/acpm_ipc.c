@@ -934,7 +934,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	unsigned long flags;
 	unsigned int cnt_10us = 0;
 
-	if (channel_id >= acpm_ipc->num_channels && !cfg)
+	if (channel_id >= acpm_ipc->num_channels || !cfg)
 		return -EIO;
 
 	channel = &acpm_ipc->channel[channel_id];
