@@ -573,7 +573,7 @@ static void exynos_ufs_set_features(struct ufs_hba *hba)
 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
 
 	/* caps */
-	hba->caps = UFSHCD_CAP_CLK_GATING;
+	hba->caps = UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_WB_EN;
 	if (ufs->ah8_ahit == 0)
 		hba->caps |= UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
 
