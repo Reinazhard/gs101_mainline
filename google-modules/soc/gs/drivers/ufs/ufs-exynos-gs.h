@@ -102,6 +102,7 @@ struct exynos_ufs {
 	enum exynos_clk_state c_state;
 
 	u32 mclk_rate;
+	u32 utrl_nexus_type;
 
 	int num_lanes;
 

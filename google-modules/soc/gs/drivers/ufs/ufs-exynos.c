@@ -448,6 +448,7 @@ static void exynos_ufs_config_host(struct exynos_ufs *ufs)
 		   HCI_TXPRDT_ENTRY_SIZE);
 	hci_writel(&ufs->handle, PRDT_SET_SIZE(12), HCI_RXPRDT_ENTRY_SIZE);
 	hci_writel(&ufs->handle, 0xFFFFFFFF, HCI_UTRL_NEXUS_TYPE);
+	ufs->utrl_nexus_type = 0xFFFFFFFF;
 	hci_writel(&ufs->handle, 0xFFFFFFFF, HCI_UTMRL_NEXUS_TYPE);
 
 	reg = hci_readl(&ufs->handle,
@@ -905,7 +906,8 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
 {
 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
 	u64 perf_start = exynos_ufs_perf_now();
-	u32 type;
+	u32 type = ufs->utrl_nexus_type;
+	bool did_write = false;
 
 	lockdep_assert_held(&hba->outstanding_lock);
 
@@ -915,18 +917,20 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
 	     ufs->h_state != H_REQ_BUSY))
 		PRINT_STATES(ufs);
 
-	type =  hci_readl(&ufs->handle, HCI_UTRL_NEXUS_TYPE);
-
 	if (cmd)
-		type |= (1 << tag);
+		type |= BIT(tag);
 	else
-		type &= ~(1 << tag);
+		type &= ~BIT(tag);
 
-	hci_writel(&ufs->handle, type, HCI_UTRL_NEXUS_TYPE);
+	if (type != ufs->utrl_nexus_type) {
+		hci_writel(&ufs->handle, type, HCI_UTRL_NEXUS_TYPE);
+		ufs->utrl_nexus_type = type;
+		did_write = true;
+	}
 
 	ufs->h_state = H_REQ_BUSY;
 	exynos_ufs_perf_record_nexus(exynos_ufs_perf_now() - perf_start,
-				     true, true);
+				     false, did_write);
 }
 
 static void exynos_ufs_set_nexus_t_task_mgmt(struct ufs_hba *hba,
