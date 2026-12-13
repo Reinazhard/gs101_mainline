@@ -933,9 +933,10 @@ static ssize_t manual_gc_store(struct device *dev,
 		u8 index = ufshcd_wb_get_query_index(hba);
 
 		if (ufs->need_wb_flush) {
-			ufshcd_query_flag_retry(hba, opcode,
-				QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8,
-				index, NULL);
+			if (value == MANUAL_GC_ON || !ufshcd_is_wb_allowed(hba))
+				ufshcd_query_flag_retry(hba, opcode,
+					QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8,
+					index, NULL);
 			ufshcd_query_flag_retry(hba, opcode,
 				QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN, index, NULL);
 		}
