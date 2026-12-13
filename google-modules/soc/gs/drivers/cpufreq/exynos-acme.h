@@ -101,6 +101,14 @@ struct exynos_cpufreq_domain {
 	/* list head of DVFS Manager constraints */
 	struct list_head		dm_list;
 
+	/* Atomic fast-switch state (protected by acme_dvfs_lock) */
+	struct cpufreq_policy		*policy;
+	struct exynos_cpufreq_domain	*peer_domain;
+	unsigned int			*peer_min_table;
+	unsigned int			peer_min_req;
+	unsigned int			gov_freq;
+	bool				fast_switch_ok;
+
 	bool				need_awake;
 
 	struct thermal_cooling_device *cdev;

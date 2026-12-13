@@ -45,6 +45,8 @@
  * list head of cpufreq domain
  */
 static LIST_HEAD(domains);
+static struct exynos_cpufreq_domain *cpu_domains[NR_CPUS];
+static DEFINE_SPINLOCK(acme_dvfs_lock);
 
 #ifdef CONFIG_ARM_EXYNOS_ACME_PERF_STAT
 #define ACME_PERF_BUCKETS	16
@@ -96,6 +98,12 @@ static inline void acme_perf_inc_err(unsigned int id)
 {
 	if (id < ACME_PERF_MAX_DOMAINS)
 		this_cpu_inc(acme_perf.errors[id]);
+}
+
+static inline void acme_perf_inc_cl0_floor(unsigned int id)
+{
+	if (id < ACME_PERF_MAX_DOMAINS)
+		this_cpu_inc(acme_perf.cl0_floor_updates[id]);
 }
 
 static inline void acme_perf_record_cal(unsigned int id, u64 ns)
@@ -231,6 +239,7 @@ static inline u64 acme_perf_now(void) { return 0; }
 static inline void acme_perf_inc_dm(unsigned int id) {}
 static inline void acme_perf_inc_same(unsigned int id) {}
 static inline void acme_perf_inc_err(unsigned int id) {}
+static inline void acme_perf_inc_cl0_floor(unsigned int id) {}
 static inline void acme_perf_record_cal(unsigned int id, u64 ns) {}
 static inline void acme_perf_record_switch(unsigned int id, bool is_fast, u64 ns) {}
 static inline int acme_perf_sysfs_init(struct kobject *kobj) { return 0; }
@@ -243,6 +252,12 @@ static struct exynos_cpufreq_domain *find_domain(unsigned int cpu)
 {
 	struct exynos_cpufreq_domain *domain;
 
+	if (likely(cpu < nr_cpu_ids)) {
+		domain = cpu_domains[cpu];
+		if (likely(domain))
+			return domain;
+	}
+
 	list_for_each_entry(domain, &domains, list)
 		if (cpumask_test_cpu(cpu, &domain->cpus))
 			return domain;
@@ -253,15 +268,23 @@ static struct exynos_cpufreq_domain *find_domain(unsigned int cpu)
 
 static void enable_domain(struct exynos_cpufreq_domain *domain)
 {
+	unsigned long flags;
+
 	mutex_lock(&domain->lock);
+	spin_lock_irqsave(&acme_dvfs_lock, flags);
 	domain->enabled = true;
+	spin_unlock_irqrestore(&acme_dvfs_lock, flags);
 	mutex_unlock(&domain->lock);
 }
 
 static void disable_domain(struct exynos_cpufreq_domain *domain)
 {
+	unsigned long flags;
+
 	mutex_lock(&domain->lock);
+	spin_lock_irqsave(&acme_dvfs_lock, flags);
 	domain->enabled = false;
+	spin_unlock_irqrestore(&acme_dvfs_lock, flags);
 	mutex_unlock(&domain->lock);
 }
 
@@ -565,10 +588,23 @@ static int exynos_cpufreq_init(struct cpufreq_policy *policy)
 	if (!domain)
 		return -EINVAL;
 
+	policy->driver_data = domain;
+	domain->policy = policy;
 	policy->freq_table = domain->freq_table;
 	policy->cur = get_freq(domain);
+	if (policy->cur)
+		domain->old = policy->cur;
+	domain->gov_freq = domain->old;
+	if (domain->peer_min_table) {
+		int idx = cpufreq_table_find_index_al(policy, domain->old, false);
+
+		if (idx >= 0 && idx < domain->table_size)
+			domain->peer_min_req = domain->peer_min_table[idx];
+	}
 	policy->cpuinfo.transition_latency = TRANSITION_LATENCY;
 	policy->dvfs_possible_from_any_cpu = true;
+	if (domain->fast_switch_ok)
+		policy->fast_switch_possible = true;
 	cpumask_copy(policy->cpus, &domain->cpus);
 
 #ifdef CONFIG_ARM_TENSOR_AIO_DEVFREQ
@@ -580,7 +616,8 @@ static int exynos_cpufreq_init(struct cpufreq_policy *policy)
 
 	enable_domain(domain);
 
-	pr_info("CPUFREQ domain%d registered\n", domain->id);
+	pr_info("CPUFREQ domain%d registered (fast_switch=%d)\n",
+		domain->id, domain->fast_switch_ok);
 
 	return 0;
 }
@@ -634,6 +671,7 @@ static int exynos_cpufreq_verify(struct cpufreq_policy_data *new_policy)
 	struct exynos_cpufreq_domain *domain = find_domain(new_policy->cpu);
 	struct cpufreq_policy policy;
 	unsigned int min_freq, max_freq;
+	unsigned long flags;
 	int index, ret;
 
 	if (!domain)
@@ -655,15 +693,17 @@ static int exynos_cpufreq_verify(struct cpufreq_policy_data *new_policy)
 	}
 	min_freq = policy.freq_table[index].frequency;
 
+	spin_lock_irqsave(&acme_dvfs_lock, flags);
 	domain->max_freq_qos = max_freq;
 	domain->min_freq_qos = min_freq;
+	spin_unlock_irqrestore(&acme_dvfs_lock, flags);
 
-	new_policy->max = domain->max_freq_qos;
-	new_policy->min = domain->min_freq_qos;
+	new_policy->max = max_freq;
+	new_policy->min = min_freq;
 
 	policy_update_call_to_DM(domain->dm_type,
-				 domain->min_freq_qos,
-				 domain->max_freq_qos);
+				 min_freq,
+				 max_freq);
 
 	ret = cpufreq_frequency_table_verify(new_policy);
 	if (!ret)
@@ -723,15 +763,191 @@ out:
 	return ret;
 }
 
-static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
-				 unsigned int index)
+static unsigned int acme_max_cap_locked(struct exynos_cpufreq_domain *domain)
 {
-	struct exynos_cpufreq_domain *domain = find_domain(policy->cpu);
+	unsigned int cap = domain->max_freq_qos ? domain->max_freq_qos : domain->max_freq;
+	unsigned int user_max;
+
+	user_max = freq_qos_request_active(&domain->user_max_qos_req) ?
+		   READ_ONCE(domain->user_max_qos_req.pnode.prio) :
+		   domain->soft_max_freq;
+	return min(cap, user_max);
+}
+
+static unsigned int acme_compute_peer_floor_locked(struct exynos_cpufreq_domain *peer)
+{
+	struct exynos_cpufreq_domain *d;
+	unsigned int floor = 0;
+
+	list_for_each_entry(d, &domains, list) {
+		if (d->peer_domain == peer && d->enabled)
+			floor = max(floor, d->peer_min_req);
+	}
+	return floor;
+}
+
+static int acme_hw_set_rate_locked(struct exynos_cpufreq_domain *domain,
+				   unsigned int target_freq)
+{
+	u64 cal_start;
+	int err;
+
+	if (domain->old == target_freq) {
+		acme_perf_inc_same(domain->id);
+		return 0;
+	}
+
+	cal_start = acme_perf_now();
+	err = domain_set_rate(domain, target_freq);
+	if (unlikely(err < 0)) {
+		acme_perf_inc_err(domain->id);
+		pr_err_ratelimited("failed to scale domain%d (%u -> %u)\n",
+				   domain->id, domain->old, target_freq);
+		return err;
+	}
+
+	acme_perf_record_cal(domain->id, acme_perf_now() - cal_start);
+	if (unlikely(trace_clock_set_rate_enabled()))
+		trace_clock_set_rate(domain->dn->full_name, target_freq,
+				     raw_smp_processor_id());
+	domain->old = target_freq;
+	return 0;
+}
+
+/*
+ * Apply a frequency change atomically under acme_dvfs_lock while preserving
+ * CPU-to-CPU minimum floor constraints (CL1/CL2 -> CL0): raise the constrained
+ * peer before raising the master, and lower the master before lowering the
+ * peer. Respects each domain's policy/thermal/user caps so max always wins.
+ */
+static int acme_apply_freq_atomic(struct exynos_cpufreq_domain *domain,
+				  unsigned int index,
+				  unsigned int target_freq,
+				  unsigned int *actual_freq)
+{
+	struct exynos_cpufreq_domain *peer = domain->peer_domain;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&acme_dvfs_lock, flags);
+
+	if (unlikely(!domain->enabled)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+#if IS_ENABLED(CONFIG_EXYNOS_CPU_THERMAL) && IS_ENABLED(CONFIG_SOC_ZUMA)
+	if (unlikely(!cpumask_subset(&domain->cpus, &tmu_enabled_mask))) {
+		ret = -EINVAL;
+		goto out;
+	}
+#endif
+
+	if (unlikely(target_freq > acme_max_cap_locked(domain))) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	domain->gov_freq = target_freq;
+
+	if (!peer) {
+		unsigned int min_cap = domain->min_freq_qos ?
+				       domain->min_freq_qos : domain->min_freq;
+		unsigned int floor = acme_compute_peer_floor_locked(domain);
+		unsigned int eff = clamp(max(target_freq, floor),
+					 min_cap, acme_max_cap_locked(domain));
+
+		ret = acme_hw_set_rate_locked(domain, eff);
+		if (!ret)
+			*actual_freq = domain->old;
+		goto out;
+	}
+
+	{
+		unsigned int old_req = domain->peer_min_req;
+		unsigned int new_req = domain->peer_min_table[index];
+		unsigned int peer_min = peer->min_freq_qos ?
+					peer->min_freq_qos : peer->min_freq;
+		unsigned int peer_eff;
+
+		domain->peer_min_req = new_req;
+		peer_eff = clamp(max(peer->gov_freq,
+				     acme_compute_peer_floor_locked(peer)),
+				 peer_min, acme_max_cap_locked(peer));
+
+		if (peer->enabled && peer_eff > peer->old) {
+			ret = acme_hw_set_rate_locked(peer, peer_eff);
+			if (unlikely(ret)) {
+				domain->peer_min_req = old_req;
+				goto out;
+			}
+			acme_perf_inc_cl0_floor(domain->id);
+			if (peer->policy)
+				WRITE_ONCE(peer->policy->cur, peer->old);
+
+			ret = acme_hw_set_rate_locked(domain, target_freq);
+			if (unlikely(ret)) {
+				domain->peer_min_req = old_req;
+				goto out;
+			}
+		} else {
+			ret = acme_hw_set_rate_locked(domain, target_freq);
+			if (unlikely(ret)) {
+				domain->peer_min_req = old_req;
+				goto out;
+			}
+			if (peer->enabled && peer_eff < peer->old) {
+				if (!acme_hw_set_rate_locked(peer, peer_eff)) {
+					acme_perf_inc_cl0_floor(domain->id);
+					if (peer->policy)
+						WRITE_ONCE(peer->policy->cur, peer->old);
+				}
+			}
+		}
+		*actual_freq = domain->old;
+	}
+
+out:
+	spin_unlock_irqrestore(&acme_dvfs_lock, flags);
+	return ret;
+}
+
+static unsigned int exynos_cpufreq_fast_switch(struct cpufreq_policy *policy,
+					       unsigned int target_freq)
+{
+	struct exynos_cpufreq_domain *domain = policy->driver_data;
+	unsigned int actual_freq = 0;
+	unsigned int freq;
+	u64 sw_start;
+	int index;
+
+	if (unlikely(!domain))
+		return 0;
+
+	sw_start = acme_perf_now();
+	index = cpufreq_table_find_index_al(policy, target_freq, false);
+	if (unlikely(index < 0 || index >= domain->table_size))
+		return 0;
+
+	freq = policy->freq_table[index].frequency;
+	if (acme_apply_freq_atomic(domain, index, freq, &actual_freq))
+		return 0;
+
+	acme_perf_record_switch(domain->id, true, acme_perf_now() - sw_start);
+	return actual_freq;
+}
+
+static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
+				       unsigned int index)
+{
+	struct exynos_cpufreq_domain *domain = policy->driver_data;
 	unsigned long target_freq;
 	u64 sw_start;
 	int ret = 0;
 
 	ATRACE_BEGIN(__func__);
+	if (!domain)
+		domain = find_domain(policy->cpu);
 	if (!domain || !domain->enabled) {
 		ret = -EINVAL;
 		goto out;
@@ -740,11 +956,27 @@ static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
 	target_freq = policy->freq_table[index].frequency;
 
 	// Always go to DM_CALL even with `domain->old == freq` to update dm->governor_freq
-	if (!target_freq) {
+	if (!target_freq)
+		goto out;
+
+	sw_start = acme_perf_now();
+	if (domain->fast_switch_ok) {
+		struct cpufreq_freqs freqs = {
+			.policy = policy,
+			.old = domain->old,
+			.new = target_freq,
+			.flags = 0,
+		};
+		unsigned int actual_freq = target_freq;
+
+		cpufreq_freq_transition_begin(policy, &freqs);
+		ret = acme_apply_freq_atomic(domain, index, target_freq, &actual_freq);
+		freqs.new = actual_freq;
+		cpufreq_freq_transition_end(policy, &freqs, ret);
+		acme_perf_record_switch(domain->id, false, acme_perf_now() - sw_start);
 		goto out;
 	}
 
-	sw_start = acme_perf_now();
 	if (list_empty(&domain->dm_list)) {
 		ret = __exynos_cpufreq_target(policy, target_freq);
 		acme_perf_record_switch(domain->id, false, acme_perf_now() - sw_start);
@@ -785,6 +1017,24 @@ static int __exynos_cpufreq_suspend(struct cpufreq_policy *policy,
 	freq_qos_update_request(&policy->max_freq_req, freq);
 
 	flush_work(update_work);
+
+	/*
+	 * With fast_switch_enabled, schedutil's sugov_limits() defers applying
+	 * new limits until the next scheduler tick, which may not occur on an
+	 * idle cluster before suspend. Park the hardware at resume_freq now.
+	 */
+	if (domain->fast_switch_ok) {
+		int idx = cpufreq_table_find_index_al(policy, freq, false);
+
+		if (idx >= 0 && idx < domain->table_size) {
+			unsigned int actual = 0;
+
+			if (!acme_apply_freq_atomic(domain, idx,
+						    policy->freq_table[idx].frequency,
+						    &actual))
+				WRITE_ONCE(policy->cur, actual);
+		}
+	}
 
 	return 0;
 }
@@ -858,6 +1108,7 @@ static struct cpufreq_driver exynos_driver = {
 	.init		= exynos_cpufreq_init,
 	.verify		= exynos_cpufreq_verify,
 	.target_index   = exynos_cpufreq_target_index,
+	.fast_switch	= exynos_cpufreq_fast_switch,
 	.get		= exynos_cpufreq_get,
 	.online		= exynos_cpufreq_online,
 	.offline	= exynos_cpufreq_offline,
@@ -1314,8 +1565,12 @@ static int init_dm(struct exynos_cpufreq_domain *domain,
 		}
 
 		/* fill constraint freq */
-		if (init_constraint_table_dt(dm, iter.node))
+		if (init_constraint_table_dt(dm, iter.node)) {
+			list_del(&dm->list);
+			kfree(dm->c.freq_table);
+			kfree(dm);
 			continue;
+		}
 
 		/* register DM constraint */
 		ret = register_exynos_dm_constraint_table(domain->dm_type, &dm->c);
@@ -1718,11 +1973,127 @@ static void register_energy_model(void)
 	}
 }
 
+static unsigned int acme_snap_freq_al(struct exynos_cpufreq_domain *domain,
+				      unsigned int req_freq)
+{
+	unsigned int best = domain->max_freq;
+	int i;
+
+	for (i = 0; i < domain->table_size; i++) {
+		unsigned int f = domain->freq_table[i].frequency;
+
+		if (f == CPUFREQ_ENTRY_INVALID)
+			continue;
+		if (f >= req_freq && f < best)
+			best = f;
+	}
+	return best;
+}
+
+static struct exynos_cpufreq_domain *find_domain_by_dm_type(int dm_type)
+{
+	struct exynos_cpufreq_domain *domain;
+
+	list_for_each_entry(domain, &domains, list)
+		if (domain->dm_type == dm_type)
+			return domain;
+	return NULL;
+}
+
+static void acme_fill_peer_min_table(struct exynos_cpufreq_domain *domain,
+				     struct exynos_cpufreq_domain *peer,
+				     unsigned int *tbl)
+{
+	struct exynos_cpufreq_dm *dm;
+	int i, j;
+
+	list_for_each_entry(dm, &domain->dm_list, list) {
+		for (i = 0; i < domain->table_size; i++) {
+			unsigned int f = domain->freq_table[i].frequency;
+
+			if (f == CPUFREQ_ENTRY_INVALID)
+				continue;
+			for (j = 0; j < dm->c.table_length; j++) {
+				unsigned int req;
+
+				if (dm->c.freq_table[j].driver_freq != f)
+					continue;
+				req = dm->c.freq_table[j].constraint_freq;
+				if (req)
+					req = acme_snap_freq_al(peer, req);
+				tbl[i] = max(tbl[i], req);
+				break;
+			}
+		}
+	}
+}
+
+static void init_fast_switch_domains(void)
+{
+	struct exynos_cpufreq_domain *domain;
+
+	if (IS_ENABLED(CONFIG_ARM_EXYNOS_DEVFREQ))
+		return;
+
+	list_for_each_entry(domain, &domains, list) {
+		struct exynos_cpufreq_domain *peer = NULL;
+		struct exynos_cpufreq_dm *dm;
+		bool eligible = !domain->need_awake;
+
+		if (!eligible)
+			continue;
+
+		list_for_each_entry(dm, &domain->dm_list, list) {
+			struct exynos_cpufreq_domain *target;
+
+			if (dm->c.constraint_type != CONSTRAINT_MIN) {
+				eligible = false;
+				break;
+			}
+			target = find_domain_by_dm_type(dm->c.dm_constraint);
+			if (!target || target == domain || (peer && peer != target)) {
+				eligible = false;
+				break;
+			}
+			peer = target;
+		}
+
+		if (!eligible)
+			continue;
+
+		if (peer) {
+			unsigned int *tbl;
+
+			tbl = kcalloc(domain->table_size, sizeof(*tbl), GFP_KERNEL);
+			if (!tbl)
+				continue;
+
+			acme_fill_peer_min_table(domain, peer, tbl);
+			domain->peer_domain = peer;
+			domain->peer_min_table = tbl;
+		}
+
+		domain->fast_switch_ok = true;
+	}
+
+	/* Disable fast_switch on any master whose peer could not enable it. */
+	list_for_each_entry(domain, &domains, list) {
+		if (domain->fast_switch_ok && domain->peer_domain &&
+		    !domain->peer_domain->fast_switch_ok) {
+			domain->fast_switch_ok = false;
+			domain->peer_domain = NULL;
+			kfree(domain->peer_min_table);
+			domain->peer_min_table = NULL;
+		}
+	}
+}
+
 static int exynos_cpufreq_probe(struct platform_device *pdev)
 {
 	struct exynos_cpufreq_domain *domain;
 	unsigned int domain_id = 0;
 	int ret = 0;
+	int cpu;
 
 	/*
 	 * Pre-initialization.
@@ -1744,6 +2115,9 @@ static int exynos_cpufreq_probe(struct platform_device *pdev)
 
 		domain->dn = of_node_get(dn);
 		list_add_tail(&domain->list, &domains);
+		for_each_cpu(cpu, &domain->cpus)
+			if (cpu < nr_cpu_ids)
+				cpu_domains[cpu] = domain;
 
 		print_domain_info(domain);
 	}
@@ -1756,6 +2130,8 @@ static int exynos_cpufreq_probe(struct platform_device *pdev)
 		pr_err("Failed to initialize cpufreq driver\n");
 		return -ENOMEM;
 	}
+
+	init_fast_switch_domains();
 
 	/* Register cpufreq driver */
 	ret = cpufreq_register_driver(&exynos_driver);
