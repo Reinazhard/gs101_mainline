@@ -11,3 +11,14 @@ config ARM_EXYNOS_ACME
 	  ACME supported SoC must use the exynos CAL framework.
 
 	  If in doubt, say N.
+
+config ARM_EXYNOS_ACME_PERF_STAT
+	bool "Exynos ACME CPUFreq sysfs performance statistics"
+	depends on ARM_EXYNOS_ACME
+	default n
+	help
+	  Expose per-domain CPUFreq transition counts and latency histograms
+	  via /sys/devices/platform/exynos-acme/perf_stat. Writing any value
+	  resets the counters.
+
+	  Intended for A/B benchmarking; leave disabled in production.

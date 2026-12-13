@@ -13,7 +13,10 @@
 
 #include <linux/cleanup.h>
 #include <linux/init.h>
+#include <linux/math64.h>
 #include <linux/of.h>
+#include <linux/percpu.h>
+#include <linux/sched/clock.h>
 #include <linux/slab.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
@@ -42,6 +45,196 @@
  * list head of cpufreq domain
  */
 static LIST_HEAD(domains);
+
+#ifdef CONFIG_ARM_EXYNOS_ACME_PERF_STAT
+#define ACME_PERF_BUCKETS	16
+#define ACME_PERF_MAX_DOMAINS	8
+
+struct acme_perf_cpu {
+	u64 target_calls[ACME_PERF_MAX_DOMAINS];
+	u64 fast_calls[ACME_PERF_MAX_DOMAINS];
+	u64 dm_calls[ACME_PERF_MAX_DOMAINS];
+	u64 same_freq_skips[ACME_PERF_MAX_DOMAINS];
+	u64 hw_switches[ACME_PERF_MAX_DOMAINS];
+	u64 cl0_floor_updates[ACME_PERF_MAX_DOMAINS];
+	u64 errors[ACME_PERF_MAX_DOMAINS];
+	u64 switch_ns_sum[ACME_PERF_MAX_DOMAINS];
+	u64 switch_ns_max[ACME_PERF_MAX_DOMAINS];
+	u64 cal_ns_sum[ACME_PERF_MAX_DOMAINS];
+	u64 cal_ns_max[ACME_PERF_MAX_DOMAINS];
+	u64 switch_hist[ACME_PERF_BUCKETS];
+	u64 cal_hist[ACME_PERF_BUCKETS];
+};
+
+static DEFINE_PER_CPU(struct acme_perf_cpu, acme_perf);
+
+static inline unsigned int acme_perf_bucket(u64 ns)
+{
+	if (ns < 256)
+		return 0;
+	return min_t(unsigned int, fls64(ns >> 8), ACME_PERF_BUCKETS - 1);
+}
+
+static inline u64 acme_perf_now(void)
+{
+	return sched_clock();
+}
+
+static inline void acme_perf_inc_dm(unsigned int id)
+{
+	if (id < ACME_PERF_MAX_DOMAINS)
+		this_cpu_inc(acme_perf.dm_calls[id]);
+}
+
+static inline void acme_perf_inc_same(unsigned int id)
+{
+	if (id < ACME_PERF_MAX_DOMAINS)
+		this_cpu_inc(acme_perf.same_freq_skips[id]);
+}
+
+static inline void acme_perf_inc_err(unsigned int id)
+{
+	if (id < ACME_PERF_MAX_DOMAINS)
+		this_cpu_inc(acme_perf.errors[id]);
+}
+
+static inline void acme_perf_record_cal(unsigned int id, u64 ns)
+{
+	unsigned long flags;
+	struct acme_perf_cpu *p;
+
+	local_irq_save(flags);
+	p = this_cpu_ptr(&acme_perf);
+	if (id < ACME_PERF_MAX_DOMAINS) {
+		p->hw_switches[id]++;
+		p->cal_ns_sum[id] += ns;
+		if (ns > p->cal_ns_max[id])
+			p->cal_ns_max[id] = ns;
+	}
+	p->cal_hist[acme_perf_bucket(ns)]++;
+	local_irq_restore(flags);
+}
+
+static inline void acme_perf_record_switch(unsigned int id, bool is_fast, u64 ns)
+{
+	unsigned long flags;
+	struct acme_perf_cpu *p;
+
+	local_irq_save(flags);
+	p = this_cpu_ptr(&acme_perf);
+	if (id < ACME_PERF_MAX_DOMAINS) {
+		if (is_fast)
+			p->fast_calls[id]++;
+		else
+			p->target_calls[id]++;
+		p->switch_ns_sum[id] += ns;
+		if (ns > p->switch_ns_max[id])
+			p->switch_ns_max[id] = ns;
+	}
+	p->switch_hist[acme_perf_bucket(ns)]++;
+	local_irq_restore(flags);
+}
+
+static ssize_t acme_perf_fmt_hist(char *buf, ssize_t len, const char *name,
+				  const u64 hist[ACME_PERF_BUCKETS])
+{
+	int i;
+
+	len += sysfs_emit_at(buf, len, "%s_hist:", name);
+	for (i = 0; i < ACME_PERF_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, " %llu", hist[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct acme_perf_cpu tot = {};
+	struct exynos_cpufreq_domain *domain;
+	ssize_t len = 0;
+	int cpu, i;
+
+	for_each_possible_cpu(cpu) {
+		const struct acme_perf_cpu *p = per_cpu_ptr(&acme_perf, cpu);
+
+		for (i = 0; i < ACME_PERF_MAX_DOMAINS; i++) {
+			tot.target_calls[i] += READ_ONCE(p->target_calls[i]);
+			tot.fast_calls[i] += READ_ONCE(p->fast_calls[i]);
+			tot.dm_calls[i] += READ_ONCE(p->dm_calls[i]);
+			tot.same_freq_skips[i] += READ_ONCE(p->same_freq_skips[i]);
+			tot.hw_switches[i] += READ_ONCE(p->hw_switches[i]);
+			tot.cl0_floor_updates[i] += READ_ONCE(p->cl0_floor_updates[i]);
+			tot.errors[i] += READ_ONCE(p->errors[i]);
+			tot.switch_ns_sum[i] += READ_ONCE(p->switch_ns_sum[i]);
+			tot.switch_ns_max[i] = max(tot.switch_ns_max[i],
+						   READ_ONCE(p->switch_ns_max[i]));
+			tot.cal_ns_sum[i] += READ_ONCE(p->cal_ns_sum[i]);
+			tot.cal_ns_max[i] = max(tot.cal_ns_max[i],
+						READ_ONCE(p->cal_ns_max[i]));
+		}
+		for (i = 0; i < ACME_PERF_BUCKETS; i++) {
+			tot.switch_hist[i] += READ_ONCE(p->switch_hist[i]);
+			tot.cal_hist[i] += READ_ONCE(p->cal_hist[i]);
+		}
+	}
+
+	list_for_each_entry(domain, &domains, list) {
+		unsigned int id = domain->id;
+		struct cpufreq_policy *policy;
+		u64 calls;
+
+		if (id >= ACME_PERF_MAX_DOMAINS)
+			continue;
+		policy = cpufreq_cpu_get_raw(cpumask_first(&domain->cpus));
+		calls = tot.target_calls[id] + tot.fast_calls[id];
+		len += sysfs_emit_at(buf, len,
+				     "dom%u(cpu%d): fast_en=%u target=%llu fast=%llu dm=%llu same=%llu hw=%llu cl0_fl=%llu err=%llu sw_avg_ns=%llu sw_max_ns=%llu cal_avg_ns=%llu cal_max_ns=%llu\n",
+				     id, cpumask_first(&domain->cpus),
+				     policy ? policy->fast_switch_enabled : 0,
+				     tot.target_calls[id], tot.fast_calls[id],
+				     tot.dm_calls[id], tot.same_freq_skips[id],
+				     tot.hw_switches[id], tot.cl0_floor_updates[id],
+				     tot.errors[id],
+				     calls ? div64_u64(tot.switch_ns_sum[id], calls) : 0,
+				     tot.switch_ns_max[id],
+				     tot.hw_switches[id] ?
+				     div64_u64(tot.cal_ns_sum[id], tot.hw_switches[id]) : 0,
+				     tot.cal_ns_max[id]);
+	}
+
+	len = acme_perf_fmt_hist(buf, len, "switch_ns", tot.switch_hist);
+	len = acme_perf_fmt_hist(buf, len, "cal_ns", tot.cal_hist);
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&acme_perf, cpu), 0, sizeof(struct acme_perf_cpu));
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(perf_stat);
+
+static int acme_perf_sysfs_init(struct kobject *kobj)
+{
+	return sysfs_create_file(kobj, &dev_attr_perf_stat.attr);
+}
+#else
+static inline u64 acme_perf_now(void) { return 0; }
+static inline void acme_perf_inc_dm(unsigned int id) {}
+static inline void acme_perf_inc_same(unsigned int id) {}
+static inline void acme_perf_inc_err(unsigned int id) {}
+static inline void acme_perf_record_cal(unsigned int id, u64 ns) {}
+static inline void acme_perf_record_switch(unsigned int id, bool is_fast, u64 ns) {}
+static inline int acme_perf_sysfs_init(struct kobject *kobj) { return 0; }
+#endif
 
 /*********************************************************************
  *                          HELPER FUNCTION                          *
@@ -187,6 +380,7 @@ static int domain_set_rate(struct exynos_cpufreq_domain *domain,
 static int set_freq(struct exynos_cpufreq_domain *domain,
 		    unsigned int target_freq)
 {
+	u64 cal_start;
 	int err;
 
 	dbg_snapshot_printk("ID %d: %d -> %d (%d)\n",
@@ -195,11 +389,14 @@ static int set_freq(struct exynos_cpufreq_domain *domain,
 	if (domain->need_awake)
 		disable_power_mode(cpumask_any(&domain->cpus), POWERMODE_TYPE_CLUSTER);
 
+	cal_start = acme_perf_now();
 	err = domain_set_rate(domain, target_freq);
 	if (err < 0) {
+		acme_perf_inc_err(domain->id);
 		pr_err("failed to scale frequency of domain%d (%d -> %d)\n",
 		       domain->id, domain->old, target_freq);
 	} else {
+		acme_perf_record_cal(domain->id, acme_perf_now() - cal_start);
 		trace_clock_set_rate(domain->dn->full_name, target_freq,
 				     raw_smp_processor_id());
 	}
@@ -506,8 +703,10 @@ static int __exynos_cpufreq_target(struct cpufreq_policy *policy,
 	}
 
 	/* Target is same as current, skip scaling */
-	if (domain->old == target_freq)
+	if (domain->old == target_freq) {
+		acme_perf_inc_same(domain->id);
 		goto out;
+	}
 
 	ret = scale(domain, policy, target_freq);
 	if (ret)
@@ -529,6 +728,7 @@ static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
 {
 	struct exynos_cpufreq_domain *domain = find_domain(policy->cpu);
 	unsigned long target_freq;
+	u64 sw_start;
 	int ret = 0;
 
 	ATRACE_BEGIN(__func__);
@@ -544,12 +744,16 @@ static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
 		goto out;
 	}
 
+	sw_start = acme_perf_now();
 	if (list_empty(&domain->dm_list)) {
 		ret = __exynos_cpufreq_target(policy, target_freq);
+		acme_perf_record_switch(domain->id, false, acme_perf_now() - sw_start);
 		goto out;
 	}
 
+	acme_perf_inc_dm(domain->id);
 	ret = DM_CALL(domain->dm_type, &target_freq);
+	acme_perf_record_switch(domain->id, false, acme_perf_now() - sw_start);
 
 out:
 	ATRACE_END();
@@ -1607,6 +1811,10 @@ static int exynos_cpufreq_probe(struct platform_device *pdev)
 		pr_err("failed to create fw_freq node\n");
 		return ret;
 	}
+
+	ret = acme_perf_sysfs_init(&pdev->dev.kobj);
+	if (ret)
+		pr_warn("failed to create perf_stat node (%d)\n", ret);
 
 	list_for_each_entry(domain, &domains, list) {
 		struct cpufreq_policy *policy;
