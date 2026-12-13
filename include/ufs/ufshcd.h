@@ -819,6 +819,12 @@ enum ufshcd_quirks {
 	 * allowed by M-PHY spec ver 6.0.
 	 */
 	UFSHCD_QUIRK_EXTENDED_TX_EQTR_ADAPT_LENGTH_L0L1L2L3	= 1 << 28,
+
+	/*
+	 * This quirk disables manual sysfs toggling of WriteBooster via wb_on
+	 * while keeping kernel-managed WriteBooster enabled.
+	 */
+	UFSHCI_QUIRK_SKIP_MANUAL_WB_CTRL			= 1 << 29,
 };
 
 enum ufshcd_android_quirks {
