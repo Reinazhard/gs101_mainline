@@ -96,6 +96,13 @@ static bool google_warn_check(struct bcl_zone *zone)
 		gpio_level = gpiod_get_raw_value(zone->bcl_pin);
 		return (gpio_level == zone->polarity);
 	}
+	if (zone->irq_type == IF_PMIC && bcl_dev->ifpmic_ops &&
+	    bcl_dev->ifpmic_ops->get_raw_sts) {
+		gpio_level = bcl_dev->ifpmic_ops->get_raw_sts(
+				bcl_dev->ifpmic_irq_dev, zone->idx);
+		if (gpio_level >= 0)
+			return (gpio_level == zone->polarity);
+	}
 	return ifpmic_retrieve_batoilo_asserted(bcl_dev->intf_pmic_dev,
 						bcl_dev->ifpmic);
 }
