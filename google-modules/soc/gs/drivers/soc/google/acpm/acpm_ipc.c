@@ -671,6 +671,29 @@ static inline unsigned int acpm_ring_adv2(unsigned int idx, unsigned int len)
 	return (idx >= len) ? idx - len : idx;
 }
 
+static bool acpm_rx_pending(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
+{
+	if (__raw_readl(channel->rx_ch.front) != __raw_readl(channel->rx_ch.rear))
+		return true;
+
+	if (cfg) {
+		unsigned int cfg_seq = (cfg->cmd[0] >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
+		unsigned int data;
+
+		/*
+		 * Pairs with the wmb() in check_response() before updating
+		 * rx_ch.rear so a concurrent drainer's write to ch_cfg[].cmd
+		 * is visible once rx_front == rx_rear is observed.
+		 */
+		rmb();
+		data = READ_ONCE(channel->ch_cfg[cfg_seq - 1].cmd[0]);
+		if (((data >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f) == cfg_seq)
+			return true;
+	}
+
+	return false;
+}
+
 static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 {
 	volatile unsigned int rx_front;
@@ -681,6 +704,9 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 	const void *src;
 	unsigned long flags;
 
+	if (!acpm_rx_pending(channel, cfg))
+		return;
+
 	spin_lock_irqsave(&channel->rx_lock, flags);
 
 	rx_front = __raw_readl(channel->rx_ch.front);
@@ -689,35 +715,46 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 	base = channel->rx_ch.base;
 	size = channel->rx_ch.size;
 
-	while (i != rx_front) {
-		/* Read seq_num out from ACPM */
-		data = __raw_readl(base + size * i);
-		data = (data >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
+	if (i != rx_front) {
+		do {
+			/* Read seq_num out from ACPM */
+			data = __raw_readl(base + size * i);
+			data = (data >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
 
-		if (!data || (data >= SEQ_NUM_MAX))
-			panic("[ACPM] Invalid seq_num %u of channel %u\n", data, channel->id);
+			if (!data || (data >= SEQ_NUM_MAX))
+				panic("[ACPM] Invalid seq_num %u of channel %u\n",
+				      data, channel->id);
 
-		if (channel->ch_cfg[data - 1].response == true) {
-			/*
-			 * Copy responds to the Global ch_chg and clear bitmap[data-1]
-			 * later after ch_chg[data-1] assigns to cfg->cmd
-			 */
-			src = base + size * i;
-			memcpy_align_4(channel->ch_cfg[data - 1].cmd, src, size);
-		} else
-			clear_bit(data - 1, channel->bitmap_seqnum);
+			if (channel->ch_cfg[data - 1].response == true) {
+				/*
+				 * Copy response to ch_cfg and clear bitmap[data-1]
+				 * later after ch_cfg[data-1] is copied to cfg->cmd.
+				 */
+				src = base + size * i;
+				memcpy_align_4(channel->ch_cfg[data - 1].cmd, src, size);
+			} else {
+				clear_bit(data - 1, channel->bitmap_seqnum);
+			}
 
-		drained++;
-		i = acpm_ring_inc(i, channel->rx_ch.len);
+			drained++;
+			i = acpm_ring_inc(i, channel->rx_ch.len);
+		} while (i != rx_front);
+
+		/*
+		 * Publish ch_cfg[].cmd before advancing rx_ch.rear so a
+		 * lockless waiter observing rx_front == rx_rear sees the
+		 * staged response.
+		 */
+		wmb();
+
+		/* Make RX-Rear catch up with RX-Front */
+		__raw_writel(rx_front, channel->rx_ch.rear);
+
+		/* Clear ACPM IPC pending Interrupt */
+		__raw_writel(1 << channel->id, acpm_ipc->intr + AP_INTCR);
 	}
 
 	acpm_perf_record_rx(drained);
-
-	/* Make RX-Rear catch up with RX-Front */
-	__raw_writel(rx_front, channel->rx_ch.rear);
-
-	/* Clear ACPM IPC pending Interrupt */
-	__raw_writel(1 << channel->id, acpm_ipc->intr + AP_INTCR);
 
 	/*
 	 * For cases cfg->response = true, copy cmd[] data from ch_chg to cfg->cmd.
@@ -728,8 +765,8 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 		data = (channel->ch_cfg[cfg_seq - 1].cmd[0] >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
 		if (data == cfg_seq) {
 			memcpy_align_4(cfg->cmd,
-				channel->ch_cfg[data - 1].cmd,
-				channel->rx_ch.size);
+				       channel->ch_cfg[data - 1].cmd,
+				       channel->rx_ch.size);
 			clear_bit(data - 1, channel->bitmap_seqnum);
 		}
 	}
@@ -1014,8 +1051,9 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 		return -EIO;
 	}
 
-	/* Check before a new request is sent. */
-	check_response(channel, NULL);
+	/* Opportunistically drain completed responses before allocating seq_num. */
+	if (rx_front != __raw_readl(channel->rx_ch.rear))
+		check_response(channel, NULL);
 
 	/* Prevent channel->seq_num from being re-used */
 	do {
