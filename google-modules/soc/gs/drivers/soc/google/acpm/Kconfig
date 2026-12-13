@@ -35,4 +35,14 @@ config ACPM_MBOX_TEST
 	help
 	  Enable ACPM_MBOX_TEST support
 
+config GS_ACPM_IPC_PERF_STAT
+	bool "GS ACPM IPC sysfs performance statistics"
+	default n
+	help
+	  Expose per-CPU latency histograms and lock/polling counters for
+	  ACPM IPC transactions via the acpm_ipc platform device perf_stat
+	  sysfs attribute. Writing any value resets the counters.
+
+	  Intended for A/B benchmarking; leave disabled in production.
+
 endif

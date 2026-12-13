@@ -21,6 +21,9 @@
 #include <linux/workqueue.h>
 #include <linux/debugfs.h>
 #include <linux/bitmap.h>
+#include <linux/math64.h>
+#include <linux/percpu.h>
+#include <linux/sysfs.h>
 #include <trace/hooks/systrace.h>
 #include <linux/kernel_stat.h>
 #include <soc/google/exynos-debug.h>
@@ -51,6 +54,232 @@ static void __iomem *acpm_srambase;
 static void __iomem *fvmap_base_address;
 static void __iomem *frc_ctrl;
 static DEFINE_MUTEX(print_log_mutex);
+
+#ifdef CONFIG_GS_ACPM_IPC_PERF_STAT
+#define ACPM_PERF_BUCKETS	16
+#define ACPM_PERF_MAX_CH	16
+
+struct acpm_ipc_perf_cpu {
+	u64 async_calls;
+	u64 async_ns_sum;
+	u64 async_ns_max;
+	u64 async_hist[ACPM_PERF_BUCKETS];
+	u64 sync_calls;
+	u64 sync_ns_sum;
+	u64 sync_ns_max;
+	u64 sync_hist[ACPM_PERF_BUCKETS];
+	u64 tx_lock_ns_sum;
+	u64 tx_lock_ns_max;
+	u64 tx_full_waits;
+	u64 rx_lock_takes;
+	u64 rx_empty_takes;
+	u64 rx_drained;
+	u64 sync_poll_iters;
+	u64 sync_sleeps;
+	u64 sync_spins;
+	u64 ch_async_calls[ACPM_PERF_MAX_CH];
+	u64 ch_sync_calls[ACPM_PERF_MAX_CH];
+	u64 ch_sync_ns_sum[ACPM_PERF_MAX_CH];
+};
+
+static DEFINE_PER_CPU(struct acpm_ipc_perf_cpu, acpm_ipc_perf);
+
+static inline unsigned int acpm_perf_bucket(u64 ns)
+{
+	if (ns < 256)
+		return 0;
+	return min_t(unsigned int, fls64(ns >> 8), ACPM_PERF_BUCKETS - 1);
+}
+
+static inline u64 acpm_perf_now(void)
+{
+	return sched_clock();
+}
+
+static inline void acpm_perf_inc_tx_full(void)
+{
+	this_cpu_inc(acpm_ipc_perf.tx_full_waits);
+}
+
+static inline void acpm_perf_inc_sync_poll(void)
+{
+	this_cpu_inc(acpm_ipc_perf.sync_poll_iters);
+}
+
+static inline void acpm_perf_inc_sync_sleep(void)
+{
+	this_cpu_inc(acpm_ipc_perf.sync_sleeps);
+}
+
+static inline void acpm_perf_inc_sync_spin(void)
+{
+	this_cpu_inc(acpm_ipc_perf.sync_spins);
+}
+
+static inline void acpm_perf_record_rx(unsigned int drained)
+{
+	struct acpm_ipc_perf_cpu *p = this_cpu_ptr(&acpm_ipc_perf);
+
+	p->rx_lock_takes++;
+	if (!drained)
+		p->rx_empty_takes++;
+	else
+		p->rx_drained += drained;
+}
+
+static inline void acpm_perf_record_tx_lock(u64 ns)
+{
+	struct acpm_ipc_perf_cpu *p = this_cpu_ptr(&acpm_ipc_perf);
+
+	p->tx_lock_ns_sum += ns;
+	if (ns > p->tx_lock_ns_max)
+		p->tx_lock_ns_max = ns;
+}
+
+static inline void acpm_perf_record_send(unsigned int ch, bool is_sync, u64 ns)
+{
+	unsigned long flags;
+	struct acpm_ipc_perf_cpu *p;
+	unsigned int b = acpm_perf_bucket(ns);
+
+	local_irq_save(flags);
+	p = this_cpu_ptr(&acpm_ipc_perf);
+	if (is_sync) {
+		p->sync_calls++;
+		p->sync_ns_sum += ns;
+		if (ns > p->sync_ns_max)
+			p->sync_ns_max = ns;
+		p->sync_hist[b]++;
+		if (ch < ACPM_PERF_MAX_CH) {
+			p->ch_sync_calls[ch]++;
+			p->ch_sync_ns_sum[ch] += ns;
+		}
+	} else {
+		p->async_calls++;
+		p->async_ns_sum += ns;
+		if (ns > p->async_ns_max)
+			p->async_ns_max = ns;
+		p->async_hist[b]++;
+		if (ch < ACPM_PERF_MAX_CH)
+			p->ch_async_calls[ch]++;
+	}
+	local_irq_restore(flags);
+}
+
+static ssize_t acpm_perf_fmt_hist(char *buf, ssize_t len, const char *name,
+				  const u64 hist[ACPM_PERF_BUCKETS])
+{
+	int i;
+
+	len += sysfs_emit_at(buf, len, "%s_hist:", name);
+	for (i = 0; i < ACPM_PERF_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, " %llu", hist[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct acpm_ipc_perf_cpu tot = {};
+	ssize_t len = 0;
+	int cpu, i;
+	u64 tot_calls;
+
+	for_each_possible_cpu(cpu) {
+		const struct acpm_ipc_perf_cpu *p = per_cpu_ptr(&acpm_ipc_perf, cpu);
+
+		tot.async_calls += READ_ONCE(p->async_calls);
+		tot.async_ns_sum += READ_ONCE(p->async_ns_sum);
+		tot.async_ns_max = max(tot.async_ns_max, READ_ONCE(p->async_ns_max));
+		tot.sync_calls += READ_ONCE(p->sync_calls);
+		tot.sync_ns_sum += READ_ONCE(p->sync_ns_sum);
+		tot.sync_ns_max = max(tot.sync_ns_max, READ_ONCE(p->sync_ns_max));
+		tot.tx_lock_ns_sum += READ_ONCE(p->tx_lock_ns_sum);
+		tot.tx_lock_ns_max = max(tot.tx_lock_ns_max, READ_ONCE(p->tx_lock_ns_max));
+		tot.tx_full_waits += READ_ONCE(p->tx_full_waits);
+		tot.rx_lock_takes += READ_ONCE(p->rx_lock_takes);
+		tot.rx_empty_takes += READ_ONCE(p->rx_empty_takes);
+		tot.rx_drained += READ_ONCE(p->rx_drained);
+		tot.sync_poll_iters += READ_ONCE(p->sync_poll_iters);
+		tot.sync_sleeps += READ_ONCE(p->sync_sleeps);
+		tot.sync_spins += READ_ONCE(p->sync_spins);
+		for (i = 0; i < ACPM_PERF_BUCKETS; i++) {
+			tot.async_hist[i] += READ_ONCE(p->async_hist[i]);
+			tot.sync_hist[i] += READ_ONCE(p->sync_hist[i]);
+		}
+		for (i = 0; i < ACPM_PERF_MAX_CH; i++) {
+			tot.ch_async_calls[i] += READ_ONCE(p->ch_async_calls[i]);
+			tot.ch_sync_calls[i] += READ_ONCE(p->ch_sync_calls[i]);
+			tot.ch_sync_ns_sum[i] += READ_ONCE(p->ch_sync_ns_sum[i]);
+		}
+	}
+
+	tot_calls = tot.async_calls + tot.sync_calls;
+	len += sysfs_emit_at(buf, len,
+			     "async_calls=%llu async_avg_ns=%llu async_max_ns=%llu\n",
+			     tot.async_calls,
+			     tot.async_calls ? div64_u64(tot.async_ns_sum, tot.async_calls) : 0,
+			     tot.async_ns_max);
+	len += sysfs_emit_at(buf, len,
+			     "sync_calls=%llu sync_avg_ns=%llu sync_max_ns=%llu\n",
+			     tot.sync_calls,
+			     tot.sync_calls ? div64_u64(tot.sync_ns_sum, tot.sync_calls) : 0,
+			     tot.sync_ns_max);
+	len += sysfs_emit_at(buf, len,
+			     "tx_lock_avg_ns=%llu tx_lock_max_ns=%llu tx_full_waits=%llu\n",
+			     tot_calls ? div64_u64(tot.tx_lock_ns_sum, tot_calls) : 0,
+			     tot.tx_lock_ns_max, tot.tx_full_waits);
+	len += sysfs_emit_at(buf, len,
+			     "rx_lock_takes=%llu rx_empty_takes=%llu rx_drained=%llu\n",
+			     tot.rx_lock_takes, tot.rx_empty_takes, tot.rx_drained);
+	len += sysfs_emit_at(buf, len,
+			     "sync_poll_iters=%llu sync_sleeps=%llu sync_spins=%llu\n",
+			     tot.sync_poll_iters, tot.sync_sleeps, tot.sync_spins);
+	len = acpm_perf_fmt_hist(buf, len, "async_ns", tot.async_hist);
+	len = acpm_perf_fmt_hist(buf, len, "sync_ns", tot.sync_hist);
+	for (i = 0; i < ACPM_PERF_MAX_CH; i++) {
+		if (!tot.ch_async_calls[i] && !tot.ch_sync_calls[i])
+			continue;
+		len += sysfs_emit_at(buf, len,
+				     "ch%d: async=%llu sync=%llu sync_avg_ns=%llu\n",
+				     i, tot.ch_async_calls[i], tot.ch_sync_calls[i],
+				     tot.ch_sync_calls[i] ?
+				     div64_u64(tot.ch_sync_ns_sum[i], tot.ch_sync_calls[i]) : 0);
+	}
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&acpm_ipc_perf, cpu), 0, sizeof(struct acpm_ipc_perf_cpu));
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(perf_stat);
+
+static void acpm_ipc_perf_sysfs_init(struct device *dev)
+{
+	if (device_create_file(dev, &dev_attr_perf_stat))
+		dev_warn(dev, "failed to create perf_stat sysfs node\n");
+}
+#else
+static inline u64 acpm_perf_now(void) { return 0; }
+static inline void acpm_perf_inc_tx_full(void) {}
+static inline void acpm_perf_inc_sync_poll(void) {}
+static inline void acpm_perf_inc_sync_sleep(void) {}
+static inline void acpm_perf_inc_sync_spin(void) {}
+static inline void acpm_perf_record_rx(unsigned int drained) {}
+static inline void acpm_perf_record_tx_lock(u64 ns) {}
+static inline void acpm_perf_record_send(unsigned int ch, bool is_sync, u64 ns) {}
+static inline void acpm_ipc_perf_sysfs_init(struct device *dev) {}
+#endif
 
 void *get_fvmap_base(void)
 {
@@ -437,6 +666,7 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 	void __iomem *base;
 	unsigned int i, data, size;
 	unsigned int cfg_seq;
+	unsigned int drained = 0;
 	const void *src;
 	unsigned long flags;
 
@@ -466,9 +696,12 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
 		} else
 			clear_bit(data - 1, channel->bitmap_seqnum);
 
+		drained++;
 		i++;
 		i = i % channel->rx_ch.len;
 	}
+
+	acpm_perf_record_rx(drained);
 
 	/* Make RX-Rear catch up with RX-Front */
 	__raw_writel(rx_front, channel->rx_ch.rear);
@@ -696,6 +929,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	bool timeout_flag = 0;
 	u64 timeout, now, frc;
 	u64 drain_timeout;
+	u64 perf_start, perf_tx_start;
 	u32 retry_cnt = 0;
 	unsigned long flags;
 	unsigned int cnt_10us = 0;
@@ -708,7 +942,9 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	if (channel->tx_ch.len < 3)
 		return -EIO;
 
+	perf_start = acpm_perf_now();
 	spin_lock_irqsave(&channel->tx_lock, flags);
+	perf_tx_start = acpm_perf_now();
 
 	drain_timeout = sched_clock() + IPC_QUEUE_DRAIN_TIMEOUT_NS;
 
@@ -723,6 +959,8 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 
 		if (((tx_front + 2) % channel->tx_ch.len) != rx_front)
 			break;
+
+		acpm_perf_inc_tx_full();
 
 		if (sched_clock() > drain_timeout) {
 			spin_unlock_irqrestore(&channel->tx_lock, flags);
@@ -743,6 +981,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 		else
 			udelay(1);
 		spin_lock_irqsave(&channel->tx_lock, flags);
+		perf_tx_start = acpm_perf_now();
 	}
 
 	tx_rear = __raw_readl(channel->tx_ch.rear);
@@ -794,6 +1033,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
 	writel(tmp_index, channel->tx_ch.front);
 
 	apm_interrupt_gen(channel->id);
+	acpm_perf_record_tx_lock(acpm_perf_now() - perf_tx_start);
 	spin_unlock_irqrestore(&channel->tx_lock, flags);
 
 	if (channel->polling && cfg->response) {
@@ -802,6 +1042,7 @@ retry:
 		timeout_flag = false;
 		cnt_10us = 0;
 		do {
+			acpm_perf_inc_sync_poll();
 			check_response(channel, cfg);
 			if (!test_bit(seq_num - 1, channel->bitmap_seqnum))
 				break;
@@ -855,9 +1096,11 @@ retry:
 			} else {
 				if (preemptible()) {
 					/*assume at least 50us delay here*/
+					acpm_perf_inc_sync_sleep();
 					usleep_range(50, 100);
 					cnt_10us += 5;
 				} else {
+					acpm_perf_inc_sync_spin();
 					udelay(10);
 					cnt_10us++;
 				}
@@ -882,6 +1125,9 @@ retry:
 			spin_unlock_irqrestore(&acpm_debug->lock, flags);
 		}
 	}
+
+	acpm_perf_record_send(channel->id, channel->polling && cfg->response,
+			      acpm_perf_now() - perf_start);
 
 	return 0;
 }
@@ -1159,6 +1405,7 @@ int acpm_ipc_probe(struct platform_device *pdev)
 	}
 
 	ret = plugins_init(node);
+	acpm_ipc_perf_sysfs_init(&pdev->dev);
 
 	dev_info(&pdev->dev, "acpm_ipc probe done.\n");
 	return ret;
