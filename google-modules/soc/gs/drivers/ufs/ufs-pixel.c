@@ -636,15 +636,20 @@ static void pixel_ufs_trace_upiu_cmd(struct ufs_hba *hba,
 		struct scsi_cmnd *cmd,
 		struct ufshcd_lrb *lrbp, bool is_start)
 {
+	struct pixel_ufs *ufs = to_pixel_ufs(hba);
 	u8 lun = 0, opcode = 0, idn = 0, tag = 0, group_id = 0;
 	enum pixel_event_type event = EVENT_UNDEF;
 	sector_t sector = 0;
 	int affected_bytes = 0;
+	bool is_scsi = ufshcd_is_scsi_cmd(cmd);
+
+	if (likely(is_scsi && !READ_ONCE(ufs->enable_cmd_log)))
+		return;
 
 	lun = lrbp->lun;
 	tag = scsi_cmd_to_rq(cmd)->tag;
 
-	if (ufshcd_is_scsi_cmd(cmd)) {
+	if (is_scsi) {
 		event = (is_start) ? EVENT_SCSI_SEND : EVENT_SCSI_COMPL;
 		opcode = cmd->cmnd[0];
 		sector = blk_rq_pos(scsi_cmd_to_rq(cmd));
