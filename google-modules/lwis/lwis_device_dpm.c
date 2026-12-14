@@ -111,9 +111,9 @@ int lwis_dpm_update_clock(struct lwis_device *lwis_dev, struct lwis_clk_setting 
 			goto out;
 		}
 
-		dev_info(lwis_dev->dev, "Update %s freq from %u to %u, clock read back: %lu\n",
-			 lwis_dev->clocks->clk[clk_index].name, old_clk, clk_settings[i].frequency,
-			 clk_get_rate(lwis_dev->clocks->clk[clk_index].clk));
+		dev_dbg(lwis_dev->dev, "Update %s freq from %u to %u\n",
+			lwis_dev->clocks->clk[clk_index].name, old_clk,
+			clk_settings[i].frequency);
 	}
 out:
 	lwis_perf_record_lat(LWIS_PERF_LAT_DPM_CLK, lwis_perf_now() - perf_start);
