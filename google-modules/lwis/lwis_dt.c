@@ -603,8 +603,8 @@ static int parse_interrupt_leaf_nodes(struct lwis_interrupt_list *list, int inde
 		leaf_interrupts_count =
 			of_property_count_strings(irq_group_node, "leaf-interrupt-names");
 		if (leaf_interrupts_count == -ENODATA) {
-			/* Does not have a value means no leaf interrupt is configured for this */
-			/* leaf node */
+			/* No leaf interrupt is configured for this leaf node */
+			i++;
 			continue;
 		} else if (leaf_interrupts_count < 0) {
 			pr_err("Error counting leaf-interrupt-names for : %d\n",
@@ -816,22 +816,7 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 					      irq_overflow_reg, irq_mask_reg_toggle,
 					      irq_reg_bitwidth, irq_type);
 
-		/* Register IRQ handler only for aggregate and regular interrupts */
-		if (irq_type == AGGREGATE_INTERRUPT || irq_type == REGULAR_INTERRUPT) {
-			ret = lwis_interrupt_get(lwis_dev->irqs, i, plat_dev);
-			if (ret) {
-				pr_err("Cannot set irq %s\n", lwis_dev->irqs->irq[i].name);
-				goto error_event_infos;
-			}
-		} else if (irq_type == FAKEEVENT_INTERRUPT) {
-			/*
-			 * Hardcode the fake injection irq number to
-			 * TEST_DEVICE_FAKE_INJECTION_IRQ
-			 */
-			lwis_dev->irqs->irq[i].irq = TEST_DEVICE_FAKE_INJECTION_IRQ;
-		}
-
-		/* Parse event info */
+		/* Parse event info before requesting the IRQ */
 		ret = parse_interrupts_event_info(lwis_dev->irqs, i, event_info);
 		if (ret) {
 			pr_err("Cannot set event info %s\n", lwis_dev->irqs->irq[i].name);
@@ -845,6 +830,21 @@ static int parse_interrupts(struct lwis_device *lwis_dev)
 				pr_err("Error setting leaf nodes for interrupt %d %d\n", i, ret);
 				goto error_event_infos;
 			}
+		}
+
+		/* Register IRQ handler only for aggregate and regular interrupts */
+		if (irq_type == AGGREGATE_INTERRUPT || irq_type == REGULAR_INTERRUPT) {
+			ret = lwis_interrupt_get(lwis_dev->irqs, i, plat_dev);
+			if (ret) {
+				pr_err("Cannot set irq %s\n", lwis_dev->irqs->irq[i].name);
+				goto error_event_infos;
+			}
+		} else if (irq_type == FAKEEVENT_INTERRUPT) {
+			/*
+			 * Hardcode the fake injection irq number to
+			 * TEST_DEVICE_FAKE_INJECTION_IRQ
+			 */
+			lwis_dev->irqs->irq[i].irq = TEST_DEVICE_FAKE_INJECTION_IRQ;
 		}
 
 		i++;
