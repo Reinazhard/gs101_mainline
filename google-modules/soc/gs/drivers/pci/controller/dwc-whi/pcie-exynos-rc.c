@@ -4848,22 +4848,13 @@ int exynos_pcie_rc_poweron(int ch_num)
 		pcie_perf_lat_add(ch_num, PCIE_LAT_PWRON, perf_ts);
 	mutex_unlock(&exynos_pcie->power_onoff_lock);
 
-	if (exynos_pcie->ch_num == 1) {
-		void __iomem *cmu_addr;
-		u32 cmu_val;
+	if (exynos_pcie->ch_num == 1 && exynos_pcie->cmu_base) {
+		u32 cmu_val = readl(exynos_pcie->cmu_base);
 
-		cmu_addr = ioremap(0x14400800, 0x4);
-		if (!cmu_addr) {
-			dev_err(dev, "Failed to ioremap cmu register\n");
-		} else {
-			cmu_val = readl(cmu_addr);
-
-			/* Enable automatic clock gating on OSCCLK */
-			cmu_val |= BIT(28);
-			writel(cmu_val, cmu_addr);
-			logbuffer_log(exynos_pcie->log, "Enable automatic clock gating on OSCCLK");
-			iounmap(cmu_addr);
-		}
+		/* Enable automatic clock gating on OSCCLK */
+		cmu_val |= BIT(28);
+		writel(cmu_val, exynos_pcie->cmu_base);
+		logbuffer_log(exynos_pcie->log, "Enable automatic clock gating on OSCCLK");
 	}
 
 	return 0;
@@ -6477,6 +6468,12 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 	spin_lock_init(&exynos_pcie->link_duration_lock);
 	spin_lock_init(&exynos_pcie->reg_lock);
 	spin_lock_init(&exynos_pcie->s2mpu_refcnt_lock);
+
+	if (ch_num == 1) {
+		exynos_pcie->cmu_base = devm_ioremap(&pdev->dev, 0x14400800, 0x4);
+		if (!exynos_pcie->cmu_base)
+			dev_err(&pdev->dev, "Failed to ioremap cmu register\n");
+	}
 
 	mutex_init(&exynos_pcie->power_onoff_lock);
 
