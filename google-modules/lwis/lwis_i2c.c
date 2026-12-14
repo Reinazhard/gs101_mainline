@@ -42,18 +42,13 @@ static int perform_read_transfer(struct i2c_client *client, struct i2c_msg *msg,
 {
 	int ret = 0;
 	u8 *wbuf = msg[0].buf;
-
 	const int num_msg = 2;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
-
-	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_read_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, wbuf, offset_size_bytes);
-	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, "i2c_read",
 				   msg[0].len + msg[1].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	ret = i2c_transfer(client->adapter, msg, num_msg);
-	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_END(lwis_dev, "i2c_read",
 				 msg[0].len + msg[1].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
@@ -64,19 +59,14 @@ static int perform_write_transfer(struct i2c_client *client, struct i2c_msg *msg
 {
 	int ret = 0;
 	u8 *buf = msg->buf;
-
 	const int num_msg = 1;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
-
-	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_write_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, buf, offset_size_bytes);
 	lwis_value_to_be_buf(value, buf + offset_size_bytes, value_size_bytes);
-	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, "i2c_write",
 				   msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	ret = i2c_transfer(client->adapter, msg, num_msg);
-	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_END(lwis_dev, "i2c_write",
 				 msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
@@ -88,20 +78,15 @@ static int perform_write_batch_transfer(struct i2c_client *client, struct i2c_ms
 {
 	int ret = 0;
 	u8 *buf = msg->buf;
-
 	const int num_msg = 1;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
-
-	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_write_batch_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, buf, offset_size_bytes);
 	memcpy(buf + offset_size_bytes, value_buf, value_size_bytes);
 
-	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_BEGIN(lwis_dev, "i2c_write_batch",
 				   msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	ret = i2c_transfer(client->adapter, msg, num_msg);
-	LWIS_ATRACE_FUNC_INT_END(lwis_dev, trace_name,
+	LWIS_ATRACE_FUNC_INT_END(lwis_dev, "i2c_write_batch",
 				 msg[0].len + num_msg * I2C_TARGET_ADDR_BYTES);
 	return (ret == num_msg) ? 0 : (ret < 0 ? ret : -EIO);
 }
@@ -119,12 +104,18 @@ int lwis_i2c_set_state(struct lwis_i2c_device *i2c, const char *state_str)
 	if (!i2c->set_master_pinctrl_state)
 		return 0;
 
-	state = pinctrl_lookup_state(i2c->state_pinctrl, state_str);
-	if (IS_ERR_OR_NULL(state)) {
-		long err = state ? PTR_ERR(state) : -ENODEV;
+	if (i2c->on_state && !strcmp(state_str, "on_i2c")) {
+		state = i2c->on_state;
+	} else if (i2c->off_state && !strcmp(state_str, "off_i2c")) {
+		state = i2c->off_state;
+	} else {
+		state = pinctrl_lookup_state(i2c->state_pinctrl, state_str);
+		if (IS_ERR_OR_NULL(state)) {
+			long err = state ? PTR_ERR(state) : -ENODEV;
 
-		dev_err(i2c->base_dev.dev, "State %s not found (%ld)\n", state_str, err);
-		return err;
+			dev_err(i2c->base_dev.dev, "State %s not found (%ld)\n", state_str, err);
+			return err;
+		}
 	}
 
 	ret = pinctrl_select_state(i2c->state_pinctrl, state);

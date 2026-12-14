@@ -97,9 +97,9 @@ static int lwis_i2c_device_disable(struct lwis_device *lwis_dev)
 	i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
 
 	if (IS_ERR_OR_NULL(i2c_dev->state_pinctrl) || !i2c_dev->group_i2c_lock) {
-		dev_err(lwis_dev->dev, "i2c state_pinctrl is invalid (%ld)\n",
-			PTR_ERR(i2c_dev->state_pinctrl));
-		i2c_dev->state_pinctrl = NULL;
+		dev_err(lwis_dev->dev, "i2c pinctrl or lock state is invalid\n");
+		if (IS_ERR(i2c_dev->state_pinctrl))
+			i2c_dev->state_pinctrl = NULL;
 		return -EINVAL;
 	}
 
@@ -260,11 +260,15 @@ static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
 		return ret;
 	}
 
-	/* Verify that on_i2c or off_i2c strings are present */
-	i2c_dev->set_master_pinctrl_state = true;
-	if (IS_ERR_OR_NULL(pinctrl_lookup_state(pinctrl, I2C_OFF_STRING)) ||
-	    IS_ERR_OR_NULL(pinctrl_lookup_state(pinctrl, I2C_ON_STRING))) {
+	/* Cache on_i2c and off_i2c pinctrl states once during probe. */
+	i2c_dev->off_state = pinctrl_lookup_state(pinctrl, I2C_OFF_STRING);
+	i2c_dev->on_state = pinctrl_lookup_state(pinctrl, I2C_ON_STRING);
+	if (IS_ERR_OR_NULL(i2c_dev->off_state) || IS_ERR_OR_NULL(i2c_dev->on_state)) {
+		i2c_dev->off_state = NULL;
+		i2c_dev->on_state = NULL;
 		i2c_dev->set_master_pinctrl_state = false;
+	} else {
+		i2c_dev->set_master_pinctrl_state = true;
 	}
 	i2c_dev->state_pinctrl = pinctrl;
 
