@@ -132,7 +132,7 @@ static void enable_partition(struct slc_data *data, struct slc_partition *pt)
 		return;
 
 	(void)pt_client_enable(data->pt_handle, pt->index);
-	pt->enabled = true;
+	WRITE_ONCE(pt->enabled, true);
 
 	dev_dbg(data->dev, "enabled partition %d", pt->index);
 }
@@ -150,7 +150,7 @@ static void disable_partition(struct slc_data *data, struct slc_partition *pt)
 		return;
 
 	pt_client_disable_no_free(data->pt_handle, pt->index);
-	pt->enabled = false;
+	WRITE_ONCE(pt->enabled, false);
 
 	dev_dbg(data->dev, "disabled partition %d", pt->index);
 }
@@ -174,6 +174,9 @@ static void sync_partition_state(struct slc_data *data, struct slc_partition *pt
 
 	if (req != pt->active_req) {
 		pt->active_req = req;
+		if (req && READ_ONCE(pt->enabled) &&
+		    cancel_delayed_work(&data->disable_work))
+			return;
 		queue_state_worker(data, req ? 0 : PARTITION_DISABLE_HYSTERESIS);
 	}
 }
