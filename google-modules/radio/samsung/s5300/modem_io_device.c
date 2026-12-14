@@ -512,14 +512,28 @@ static int rx_demux(struct link_device *ld, struct sk_buff *skb)
 	}
 }
 
+static inline void iod_refresh_wakelock(struct io_device *iod)
+{
+	unsigned long timeout = iod->waketime ?: msecs_to_jiffies(200);
+	unsigned long now = jiffies;
+	unsigned long refresh = max_t(unsigned long, 1UL, timeout >> 2);
+
+	if (likely(cpif_wake_lock_active(iod->ws) &&
+		   time_before(now, READ_ONCE(iod->last_wl_jiffies) + refresh)))
+		return;
+
+	WRITE_ONCE(iod->last_wl_jiffies, now);
+	cpif_perf_cnt_inc(CPIF_CNT_RX_WAKELOCK);
+	cpif_wake_lock_timeout(iod->ws, timeout);
+}
+
 static int io_dev_recv_skb_single_from_link_dev(struct io_device *iod,
 						struct link_device *ld,
 						struct sk_buff *skb)
 {
 	int err;
 
-	cpif_perf_cnt_inc(CPIF_CNT_RX_WAKELOCK);
-	cpif_wake_lock_timeout(iod->ws, iod->waketime ?: msecs_to_jiffies(200));
+	iod_refresh_wakelock(iod);
 
 	if (skbpriv(skb)->lnk_hdr && ld->aligned) {
 		/* Cut off the padding in the current SIPC5 frame */
@@ -551,8 +565,7 @@ static int io_dev_recv_net_skb_from_link_dev(struct io_device *iod,
 		return -ENODEV;
 	}
 
-	cpif_perf_cnt_inc(CPIF_CNT_RX_WAKELOCK);
-	cpif_wake_lock_timeout(iod->ws, iod->waketime ?: msecs_to_jiffies(200));
+	iod_refresh_wakelock(iod);
 
 	return rx_multi_pdp(skb);
 }

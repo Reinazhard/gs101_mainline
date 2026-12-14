@@ -385,6 +385,7 @@ struct io_device {
 
 	struct wakeup_source *ws;
 	long waketime;
+	unsigned long last_wl_jiffies;
 
 	/* DO NOT use __current_link directly
 	 * you MUST use skbpriv(skb)->ld in mc, link, etc..
