@@ -214,8 +214,6 @@ void kbase_event_cleanup(struct kbase_context *kctx)
 
 	KBASE_DEBUG_ASSERT(kctx);
 
-	kthread_flush_worker(&kctx->kbdev->event_worker);
-
 	/* We use kbase_event_dequeue to remove the remaining events as that
 	 * deals with all the cleanup needed for the atoms.
 	 *
