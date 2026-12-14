@@ -1207,14 +1207,15 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 #endif
 			{
 				count = circ_get_usage(q->q_info->num_desc,
-					q->done_ptr, q->q_info->fore_ptr);
+						       q->done_ptr, q->q_info->fore_ptr);
 				if (count == 0)
 					break;
 
 				q->update_fore_ptr(q, count);
 				need_irq = true;
+				if (!circ_empty(READ_ONCE(q->done_ptr), q->q_info->fore_ptr))
+					need_schedule = true;
 			}
-			need_schedule = true;
 		} while (0);
 	}
 
