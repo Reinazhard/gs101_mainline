@@ -1669,6 +1669,20 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 	unsigned long flags;
 	u64 perf_ts;
 
+	if (!force_off) {
+		if (!READ_ONCE(mc->pcie_powered_on) ||
+		    check_mem_link_tx_pending(mld) ||
+		    mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true) == 1)
+			return 0;
+
+		/*
+		 * Allow CP time to consume any in-flight TX RP update without
+		 * holding pcie_onoff_lock/pcie_check_lock across the 30 ms
+		 * wait, so concurrent poweron requests are not stalled.
+		 */
+		msleep(30);
+	}
+
 	mutex_lock(&mc->pcie_onoff_lock);
 	mutex_lock(&mc->pcie_check_lock);
 	perf_ts = cpif_perf_ts();
@@ -1680,17 +1694,16 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 		goto exit;
 	}
 
-	/* CP reads Tx RP (or tail) after CP2AP_WAKEUP = 1.
-	 * skip pci power off if CP2AP_WAKEUP = 1 or Tx pending.
+	/*
+	 * Re-verify under lock after synchronizing with any in-flight TX
+	 * doorbell; skip poweroff if CP woke up or new TX arrived during wait.
 	 */
 	if (!force_off) {
 		spin_lock_irqsave(&mc->pcie_tx_lock, flags);
 		/* wait Tx done if it is running */
 		spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
-		cpif_perf_cnt_inc(CPIF_CNT_POFF_SLEEP30);
-		msleep(30);
 		if (check_mem_link_tx_pending(mld) ||
-			mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true) == 1) {
+		    mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true) == 1) {
 			mif_info("Skip pci power off: condition not met\n");
 			goto exit;
 		}
