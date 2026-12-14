@@ -21,7 +21,6 @@ config SEC_MODEM_S5000AP
 config SEC_MODEM_S5100
 	tristate "Exynos S51xx"
 	select LINK_DEVICE_PCIE
-	select CPIF_PAGE_RECYCLING
 	default n
 
 menu "Configuration Description"
@@ -162,6 +161,7 @@ config CP_WRESET_WA
 
 config EXYNOS_DIT
 	tristate "Enable DIT"
+	select CPIF_PAGE_RECYCLING
 	default n
 	help
 	  Enable DIT (Direct Internet Packet Transfer)
