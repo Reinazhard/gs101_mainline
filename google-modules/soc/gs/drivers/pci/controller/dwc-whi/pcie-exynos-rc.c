@@ -4341,18 +4341,17 @@ static void exynos_pcie_rc_send_pme_turn_off(struct exynos_pcie *exynos_pcie)
 		if ((exynos_elbi_read(exynos_pcie, PCIE_IRQ0) & IRQ_RADM_PM_TO_ACK)) {
 			dev_dbg(dev, "ack message is ok\n");
 			logbuffer_log(exynos_pcie->log, "ack message is ok");
-			udelay(10);
+			usleep_range(10, 20);
 
 			break;
 		}
 
-		udelay(10);
+		usleep_range(10, 20);
 		count++;
 	}
 	if (count >= MAX_L2_TIMEOUT)
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 			       "cannot receive ack message from EP");
-	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_PME_UDELAY_ITERS, count);
 
 	exynos_elbi_write(exynos_pcie, 0x0, XMIT_PME_TURNOFF);
 	logbuffer_log(exynos_pcie->log, "Xmit OFF sent");
@@ -4370,11 +4369,10 @@ static void exynos_pcie_rc_send_pme_turn_off(struct exynos_pcie *exynos_pcie)
 
 			break;
 		}
-		udelay(10);
+		usleep_range(10, 20);
 		count++;
 	} while (count < MAX_L2_TIMEOUT);
 
-	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_PME_UDELAY_ITERS, count);
 	if (count >= MAX_L2_TIMEOUT)
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 			       "cannot receive L23_READY DLLP packet(0x%x)", val);
@@ -4959,6 +4957,15 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		spin_lock_irqsave(&exynos_pcie->conf_lock, flags);
 		conf_ts = pcie_perf_ts();
 		exynos_pcie->state = STATE_LINK_DOWN;
+		pcie_perf_lat_add(ch_num, PCIE_LAT_POFF_CONF, conf_ts);
+		spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
+
+		/*
+		 * state is now STATE_LINK_DOWN (rejecting concurrent config
+		 * and L1SS callers) and power_onoff_lock serializes link
+		 * transitions, so PME turn-off and PHY shutdown run without
+		 * holding conf_lock with IRQs disabled.
+		 */
 		exynos_pcie_rc_send_pme_turn_off(exynos_pcie);
 		power_stats_update_down(exynos_pcie);
 		link_duration_update(exynos_pcie, LINK_DURATION_DOWN);
@@ -4981,7 +4988,7 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		/* LTSSM disable */
 		exynos_elbi_write(exynos_pcie, PCIE_ELBI_LTSSM_DISABLE, PCIE_APP_LTSSM_ENABLE);
 
-		spin_lock(&exynos_pcie->reg_lock);
+		spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
 		/* force SOFT_PWR_RESET */
 		val = exynos_elbi_read(exynos_pcie, PCIE_SOFT_RESET);
 		val &= ~SOFT_PWR_RESET;
@@ -4989,14 +4996,11 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		udelay(20);
 		val |= SOFT_PWR_RESET;
 		exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
-		spin_unlock(&exynos_pcie->reg_lock);
+		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
 
 		/* phy all power down */
 		if (exynos_pcie->phy_ops.phy_all_pwrdn)
 			exynos_pcie->phy_ops.phy_all_pwrdn(exynos_pcie, exynos_pcie->ch_num);
-
-		pcie_perf_lat_add(ch_num, PCIE_LAT_POFF_CONF, conf_ts);
-		spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
 
 		exynos_pcie_rc_phy_clock_enable(pp, PCIE_DISABLE_CLOCK);
 		exynos_pcie_rc_clock_enable(pp, PCIE_DISABLE_CLOCK);
