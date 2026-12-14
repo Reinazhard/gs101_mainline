@@ -2536,7 +2536,6 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	int ps_rcvd = 0;
 	int ret = 0;
 	int total_budget = budget;
-	u32 qlen = 0;
 	u64 perf_ts = cpif_perf_ts();
 
 	cpif_perf_cnt_inc(CPIF_CNT_NAPI_POLL);
@@ -2570,28 +2569,27 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	if (ret)
 #endif
 	{ /* if an irq is raised, take care of commands */
-		ret = shmem_enqueue_snapshot(mld);
-		if (ret != -ENOMSG && ret != 0)
-			goto dummy_poll_complete;
+		if (likely(cp_online(mc))) {
+			u16 intr = mld->recv_cp2ap_irq ? mld->recv_cp2ap_irq(mld) : 0;
 
-		qlen = mld->msb_rxq.qlen;
-
-		if (unlikely(!cp_online(mc))) { /* for boot and dump sequences */
-			queue_delayed_work(ld->rx_wq, &mld->bootdump_rx_dwork, 0);
-			goto dummy_poll_complete;
-		}
-
-		while (qlen-- > 0) {
-			struct mst_buff *msb;
-			u16 intr;
-
-			msb = msb_dequeue(&mld->msb_rxq);
-			if (!msb)
-				break;
-			intr = msb->snapshot.int2ap;
-			if (cmd_valid(intr))
+			if (unlikely(!rx_possible(mc))) {
+				mif_err("%s: ERR! %s.state == %s\n", ld->name, mc->name,
+					mc_state(mc));
+				goto poll_complete;
+			}
+			if (unlikely(!int_valid(intr))) {
+				mif_err("%s: ERR! invalid intr 0x%X\n", ld->name, intr);
+				goto poll_complete;
+			}
+			if (unlikely(cmd_valid(intr)))
 				mld->cmd_handler(mld, int2cmd(intr));
-			msb_free(msb);
+		} else {
+			ret = shmem_enqueue_snapshot(mld);
+			if (ret != -ENOMSG && ret != 0)
+				goto poll_complete;
+
+			queue_delayed_work(ld->rx_wq, &mld->bootdump_rx_dwork, 0);
+			goto poll_complete;
 		}
 	}
 
@@ -2611,12 +2609,14 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	} else
 #endif
 	{ /* legacy buffer */
-		ret = legacy_link_rx_func_napi(mld, budget, &ps_rcvd);
-		if ((ret == -EBUSY) || (ret == -ENOMEM))
-			goto keep_poll;
-		budget -= ps_rcvd;
-		total_ps_rcvd += ps_rcvd;
-		ps_rcvd = 0;
+		if (budget > 0) {
+			ret = legacy_link_rx_func_napi(mld, budget, &ps_rcvd);
+			if ((ret == -EBUSY) || (ret == -ENOMEM))
+				goto keep_poll;
+			budget -= ps_rcvd;
+			total_ps_rcvd += ps_rcvd;
+			ps_rcvd = 0;
+		}
 	}
 
 #if IS_ENABLED(CONFIG_CPIF_TP_MONITOR)
@@ -2624,6 +2624,7 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 		tpmon_start();
 #endif
 
+poll_complete:
 	if (total_ps_rcvd < total_budget) {
 		if (napi_complete_done(napi, total_ps_rcvd))
 			ld->enable_rx_int(ld);
@@ -2635,12 +2636,14 @@ keep_poll:
 	cpif_perf_lat_add(CPIF_LAT_NAPI, perf_ts);
 	return total_budget;
 
+#if IS_ENABLED(CONFIG_MCU_IPC) || IS_ENABLED(CONFIG_LINK_DEVICE_WITH_SBD_ARCH)
 dummy_poll_complete:
 	napi_complete(napi);
 	ld->enable_rx_int(ld);
 
 	cpif_perf_lat_add(CPIF_LAT_NAPI, perf_ts);
 	return 0;
+#endif
 }
 
 static void sync_net_dev(struct link_device *ld)
