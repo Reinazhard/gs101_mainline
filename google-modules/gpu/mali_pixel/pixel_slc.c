@@ -40,7 +40,11 @@
 #define PBHA_BIT_MASK (0xf)
 
 #define PARTITION_DISABLE_HYSTERESIS (msecs_to_jiffies(100))
+#ifdef PIXEL_GPU_SLC_ACPM_SIGNAL
 #define PARTITION_ENABLE_THRESHOLD   (7)
+#else
+#define PARTITION_ENABLE_THRESHOLD   (1)
+#endif
 
 
 /**

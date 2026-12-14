@@ -116,6 +116,9 @@ static void gpu_slc_liveness_update(struct kbase_context* kctx,
 	old_demand = atomic64_xchg(&kctx_pd->slc_demand, new_demand);
 	atomic64_add(new_demand - old_demand, &pc->slc_demand);
 	pixel_gpu_perf_inc(GPU_PERF_CNT_SLC_LIVENESS);
+#ifndef PIXEL_GPU_SLC_ACPM_SIGNAL
+	gpu_slc_tick_tock(kbdev);
+#endif
 }
 
 /**
