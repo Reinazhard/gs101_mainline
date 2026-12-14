@@ -605,8 +605,11 @@ static void jd_mark_simple_gfx_frame_atoms(struct kbase_jd_atom *katom)
 			(BASE_JD_REQ_CS | BASE_JD_REQ_T))
 			continue;
 
-		/* And doesn't have any other dependencies */
+		/* And doesn't have any other dependencies or consumers */
 		if (dep_b->dep[0].atom || dep_b->dep[1].atom)
+			continue;
+		if (!list_is_singular(&dep_b->dep_head[i]) ||
+		    !list_empty(&dep_b->dep_head[1 - i]))
 			continue;
 
 		/* At this point, we have found a simple frame */

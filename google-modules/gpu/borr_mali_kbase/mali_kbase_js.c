@@ -2987,6 +2987,25 @@ done:
 	return ret;
 }
 
+static void kbase_js_requeue_deferred(struct kbase_device *kbdev,
+				      unsigned int js,
+				      struct list_head *deferred_ctxs,
+				      bool *timer_sync)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	while (!list_empty(deferred_ctxs)) {
+		struct kbase_context *dctx = list_first_entry(
+			deferred_ctxs, struct kbase_context,
+			jctx.sched_info.ctx.ctx_list_entry[js]);
+
+		*timer_sync |= kbase_js_ctx_list_add_pullable_head_nolock(
+			kbdev, dctx, js);
+	}
+	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+}
+
 void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 {
 	struct kbasep_js_device_data *js_devdata;
@@ -3014,7 +3033,9 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 	}
 
 	while (js_mask) {
-		struct kbase_context *first_deferred_ctx = NULL;
+		LIST_HEAD(deferred_ctxs);
+		bool has_deferred = false;
+
 		js = (unsigned int)ffs((int)js_mask) - 1;
 
 		while (1) {
@@ -3023,21 +3044,6 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 			bool context_idle = false;
 
 			kctx = kbase_js_ctx_list_pop_head(kbdev, js);
-
-			if (first_deferred_ctx && kctx == first_deferred_ctx) {
-				if (!kbase_pm_is_active(kbdev)) {
-					rt_mutex_lock(&kctx->jctx.sched_info.ctx.jsctx_mutex);
-					if (kbase_js_ctx_list_add_pullable_head(
-						kctx->kbdev, kctx, js))
-						kbase_js_sync_timers(kbdev);
-					rt_mutex_unlock(&kctx->jctx.sched_info.ctx.jsctx_mutex);
-					/* Stop looking for new pullable work for this slot */
-					kctx = NULL;
-				} else {
-					/* The GPU is powered on now, give this ctx another try */
-					first_deferred_ctx = NULL;
-				}
-			}
 
 			if (!kctx) {
 				js_mask &= ~(1UL << js);
@@ -3052,20 +3058,14 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 					js);
 
 				if (kbase_js_defer_activate_for_slot(kctx, js)) {
-					bool ctx_count_changed;
 					dev_dbg(kbdev->dev,
 						"Deferring activation of kctx %pK for JS%d\n",
 						(void *)kctx, js);
-					rt_mutex_lock(&kctx->jctx.sched_info.ctx.jsctx_mutex);
 					spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
-					ctx_count_changed = kbase_js_ctx_list_add_pullable_nolock(
-							kctx->kbdev, kctx, js);
+					list_add_tail(&kctx->jctx.sched_info.ctx.ctx_list_entry[js],
+						      &deferred_ctxs);
 					spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
-					rt_mutex_unlock(&kctx->jctx.sched_info.ctx.jsctx_mutex);
-					if (ctx_count_changed)
-						kbase_js_sync_timers(kbdev);
-					if (!first_deferred_ctx)
-						first_deferred_ctx = kctx;
+					has_deferred = true;
 					continue;
 				}
 
@@ -3082,6 +3082,11 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 						kbase_js_sync_timers(kbdev);
 					rt_mutex_unlock(
 					&kctx->jctx.sched_info.ctx.jsctx_mutex);
+					if (has_deferred)
+						kbase_js_requeue_deferred(kbdev, js, &deferred_ctxs,
+									  &timer_sync);
+					if (timer_sync)
+						kbase_js_sync_timers(kbdev);
 					rt_mutex_unlock(&js_devdata->queue_mutex);
 					up(&js_devdata->schedule_sem);
 					KBASE_TLSTREAM_TL_JS_SCHED_END(kbdev, 0);
@@ -3091,6 +3096,11 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 					"Activated kctx %pK for JS%d\n",
 					(void *)kctx, js);
 				kbase_ctx_flag_set(kctx, KCTX_ACTIVE);
+				if (has_deferred) {
+					kbase_js_requeue_deferred(kbdev, js, &deferred_ctxs,
+								  &timer_sync);
+					has_deferred = false;
+				}
 			}
 
 			if (!kbase_js_use_ctx(kbdev, kctx, js)) {
@@ -3190,6 +3200,8 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 			spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 			rt_mutex_unlock(&kctx->jctx.sched_info.ctx.jsctx_mutex);
 		}
+		if (has_deferred)
+			kbase_js_requeue_deferred(kbdev, js, &deferred_ctxs, &timer_sync);
 	}
 
 	if (timer_sync)
