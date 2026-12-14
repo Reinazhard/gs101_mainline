@@ -1388,9 +1388,11 @@ void kbase_gpu_complete_hw(struct kbase_device *kbdev, unsigned int js, u32 comp
 		kbase_jm_try_kick(kbdev, 1UL << katom->slot_nr);
 	}
 
-	/* For partial shader core off L2 cache flush */
-	pixel_gpu_perf_inc(GPU_PERF_CNT_PM_UPD_IRQ);
-	kbase_pm_update_state(kbdev);
+	/* Only transition PM state on atom completion when waiting for GPU idle */
+	if (unlikely(kbdev->pm.backend.shaders_state == KBASE_SHADERS_WAIT_GPU_IDLE)) {
+		pixel_gpu_perf_inc(GPU_PERF_CNT_PM_UPD_IRQ);
+		kbase_pm_update_state(kbdev);
+	}
 
 	/* Job completion may have unblocked other atoms. Try to update all job
 	 * slots
