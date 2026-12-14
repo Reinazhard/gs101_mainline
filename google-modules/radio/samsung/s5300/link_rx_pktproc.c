@@ -2077,12 +2077,14 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
 
 			q->desc_size = sizeof(struct pktproc_desc_sktbuf) * q->num_desc;
 
-			alloc_size = sizeof(dma_addr_t) * q->num_desc;
-			q->dma_addr = kzalloc(alloc_size, GFP_KERNEL);
-			if (!q->dma_addr) {
-				mif_err("kzalloc() dma_addr failed\n");
-				ret = -ENOMEM;
-				goto create_error;
+			if (ppa->buff_rgn_cached && !ppa->use_hw_iocc) {
+				alloc_size = sizeof(dma_addr_t) * q->num_desc;
+				q->dma_addr = kzalloc(alloc_size, GFP_KERNEL);
+				if (!q->dma_addr) {
+					mif_err("kzalloc() dma_addr failed\n");
+					ret = -ENOMEM;
+					goto create_error;
+				}
 			}
 
 			if (ppa->use_netrx_mng) {
