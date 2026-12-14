@@ -3854,12 +3854,7 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 		/* Re-enable the counters */
 		kbase_reg_write32(kbdev, GPU_CONTROL_ENUM(GPU_COMMAND),
 				  GPU_COMMAND_CYCLE_COUNT_START);
-
-		kbase_pm_disable_interrupts(kbdev);
 	}
-
-	if (flags & PM_ENABLE_IRQS)
-		kbase_pm_enable_interrupts(kbdev);
 
 exit:
 #if !MALI_USE_CSF
