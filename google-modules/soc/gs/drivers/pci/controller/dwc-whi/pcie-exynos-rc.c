@@ -5315,9 +5315,12 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 				 *	PCIE_L1_SUB_VAL);
 				 */
 
-				/* [RC] set LTR_EN */
+				/* [RC] set LTR_EN (preserve CPL timeout bits) */
+				exynos_pcie_rc_rd_own_conf(pp, exp_cap_off + PCI_EXP_DEVCTL2,
+							   4, &val);
+				val |= PCI_EXP_DEVCTL2_LTR_EN;
 				exynos_pcie_rc_wr_own_conf(pp, exp_cap_off + PCI_EXP_DEVCTL2,
-							   4, PCI_EXP_DEVCTL2_LTR_EN);
+							   4, val);
 
 				/* [EP] set LTR_EN (reg_addr = 0x98) */
 				exynos_pcie_rc_rd_other_conf(pp, ep_pci_bus, 0,
