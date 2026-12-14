@@ -142,6 +142,8 @@ int lwis_add_completion_fences_to_transaction(struct lwis_client *client,
  */
 void lwis_fences_pending_signal_emit(struct lwis_device *lwis_device,
 				     struct list_head *pending_fences);
+void lwis_fences_pending_signal_defer(struct list_head *pending_fences);
+void lwis_fences_flush_deferred_signal(void);
 
 /*
  *  lwis_pending_fences_move_all: Move all lwis_fence_pending_signal from the transaction to pending_fences.

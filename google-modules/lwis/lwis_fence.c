@@ -11,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/anon_inodes.h>
 #include <linux/file.h>
+#include <linux/irq_work.h>
 #include <linux/mm.h>
 #include <linux/poll.h>
 #include <linux/dma-fence.h>
@@ -71,14 +72,18 @@ static ssize_t lwis_fence_read_status_legacy(struct file *fp, char __user *user_
 	len = min_t(size_t, len, sizeof(status) - *offset);
 
 	if (WARN_ON(!lwis_fence->legacy_lwis_fence)) {
-		dev_err(lwis_fence->lwis_top_dev->dev,
-			"Not using legacy fence. This must be a bug.");
+		if (lwis_fence->lwis_top_dev)
+			dev_err(lwis_fence->lwis_top_dev->dev,
+				"Not using legacy fence. This must be a bug.");
+		else
+			pr_err("Not using legacy fence. This must be a bug.\n");
 		return -EBADFD;
 	}
 	status = dma_to_lwis_fence_status(dma_fence_get_status(&lwis_fence->dma_fence));
 	if (copy_to_user((void __user *)user_buffer, (const char *)&status + *offset, len))
 		return -EFAULT;
 
+	*offset += len;
 	return len;
 }
 
@@ -112,21 +117,24 @@ static ssize_t lwis_fence_write_status(struct file *fp, const char __user *user_
 		return -EFAULT;
 
 	if (len != sizeof(status)) {
-		dev_err(lwis_fence->lwis_top_dev->dev,
-			"Signal lwis_fence %p with incorrect buffer length\n", lwis_fence);
+		if (lwis_fence->lwis_top_dev)
+			dev_err(lwis_fence->lwis_top_dev->dev,
+				"Signal lwis_fence %p with incorrect buffer length\n", lwis_fence);
 		return -EINVAL;
 	}
 
 	if (copy_from_user(&status, (void __user *)user_buffer, len)) {
-		dev_err(lwis_fence->lwis_top_dev->dev,
-			"Failed to copy all the status from user space\n");
+		if (lwis_fence->lwis_top_dev)
+			dev_err(lwis_fence->lwis_top_dev->dev,
+				"Failed to copy all the status from user space\n");
 		return -EFAULT;
 	}
 
 	if (lwis_fence->legacy_lwis_fence) {
 		if (status == LWIS_FENCE_V0_STATUS_NOT_SIGNALED) {
-			dev_err(lwis_fence->lwis_top_dev->dev,
-				"Cannot signal lwis_fence with 'not signaled' status.");
+			if (lwis_fence->lwis_top_dev)
+				dev_err(lwis_fence->lwis_top_dev->dev,
+					"Cannot signal lwis_fence with 'not signaled' status.");
 			return -EINVAL;
 		}
 		errno = lwis_status_to_errno(status);
@@ -135,9 +143,10 @@ static ssize_t lwis_fence_write_status(struct file *fp, const char __user *user_
 	}
 
 	if (errno > 0 || errno < -MAX_ERRNO) {
-		dev_err(lwis_fence->lwis_top_dev->dev,
-			"Wrong errno=%d value. lwis_fence must be signaled with errno values.",
-			errno);
+		if (lwis_fence->lwis_top_dev)
+			dev_err(lwis_fence->lwis_top_dev->dev,
+				"Wrong errno=%d value. lwis_fence must be signaled with errno values.",
+				errno);
 		return -EINVAL;
 	}
 
@@ -240,14 +249,12 @@ static struct dma_fence_ops lwis_fence_dma_fence_ops = {
 	.release = lwis_dma_fence_release,
 };
 
-static atomic64_t dma_fence_sequence = ATOMIC64_INIT(0);
-
 static struct lwis_fence *fence_create(struct lwis_device *lwis_dev)
 {
 	struct lwis_fence *new_fence;
 
 	/* Allocate a new instance of lwis_fence struct */
-	new_fence = kzalloc(sizeof(struct lwis_fence), GFP_KERNEL);
+	new_fence = kzalloc_obj(*new_fence);
 	if (!new_fence)
 		return ERR_PTR(-ENOMEM);
 
@@ -255,9 +262,9 @@ static struct lwis_fence *fence_create(struct lwis_device *lwis_dev)
 	init_waitqueue_head(&new_fence->status_wait_queue);
 	new_fence->lwis_top_dev = lwis_dev->top_dev;
 
-	/* Init DMA fence */
+	/* Init DMA fence; each fence owns a unique context so seqno 1 suffices. */
 	dma_fence_init64(&new_fence->dma_fence, &lwis_fence_dma_fence_ops, &new_fence->lock,
-			 dma_fence_context_alloc(1), atomic64_inc_return(&dma_fence_sequence));
+			 dma_fence_context_alloc(1), 1);
 
 	return new_fence;
 }
@@ -429,8 +436,6 @@ int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
 	struct lwis_device *lwis_dev;
 	int i, ret;
 
-	memset(prep, 0, sizeof(*prep));
-
 	if (!transaction || !client)
 		return -EINVAL;
 
@@ -441,10 +446,11 @@ int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
 	if (ret)
 		return ret;
 
-	if (!lwis_triggered_by_condition(transaction)) {
-		lwis_perf_inc(LWIS_PERF_CNT_FENCE_COND_MEMSET);
+	if (!lwis_triggered_by_condition(transaction))
 		return 0;
-	}
+
+	lwis_perf_inc(LWIS_PERF_CNT_FENCE_COND_MEMSET);
+	memset(prep, 0, sizeof(*prep));
 
 	if (info->trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
 		dev_err(lwis_dev->dev,
@@ -780,6 +786,63 @@ int lwis_add_completion_fences_to_transaction(struct lwis_client *client,
 	}
 
 	return 0;
+}
+
+static LIST_HEAD(deferred_fence_signal_list);
+static DEFINE_SPINLOCK(deferred_fence_signal_lock);
+
+static void deferred_fence_signal_work_fn(struct irq_work *work)
+{
+	struct lwis_fence_pending_signal *pending_fence, *tmp;
+	LIST_HEAD(local);
+	unsigned long flags;
+	int ret;
+
+	for (;;) {
+		spin_lock_irqsave(&deferred_fence_signal_lock, flags);
+		if (list_empty(&deferred_fence_signal_list)) {
+			spin_unlock_irqrestore(&deferred_fence_signal_lock, flags);
+			break;
+		}
+		list_splice_init(&deferred_fence_signal_list, &local);
+		spin_unlock_irqrestore(&deferred_fence_signal_lock, flags);
+
+		list_for_each_entry_safe(pending_fence, tmp, &local, node) {
+			list_del(&pending_fence->node);
+			ret = lwis_dma_fence_signal_with_status(pending_fence->fence,
+								pending_fence->pending_status);
+			if (ret)
+				pr_err("Failed signaling deferred fence %p (%d)\n",
+				       pending_fence->fence, ret);
+			dma_fence_put(pending_fence->fence);
+			kfree(pending_fence);
+		}
+	}
+}
+
+static DEFINE_IRQ_WORK(deferred_fence_signal_irq_work, deferred_fence_signal_work_fn);
+
+/*
+ * Defer signaling completion fences to irq_work when called from inside a
+ * trigger fence's dma_fence_signal_locked() callback, where trigger->lock is
+ * held and signaling another fence directly risks recursive lock deadlock.
+ */
+void lwis_fences_pending_signal_defer(struct list_head *pending_fences)
+{
+	unsigned long flags;
+
+	if (list_empty(pending_fences))
+		return;
+
+	spin_lock_irqsave(&deferred_fence_signal_lock, flags);
+	list_splice_tail_init(pending_fences, &deferred_fence_signal_list);
+	spin_unlock_irqrestore(&deferred_fence_signal_lock, flags);
+	irq_work_queue(&deferred_fence_signal_irq_work);
+}
+
+void lwis_fences_flush_deferred_signal(void)
+{
+	irq_work_sync(&deferred_fence_signal_irq_work);
 }
 
 void lwis_fences_pending_signal_emit(struct lwis_device *lwis_device,

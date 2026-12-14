@@ -259,6 +259,7 @@ void lwis_io_bundle_free(struct lwis_io_bundle *bundle)
 
 void lwis_transaction_flush_deferred_free(void)
 {
+	lwis_fences_flush_deferred_signal();
 	irq_work_sync(&deferred_fence_release_irq_work);
 	flush_work(&deferred_tx_free_work);
 }
@@ -1715,7 +1716,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 		lwis_queue_device_worker(client);
 
 	lwis_pending_events_emit(client->lwis_dev, &pending_events);
-	lwis_fences_pending_signal_emit(client->lwis_dev, &pending_fences);
+	lwis_fences_pending_signal_defer(&pending_fences);
 }
 
 /*
