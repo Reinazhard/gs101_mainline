@@ -260,7 +260,8 @@ void kbase_sync_fence_in_remove(struct kbase_jd_atom *katom)
 {
 	lockdep_assert_held(&katom->kctx->jctx.lock);
 
-	if (katom->dma_fence.fence_cb_added) {
+	if (katom->dma_fence.fence_cb_added &&
+	    !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &katom->dma_fence.fence_in->flags)) {
 		bool removed = dma_fence_remove_callback(katom->dma_fence.fence_in,
 							 &katom->dma_fence.fence_cb);
 
