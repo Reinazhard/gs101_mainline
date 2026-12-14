@@ -19,6 +19,7 @@ struct slc_partition {
 	int id;
 	size_t size_kb;
 	int fd;
+	struct file *owner_file;
 	ptid_t partition_id;
 	struct pt_handle *partition_handle;
 	struct lwis_slc_device *slc_dev;
