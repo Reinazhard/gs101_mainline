@@ -11,6 +11,14 @@
 #include "lwis_device.h"
 
 #define SCRATCH_MEMORY_SIZE 16
+#define LWIS_TOP_EVENT_RING_SIZE 256
+#define LWIS_TOP_EVENT_RING_MASK (LWIS_TOP_EVENT_RING_SIZE - 1)
+
+struct lwis_top_ring_event {
+	int64_t trigger_event_id;
+	int64_t trigger_event_count;
+	int64_t trigger_event_timestamp;
+};
 
 /*
  * struct lwis_event_subscribe_operations
@@ -45,9 +53,11 @@ struct lwis_top_device {
 	/* Hash table of event subscribers keyed by trigger event id */
 	DECLARE_HASHTABLE(event_subscribers, EVENT_HASH_BITS);
 
-	/* Subscription work */
+	/* Subscription work and fixed-size ring buffer (guarded by base_dev.lock) */
 	struct kthread_work subscribe_work;
-	struct list_head emitted_event_list_work;
+	struct lwis_top_ring_event event_ring[LWIS_TOP_EVENT_RING_SIZE];
+	u32 event_ring_head;
+	u32 event_ring_tail;
 
 	/* Subscription thread */
 	struct kthread_worker subscribe_worker;
