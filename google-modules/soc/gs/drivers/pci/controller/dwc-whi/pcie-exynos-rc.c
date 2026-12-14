@@ -1562,17 +1562,15 @@ static int check_exynos_pcie_reg_status(struct exynos_pcie *exynos_pcie,
 	u32 value = 0;
 	ktime_t timestamp = ktime_get();
 
-	for (i = 0; i < 10000; i++) {
-		udelay(1);
+	for (i = 0; i < 200; i++) {
 		value = readl(base + offset);
 
 		status = (value & mask) == mask_value;
 		if (status)
 			break;
+		usleep_range(50, 100);
 	}
 	*cnt = i;
-	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_EST_UDELAY_ITERS,
-			  i + (status ? 1 : 0));
 
 	timestamp = ktime_sub(ktime_get(), timestamp);
 	dev_dbg(exynos_pcie->pci->dev, "elapsed time: %lld uS\n", ktime_to_us(timestamp));
@@ -4425,8 +4423,7 @@ retry:
 	val = exynos_elbi_read(exynos_pcie, PCIE_SOFT_RESET);
 	val &= ~SOFT_PWR_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
-	pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_EST_MDELAY);
-	mdelay(1);
+	usleep_range(1000, 1100);
 	val |= SOFT_PWR_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
 
@@ -4461,8 +4458,7 @@ retry:
 	usleep_range(10, 12);
 	val &= ~SOFT_NON_STICKY_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
-	pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_EST_MDELAY);
-	mdelay(1);
+	usleep_range(1000, 1100);
 	val |= SOFT_NON_STICKY_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
 

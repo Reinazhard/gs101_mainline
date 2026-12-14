@@ -71,7 +71,7 @@ void exynos_pcie_rc_phy_all_pwrdn_clear(struct exynos_pcie *exynos_pcie, int ch_
 	void __iomem *phy_base_regs = exynos_pcie->phy_base;
 
 	writel(0x28, phy_base_regs + 0xD8);
-	mdelay(1);
+	usleep_range(1000, 1100);
 
 	writel(0x00, phy_base_regs + 0x404);
 	writel(0x00, phy_base_regs + 0x408);
