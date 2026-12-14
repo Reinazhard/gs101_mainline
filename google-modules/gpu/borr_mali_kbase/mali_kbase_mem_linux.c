@@ -1686,10 +1686,7 @@ static struct kbase_va_region *kbase_mem_from_user_buffer(struct kbase_context *
 	user_buf->current_mapping_usage_count = 0;
 	kbase_user_buf_empty_init(reg);
 	kbase_mem_mmgrab();
-	if (reg->gpu_alloc->properties & KBASE_MEM_PHY_ALLOC_LARGE)
-		user_buf->pages = vmalloc(*va_pages * sizeof(struct page *));
-	else
-		user_buf->pages = kmalloc_array(*va_pages, sizeof(struct page *), GFP_KERNEL);
+	user_buf->pages = kvmalloc_array(*va_pages, sizeof(struct page *), GFP_KERNEL);
 
 	if (!user_buf->pages)
 		goto no_page_array;

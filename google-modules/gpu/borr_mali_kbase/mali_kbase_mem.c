@@ -1993,21 +1993,14 @@ void kbase_mem_kref_free(struct kref *kref)
 
 		if (alloc->imported.user_buf.mm)
 			mmdrop(alloc->imported.user_buf.mm);
-		if (alloc->properties & KBASE_MEM_PHY_ALLOC_LARGE)
-			vfree(alloc->imported.user_buf.pages);
-		else
-			kfree(alloc->imported.user_buf.pages);
+		kvfree(alloc->imported.user_buf.pages);
 		break;
 	default:
 		WARN(1, "Unexpected free of type %d\n", alloc->type);
 		break;
 	}
 
-	/* Free based on allocation type */
-	if (alloc->properties & KBASE_MEM_PHY_ALLOC_LARGE)
-		vfree(alloc);
-	else
-		kfree(alloc);
+	kvfree(alloc);
 }
 
 KBASE_EXPORT_TEST_API(kbase_mem_kref_free);

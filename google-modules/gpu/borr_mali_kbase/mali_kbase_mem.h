@@ -928,14 +928,8 @@ static inline struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_contex
 	if (nr_pages > ((((size_t)-1) - sizeof(*alloc)) / per_page_size))
 		return ERR_PTR(-ENOMEM);
 
-	/* Allocate based on the size to reduce internal fragmentation of vmem */
-	if (alloc_size > KBASE_MEM_PHY_ALLOC_LARGE_THRESHOLD) {
-		alloc = vmalloc(alloc_size);
-		pixel_gpu_perf_inc(GPU_PERF_CNT_VMALLOC_ALLOCS);
-	} else {
-		alloc = kmalloc(alloc_size, GFP_KERNEL);
-	}
-
+	/* Prefer kmalloc fast path; fall back to vmalloc only on fragmentation. */
+	alloc = kvmalloc(alloc_size, GFP_KERNEL);
 	if (!alloc)
 		return ERR_PTR(-ENOMEM);
 
@@ -948,8 +942,10 @@ static inline struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_contex
 	}
 
 	/* Store allocation method */
-	if (alloc_size > KBASE_MEM_PHY_ALLOC_LARGE_THRESHOLD)
+	if (is_vmalloc_addr(alloc)) {
+		pixel_gpu_perf_inc(GPU_PERF_CNT_VMALLOC_ALLOCS);
 		alloc->properties |= KBASE_MEM_PHY_ALLOC_LARGE;
+	}
 
 	kref_init(&alloc->kref);
 	atomic64_set(&alloc->gpu_mappings, 0);
