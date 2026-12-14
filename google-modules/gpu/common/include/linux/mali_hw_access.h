@@ -29,6 +29,13 @@
 #define mali_readl(addr) readl(addr)
 
 #define mali_writel(val, addr) writel(val, addr)
+#define mali_writel_relaxed(val, addr) writel_relaxed(val, addr)
+
+static inline void mali_writeq_relaxed(u64 val, void __iomem *addr)
+{
+	mali_writel_relaxed((u32)(val & 0xFFFFFFFF), addr);
+	mali_writel_relaxed((u32)(val >> 32), addr + 4);
+}
 
 #define mali_ioremap(addr, size) ioremap(addr, size)
 

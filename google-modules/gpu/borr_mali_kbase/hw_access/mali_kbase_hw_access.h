@@ -80,6 +80,7 @@ u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg_enum);
  * Caller must ensure the GPU is powered (@kbdev->pm.gpu_powered != false).
  */
 void kbase_reg_write32(struct kbase_device *kbdev, u32 reg_enum, u32 value);
+void kbase_reg_write32_relaxed(struct kbase_device *kbdev, u32 reg_enum, u32 value);
 
 /**
  * kbase_reg_write64 - write to 64-bit GPU register
@@ -90,6 +91,7 @@ void kbase_reg_write32(struct kbase_device *kbdev, u32 reg_enum, u32 value);
  * Caller must ensure the GPU is powered (@kbdev->pm.gpu_powered != false).
  */
 void kbase_reg_write64(struct kbase_device *kbdev, u32 reg_enum, u64 value);
+void kbase_reg_write64_relaxed(struct kbase_device *kbdev, u32 reg_enum, u64 value);
 
 /**
  * kbase_reg_is_size64 - check GPU register size is 64-bit

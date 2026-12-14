@@ -94,7 +94,7 @@ static u64 kbase_job_write_affinity(struct kbase_device *kbdev, base_jd_core_req
 		}
 	}
 
-	kbase_reg_write64(kbdev, JOB_SLOT_OFFSET(js, AFFINITY_NEXT), affinity);
+	kbase_reg_write64_relaxed(kbdev, JOB_SLOT_OFFSET(js, AFFINITY_NEXT), affinity);
 
 	return affinity;
 }
@@ -137,7 +137,7 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
 	dev_dbg(kctx->kbdev->dev, "Write JS_HEAD_NEXT 0x%llx for atom %pK\n", jc_head,
 		(void *)katom);
 
-	kbase_reg_write64(kbdev, JOB_SLOT_OFFSET(js, HEAD_NEXT), jc_head);
+	kbase_reg_write64_relaxed(kbdev, JOB_SLOT_OFFSET(js, HEAD_NEXT), jc_head);
 
 	affinity = kbase_job_write_affinity(kbdev, katom->core_req, js, kctx->limited_core_mask);
 
@@ -202,10 +202,11 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
 		ptr_slot_rb->job_chain_flag = false;
 	}
 
-	kbase_reg_write32(kbdev, JOB_SLOT_OFFSET(js, CONFIG_NEXT), cfg);
+	kbase_reg_write32_relaxed(kbdev, JOB_SLOT_OFFSET(js, CONFIG_NEXT), cfg);
 
 	if (kbase_hw_has_feature(kbdev, BASE_HW_FEATURE_FLUSH_REDUCTION))
-		kbase_reg_write32(kbdev, JOB_SLOT_OFFSET(js, FLUSH_ID_NEXT), katom->flush_id);
+		kbase_reg_write32_relaxed(kbdev, JOB_SLOT_OFFSET(js, FLUSH_ID_NEXT),
+					  katom->flush_id);
 
 	/* Write an approximate start timestamp.
 	 * It's approximate because there might be a job in the HEAD register.

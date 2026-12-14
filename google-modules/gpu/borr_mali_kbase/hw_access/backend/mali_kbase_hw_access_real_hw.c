@@ -157,3 +157,39 @@ void kbase_reg_write64(struct kbase_device *kbdev, u32 reg_enum, u64 value)
 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), value);
 }
 KBASE_EXPORT_TEST_API(kbase_reg_write64);
+
+void kbase_reg_write32_relaxed(struct kbase_device *kbdev, u32 reg_enum, u32 value)
+{
+	if (WARN_ON(!kbase_reg_is_powered_access_allowed(kbdev, reg_enum)))
+		return;
+	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+					      KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_32_BIT)))
+		return;
+
+	mali_writel_relaxed(value, kbdev->regmap.regs[reg_enum]);
+
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	if (unlikely(kbdev->io_history.enabled))
+		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], value, 1);
+#endif /* CONFIG_DEBUG_FS */
+}
+
+void kbase_reg_write64_relaxed(struct kbase_device *kbdev, u32 reg_enum, u64 value)
+{
+	if (WARN_ON(!kbase_reg_is_powered_access_allowed(kbdev, reg_enum)))
+		return;
+	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+					      KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_64_BIT)))
+		return;
+
+	mali_writeq_relaxed(value, kbdev->regmap.regs[reg_enum]);
+
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	if (unlikely(kbdev->io_history.enabled)) {
+		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], (u32)value,
+				     1);
+		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum] + 4,
+				     (u32)(value >> 32), 1);
+	}
+#endif /* CONFIG_DEBUG_FS */
+}
