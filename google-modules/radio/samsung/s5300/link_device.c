@@ -1251,31 +1251,36 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 
 static inline bool is_icmp_pkt(struct sk_buff *skb)
 {
-        bool ret = false;
-        struct iphdr *iphdr_t;
-        struct icmphdr *icmph;
-        iphdr_t = (struct iphdr *)skb->data;
+	const struct iphdr *iph;
+	const struct icmphdr *icmph;
+	unsigned int hdr_len;
 
-        switch (ip_hdr(skb)->version) {
-        case 4:
-                if(iphdr_t->protocol==IPPROTO_ICMP){
-                        icmph = (struct icmphdr *) (skb->data + 20);
-                        if (icmph->type == 8)
-                                ret = true;
-                }
-                break;
-        case 6:
-                if(ipv6_hdr(skb)->nexthdr==IPPROTO_ICMPV6){
-                        icmph = (struct icmphdr *) (skb->data + 40);
-                        if (icmph->type == 128)
-                                ret = true;
-                }
-                break;
-        default:
-                break;
-        }
+	if (skb_headlen(skb) < sizeof(*iph))
+		return false;
 
-        return ret;
+	iph = (const struct iphdr *)skb->data;
+	switch (iph->version) {
+	case 4:
+		if (iph->protocol != IPPROTO_ICMP || iph->ihl < 5)
+			return false;
+		hdr_len = iph->ihl << 2;
+		if (skb_headlen(skb) < hdr_len + sizeof(*icmph))
+			return false;
+		icmph = (const struct icmphdr *)(skb->data + hdr_len);
+		return icmph->type == ICMP_ECHO;
+	case 6: {
+		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
+
+		if (skb_headlen(skb) < sizeof(*ip6h) + sizeof(*icmph))
+			return false;
+		if (ip6h->nexthdr != IPPROTO_ICMPV6)
+			return false;
+		icmph = (const struct icmphdr *)(skb->data + sizeof(*ip6h));
+		return icmph->type == 128;
+	}
+	default:
+		return false;
+	}
 }
 
 static int xmit_ipc_to_pktproc(struct mem_link_device *mld, struct sk_buff *skb)

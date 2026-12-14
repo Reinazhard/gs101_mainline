@@ -417,6 +417,12 @@ static int rx_multi_pdp(struct sk_buff *skb)
 		skb_pull(skb, skbpriv(skb)->ld->get_hdr_len(skb->data));
 	}
 
+	if (unlikely(skb_headlen(skb) < sizeof(*iphdr))) {
+		mif_err_limited("%s: ERR! short IP packet (%u)\n",
+				iod->name, skb_headlen(skb));
+		return -EINVAL;
+	}
+
 	iod->ndev->stats.rx_packets++;
 	iod->ndev->stats.rx_bytes += skb->len;
 

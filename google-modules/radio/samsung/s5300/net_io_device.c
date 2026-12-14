@@ -279,34 +279,60 @@ drop:
 
 static bool _is_tcp_ack(struct sk_buff *skb)
 {
+	const struct tcphdr *th;
+	unsigned int ip_hdr_len;
+	unsigned int th_off;
 	u16 payload_len = 0;
 
 	switch (skb->protocol) {
-	case htons(ETH_P_IP):
-		if (ip_hdr(skb)->protocol != IPPROTO_TCP)
+	case htons(ETH_P_IP): {
+		const struct iphdr *iph;
+		u16 tot_len;
+
+		if (!pskb_network_may_pull(skb, sizeof(*iph)))
+			return false;
+		iph = ip_hdr(skb);
+		if (iph->protocol != IPPROTO_TCP || iph->ihl < 5)
+			return false;
+
+		ip_hdr_len = iph->ihl << 2;
+		tot_len = ntohs(iph->tot_len);
+		if (tot_len < ip_hdr_len)
 			return false;
 
 		if (skb->network_header == skb->transport_header)
-			skb->transport_header += (ip_hdr(skb)->ihl << 2);
-		payload_len = ntohs(ip_hdr(skb)->tot_len) - (ip_hdr(skb)->ihl << 2);
-		break;
-	case htons(ETH_P_IPV6):
-		if (ipv6_hdr(skb)->nexthdr != IPPROTO_TCP)
-			return false;
-
-		if (skb->network_header == skb->transport_header)
-			skb->transport_header += sizeof(struct ipv6hdr);
-		payload_len = ntohs(ipv6_hdr(skb)->payload_len);
-		break;
-	default:
+			skb->transport_header += ip_hdr_len;
+		payload_len = tot_len - ip_hdr_len;
 		break;
 	}
+	case htons(ETH_P_IPV6): {
+		const struct ipv6hdr *ip6h;
 
-	if (!payload_len)
+		if (!pskb_network_may_pull(skb, sizeof(*ip6h)))
+			return false;
+		ip6h = ipv6_hdr(skb);
+		if (ip6h->nexthdr != IPPROTO_TCP)
+			return false;
+
+		if (skb->network_header == skb->transport_header)
+			skb->transport_header += sizeof(*ip6h);
+		payload_len = ntohs(ip6h->payload_len);
+		break;
+	}
+	default:
+		return false;
+	}
+
+	if (payload_len < sizeof(*th))
 		return false;
 
-	if (payload_len == (tcp_hdr(skb)->doff << 2) &&
-	    (tcp_flag_word(tcp_hdr(skb)) & cpu_to_be32(0x00FF0000)) == TCP_FLAG_ACK)
+	th_off = skb_transport_offset(skb);
+	if (skb_headlen(skb) < th_off + sizeof(*th))
+		return false;
+
+	th = tcp_hdr(skb);
+	if (payload_len == (th->doff << 2) &&
+	    (tcp_flag_word(th) & cpu_to_be32(0x00FF0000)) == TCP_FLAG_ACK)
 		return true;
 
 	return false;
