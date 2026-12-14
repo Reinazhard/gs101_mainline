@@ -1904,6 +1904,7 @@ exit:
 
 void s5100_set_pcie_irq_affinity(struct modem_ctl *mc)
 {
+#if !IS_ENABLED(CONFIG_IRQ_SBALANCE)
 	struct link_device *ld = get_current_link(mc->iod);
 	struct mem_link_device *mld = to_mem_link_device(ld);
 #if IS_ENABLED(CONFIG_CP_PKTPROC)
@@ -1927,6 +1928,7 @@ void s5100_set_pcie_irq_affinity(struct modem_ctl *mc)
 			cpif_perf_cnt_inc(CPIF_CNT_IRQ_PIN_CPU0);
 		irq_set_affinity_hint(mld->msi_irq_base, cpumask_of(mld->msi_irq_base_cpu));
 	}
+#endif
 }
 
 int s5100_set_outbound_atu(struct modem_ctl *mc, struct cp_btl *btl, loff_t *pos, u32 map_size)
