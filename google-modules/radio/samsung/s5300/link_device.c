@@ -3686,14 +3686,18 @@ static enum hrtimer_restart sbd_print(struct hrtimer *timer)
 				c_rwpointer[2] >> 16, c_rwpointer[3] >> 16);
 			memcpy(p_rwpointer, c_rwpointer, sizeof(u32)*4);
 
-			spin_lock(&rb[TX]->iod->msd->active_list_lock);
-			list_for_each_entry(iod, &rb[TX]->iod->msd->activated_ndev_list,
-					node_ndev) {
-				len += scnprintf(buf + len, BUFF_SIZE - len, "%s: %lu/%lu ",
-						iod->name, iod->ndev->stats.tx_packets,
-						iod->ndev->stats.rx_packets);
+			{
+				unsigned long flags;
+
+				spin_lock_irqsave(&rb[TX]->iod->msd->active_list_lock, flags);
+				list_for_each_entry(iod, &rb[TX]->iod->msd->activated_ndev_list,
+						    node_ndev) {
+					len += scnprintf(buf + len, BUFF_SIZE - len, "%s: %lu/%lu ",
+							 iod->name, iod->ndev->stats.tx_packets,
+							 iod->ndev->stats.rx_packets);
+				}
+				spin_unlock_irqrestore(&rb[TX]->iod->msd->active_list_lock, flags);
 			}
-			spin_unlock(&rb[TX]->iod->msd->active_list_lock);
 
 			mif_err("%s\n", buf);
 		}
