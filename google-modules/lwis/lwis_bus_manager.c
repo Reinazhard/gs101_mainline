@@ -25,30 +25,6 @@ static struct mutex bus_manager_list_lock;
 static struct lwis_bus_manager_list bus_manager_list;
 
 /*
- * is_valid_connected_device:
- * Makes sure a valid client connected to the bus executes job on this manager
- */
-static bool is_valid_connected_device(struct lwis_device *lwis_dev,
-				      struct lwis_bus_manager *bus_manager)
-{
-	struct lwis_connected_device *connected_lwis_device;
-	struct list_head *connected_device_node, *connected_device_tmp_node;
-
-	if ((!lwis_dev) || (!bus_manager))
-		return false;
-
-	list_for_each_safe(connected_device_node, connected_device_tmp_node,
-			   &bus_manager->connected_devices) {
-		connected_lwis_device = list_entry(
-			connected_device_node, struct lwis_connected_device, connected_device_node);
-		if (connected_lwis_device->connected_device == lwis_dev)
-			return true;
-	}
-
-	return false;
-}
-
-/*
  * process_high_priority_transaction_queue:
  * Process high priority transactions on the clients
  * queued on the high priority transaction queue.
@@ -64,6 +40,8 @@ static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus
 		return;
 
 	high_priority_process_queue = &bus_manager->high_priority_transaction_queue;
+	if (list_empty_careful(&high_priority_process_queue->head))
+		return;
 
 	spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
 	while (!list_empty(&high_priority_process_queue->head)) {
@@ -77,12 +55,10 @@ static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus
 				 "Processing high priority client %p on bus %s\n",
 				 processing_client, bus_manager->bus_name);
 		}
-		if (is_valid_connected_device(processing_dev, bus_manager)) {
-			spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
-			lwis_process_transactions_in_queue(
-				processing_client, /*process_high_priority_transaction=*/true);
-			spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
-		}
+		spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
+		lwis_process_transactions_in_queue(
+			processing_client, /*process_high_priority_transaction=*/true);
+		spin_lock_irqsave(&bus_manager->transaction_queue_lock, flags);
 
 		if (lwis_bus_manager_debug) {
 			dev_info(processing_dev->dev,
@@ -93,16 +69,25 @@ static void process_high_priority_transaction_queue(struct lwis_bus_manager *bus
 	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
 }
 
-/*
- * insert_bus_manager_id_in_list:
- * Inserts the newly created instance of bus manager in the list
- */
-static int insert_bus_manager_id_in_list(struct lwis_bus_manager *bus_manager, int bus_handle)
+static void bus_manager_work_func(struct kthread_work *work)
 {
-	struct lwis_bus_manager_identifier *bus_manager_identifier_node = NULL;
+	struct lwis_bus_manager *bus_manager =
+		container_of(work, struct lwis_bus_manager, bus_work);
 
-	bus_manager_identifier_node =
-		kzalloc(sizeof(struct lwis_bus_manager_identifier), GFP_KERNEL);
+	lwis_bus_manager_process_worker_queue(bus_manager);
+}
+
+/*
+ * insert_bus_manager_id_in_list_locked:
+ * Inserts the newly created instance of bus manager in the list.
+ * Assumes bus_manager_list_lock is held.
+ */
+static int insert_bus_manager_id_in_list_locked(struct lwis_bus_manager *bus_manager,
+						int bus_handle)
+{
+	struct lwis_bus_manager_identifier *bus_manager_identifier_node;
+
+	bus_manager_identifier_node = kzalloc_obj(*bus_manager_identifier_node);
 	if (!bus_manager_identifier_node)
 		return -ENOMEM;
 
@@ -111,19 +96,18 @@ static int insert_bus_manager_id_in_list(struct lwis_bus_manager *bus_manager, i
 	bus_manager_identifier_node->bus_type = bus_manager->bus_type;
 	INIT_LIST_HEAD(&bus_manager_identifier_node->bus_manager_list_node);
 
-	mutex_lock(&bus_manager_list_lock);
 	list_add_tail(&bus_manager_identifier_node->bus_manager_list_node,
 		      &bus_manager_list.bus_manager_list_head);
-	mutex_unlock(&bus_manager_list_lock);
 
 	return 0;
 }
 
 /*
- * delete_bus_manager_id_in_list:
- * Deletes the newly created instance of LWIS bus manager in the list
+ * delete_bus_manager_id_in_list_locked:
+ * Deletes the instance of LWIS bus manager in the list.
+ * Assumes bus_manager_list_lock is held.
  */
-static void delete_bus_manager_id_in_list(int bus_handle, int32_t bus_type)
+static void delete_bus_manager_id_in_list_locked(int bus_handle, int32_t bus_type)
 {
 	struct lwis_bus_manager_identifier *bus_manager_identifier_node;
 	struct list_head *bus_manager_list_node;
@@ -132,7 +116,6 @@ static void delete_bus_manager_id_in_list(int bus_handle, int32_t bus_type)
 	if ((bus_type != DEVICE_TYPE_I2C) && (bus_type != DEVICE_TYPE_IOREG))
 		return;
 
-	mutex_lock(&bus_manager_list_lock);
 	list_for_each_safe(bus_manager_list_node, bus_manager_list_tmp_node,
 			   &bus_manager_list.bus_manager_list_head) {
 		bus_manager_identifier_node =
@@ -148,22 +131,21 @@ static void delete_bus_manager_id_in_list(int bus_handle, int32_t bus_type)
 		list_del(&bus_manager_identifier_node->bus_manager_list_node);
 		kfree(bus_manager_identifier_node);
 	}
-	mutex_unlock(&bus_manager_list_lock);
 }
 
 /*
- * find_bus_manager:
+ * find_bus_manager_locked:
  * Returns a valid Bus Manager for a valid bus_handle.
  * Returns NULL if the bus manager hasn't been created for this handle.
+ * Assumes bus_manager_list_lock is held.
  */
-static struct lwis_bus_manager *find_bus_manager(int bus_handle, int32_t type)
+static struct lwis_bus_manager *find_bus_manager_locked(int bus_handle, int32_t type)
 {
 	struct lwis_bus_manager *bus_manager = NULL;
 	struct list_head *bus_manager_list_node;
 	struct list_head *bus_manager_list_tmp_node;
 	struct lwis_bus_manager_identifier *bus_manager_identifier;
 
-	mutex_lock(&bus_manager_list_lock);
 	list_for_each_safe(bus_manager_list_node, bus_manager_list_tmp_node,
 			   &bus_manager_list.bus_manager_list_head) {
 		bus_manager_identifier =
@@ -177,8 +159,8 @@ static struct lwis_bus_manager *find_bus_manager(int bus_handle, int32_t type)
 			continue;
 
 		bus_manager = bus_manager_identifier->bus_manager;
+		break;
 	}
-	mutex_unlock(&bus_manager_list_lock);
 
 	return bus_manager;
 }
@@ -209,12 +191,11 @@ static void stop_kthread_workers(struct lwis_bus_manager *bus_manager, struct lw
 static int create_kthread_workers(struct lwis_bus_manager *bus_manager,
 				  struct lwis_device *lwis_dev)
 {
-	char bus_thread_name[LWIS_MAX_NAME_STRING_LEN];
-
-	scnprintf(bus_thread_name, LWIS_MAX_NAME_STRING_LEN, "lwis_%s", bus_manager->bus_name);
 	kthread_init_worker(&bus_manager->bus_worker);
+	kthread_init_work(&bus_manager->bus_work, bus_manager_work_func);
 	bus_manager->bus_worker_thread =
-		kthread_run(kthread_worker_fn, &bus_manager->bus_worker, "lwis_%s", bus_thread_name);
+		kthread_run(kthread_worker_fn, &bus_manager->bus_worker, "lwis_%s",
+			    bus_manager->bus_name);
 	if (IS_ERR(bus_manager->bus_worker_thread)) {
 		dev_err(lwis_dev->dev, "Creation of bus_worker_thread failed for bus %s\n",
 			bus_manager->bus_name);
@@ -300,7 +281,7 @@ static void destroy_bus_manager(struct lwis_bus_manager *bus_manager, struct lwi
 	lwis_process_request_queue_destroy(&bus_manager->high_priority_transaction_queue);
 	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
 
-	delete_bus_manager_id_in_list(bus_manager->bus_id, bus_manager->bus_type);
+	delete_bus_manager_id_in_list_locked(bus_manager->bus_id, bus_manager->bus_type);
 
 	kfree(bus_manager);
 }
@@ -339,10 +320,8 @@ static bool device_priority_is_valid(int device_priority)
  * pick the next LWIS client that is scheduled for transfer.
  * The process queue will be processed in order of the device priority.
  */
-void lwis_bus_manager_process_worker_queue(struct lwis_client *client)
+void lwis_bus_manager_process_worker_queue(struct lwis_bus_manager *bus_manager)
 {
-	struct lwis_device *lwis_dev;
-	struct lwis_bus_manager *bus_manager;
 	int i;
 
 	/* The transfers will be processed in fifo order */
@@ -350,40 +329,42 @@ void lwis_bus_manager_process_worker_queue(struct lwis_client *client)
 	struct lwis_device *lwis_dev_to_process;
 	struct lwis_process_queue *process_queue;
 
-	lwis_dev = client->lwis_dev;
-	bus_manager = lwis_bus_manager_get(lwis_dev);
 	if (!bus_manager)
 		return;
-
-	if (lwis_bus_manager_debug)
-		dev_info(lwis_dev->dev, "%s scheduled by %s\n", bus_manager->bus_name,
-			 lwis_dev->name);
 
 	lwis_perf_inc(LWIS_PERF_CNT_BUS_WAKE);
 	mutex_lock(&bus_manager->process_queue_lock);
 	for (i = 0; i < MAX_DEVICE_PRIORITY_LEVELS; i++) {
 		process_queue = &bus_manager->bus_process_queue[i];
 		list_for_each_entry(client_to_process, &process_queue->head, bus_process_node) {
+			bool has_tx, has_pio;
+
 			lwis_perf_inc(LWIS_PERF_CNT_BUS_CLIENT_SCAN);
 			process_high_priority_transaction_queue(bus_manager);
 
 			lwis_dev_to_process = client_to_process->lwis_dev;
 			if (!lwis_dev_to_process) {
-				dev_err(lwis_dev->dev,
-					"LWIS Bus Worker lwis_dev_to_process is null\n");
+				pr_err("LWIS Bus Worker lwis_dev_to_process is null\n");
 				break;
 			}
+
+			has_tx = !list_empty_careful(
+				&client_to_process->transaction_process_queue);
+			has_pio = !list_empty_careful(
+				&client_to_process->periodic_io_process_queue);
+			if (!has_tx && !has_pio)
+				continue;
 
 			if (lwis_bus_manager_debug)
 				dev_info(lwis_dev_to_process->dev, "Processing client start %s\n",
 					 lwis_dev_to_process->name);
 
-			if (is_valid_connected_device(lwis_dev_to_process, bus_manager)) {
+			if (has_tx)
 				lwis_process_transactions_in_queue(
 					client_to_process,
 					/*process_high_priority_transaction=*/false);
+			if (has_pio)
 				lwis_process_periodic_io_in_queue(client_to_process);
-			}
 
 			if (lwis_bus_manager_debug)
 				dev_info(lwis_dev_to_process->dev, "Processing client end %s\n",
@@ -425,11 +406,14 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 		return 0;
 	}
 
-	bus_manager = find_bus_manager(bus_handle, bus_type);
+	mutex_lock(&bus_manager_list_lock);
+	bus_manager = find_bus_manager_locked(bus_handle, bus_type);
 	if (!bus_manager) {
-		bus_manager = kzalloc(sizeof(struct lwis_bus_manager), GFP_KERNEL);
-		if (!bus_manager)
+		bus_manager = kzalloc_obj(*bus_manager);
+		if (!bus_manager) {
+			mutex_unlock(&bus_manager_list_lock);
 			return -ENOMEM;
+		}
 
 		created_bus_manager = true;
 		bus_manager->bus_id = bus_handle;
@@ -452,7 +436,7 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 			&bus_manager->high_priority_transaction_queue);
 
 		/* Insert this instance of bus manager in the bus manager list */
-		ret = insert_bus_manager_id_in_list(bus_manager, bus_handle);
+		ret = insert_bus_manager_id_in_list_locked(bus_manager, bus_handle);
 		if (ret < 0)
 			goto error_creating_bus_manager;
 
@@ -494,15 +478,17 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev)
 		break;
 	}
 
+	mutex_unlock(&bus_manager_list_lock);
 	return ret;
 
 error_creating_bus_manager:
 	dev_err(lwis_dev->dev, "Error creating LWIS Bus Manager\n");
 	if (created_bus_manager) {
-		delete_bus_manager_id_in_list(bus_handle, bus_type);
+		delete_bus_manager_id_in_list_locked(bus_handle, bus_type);
 		stop_kthread_workers(bus_manager, lwis_dev);
 		kfree(bus_manager);
 	}
+	mutex_unlock(&bus_manager_list_lock);
 	return -EINVAL;
 }
 
@@ -519,9 +505,12 @@ void lwis_bus_manager_disconnect_device(struct lwis_device *lwis_dev)
 	struct lwis_i2c_device *i2c_dev;
 	struct lwis_ioreg_device *ioreg_dev;
 
+	mutex_lock(&bus_manager_list_lock);
 	bus_manager = lwis_bus_manager_get(lwis_dev);
-	if (!bus_manager)
+	if (!bus_manager) {
+		mutex_unlock(&bus_manager_list_lock);
 		return;
+	}
 
 	list_for_each_safe(connected_device_node, connected_device_tmp_node,
 			   &bus_manager->connected_devices) {
@@ -550,9 +539,11 @@ void lwis_bus_manager_disconnect_device(struct lwis_device *lwis_dev)
 			if (bus_manager->number_of_connected_devices == 0)
 				destroy_bus_manager(bus_manager, lwis_dev);
 
+			mutex_unlock(&bus_manager_list_lock);
 			return;
 		}
 	}
+	mutex_unlock(&bus_manager_list_lock);
 }
 
 /*
@@ -782,7 +773,7 @@ void lwis_bus_manager_disconnect_client(struct lwis_client *disconnecting_client
 	}
 	spin_unlock_irqrestore(&bus_manager->transaction_queue_lock, flags);
 
-	kthread_flush_work(&disconnecting_client->io_bus_work);
+	kthread_flush_work(&bus_manager->bus_work);
 }
 
 /*

@@ -338,8 +338,6 @@ struct lwis_client {
 	struct list_head node;
 	/* Mark if the client called device enable */
 	bool is_enabled;
-	/* Work item to schedule managed LWIS Bus transfers */
-	struct kthread_work io_bus_work;
 	/* List nodes for LWIS Bus Manager normal and high-priority queues */
 	struct list_head bus_process_node;
 	struct list_head high_priority_node;

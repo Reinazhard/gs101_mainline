@@ -82,6 +82,8 @@ struct lwis_bus_manager {
 	/* Worker thread */
 	struct kthread_worker bus_worker;
 	struct task_struct *bus_worker_thread;
+	/* Single shared work item to coalesce concurrent device wakeups */
+	struct kthread_work bus_work;
 	/* Queue of all LWIS devices that have data their process queues */
 	struct lwis_process_queue bus_process_queue[MAX_DEVICE_PRIORITY_LEVELS];
 	/* List of LWIS devices using this bus */
@@ -117,7 +119,7 @@ int lwis_bus_manager_create(struct lwis_device *lwis_dev);
 
 void lwis_bus_manager_disconnect_device(struct lwis_device *lwis_dev);
 
-void lwis_bus_manager_process_worker_queue(struct lwis_client *client);
+void lwis_bus_manager_process_worker_queue(struct lwis_bus_manager *bus_manager);
 
 void lwis_bus_manager_flush_worker(struct lwis_device *lwis_dev);
 

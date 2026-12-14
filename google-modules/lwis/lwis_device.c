@@ -91,14 +91,6 @@ static void transaction_work_func(struct kthread_work *work)
 	lwis_process_worker_queue(client);
 }
 
-static void io_bus_process_work_func(struct kthread_work *work)
-{
-	/* io_bus_work stores the context of the lwis_client submitting the transfer request */
-	struct lwis_client *client = container_of(work, struct lwis_client, io_bus_work);
-
-	lwis_bus_manager_process_worker_queue(client);
-}
-
 /*
  *  lwis_open: Opening an instance of a LWIS device
  */
@@ -147,7 +139,6 @@ static int lwis_open(struct inode *node, struct file *fp)
 	spin_lock_init(&lwis_client->buffer_lock);
 
 	kthread_init_work(&lwis_client->transaction_work, transaction_work_func);
-	kthread_init_work(&lwis_client->io_bus_work, io_bus_process_work_func);
 	INIT_LIST_HEAD(&lwis_client->bus_process_node);
 	INIT_LIST_HEAD(&lwis_client->high_priority_node);
 
@@ -622,7 +613,7 @@ void lwis_queue_device_worker(struct lwis_client *client)
 	struct lwis_bus_manager *bus_manager = lwis_bus_manager_get(client->lwis_dev);
 
 	if (bus_manager) {
-		kthread_queue_work(&bus_manager->bus_worker, &client->io_bus_work);
+		kthread_queue_work(&bus_manager->bus_worker, &bus_manager->bus_work);
 	} else {
 		if (is_transaction_worker_active(client)) {
 			kthread_queue_work(&client->lwis_dev->transaction_worker,
