@@ -1438,20 +1438,16 @@ static void event_heartbeat_timer(struct timer_list *t)
  */
 struct lwis_device *lwis_find_dev_by_id(int dev_id)
 {
-	struct lwis_device *lwis_dev;
+	struct lwis_device *lwis_dev = NULL;
 	u64 perf_start = lwis_perf_now();
 
-	mutex_lock(&core.lock);
-	list_for_each_entry(lwis_dev, &core.lwis_dev_list, dev_list) {
-		if (lwis_dev->id == dev_id) {
-			mutex_unlock(&core.lock);
-			lwis_perf_record_lat(LWIS_PERF_LAT_FIND_DEV, lwis_perf_now() - perf_start);
-			return lwis_dev;
-		}
+	if (likely(dev_id >= 0 && core.idr)) {
+		rcu_read_lock();
+		lwis_dev = idr_find(core.idr, dev_id);
+		rcu_read_unlock();
 	}
-	mutex_unlock(&core.lock);
 	lwis_perf_record_lat(LWIS_PERF_LAT_FIND_DEV, lwis_perf_now() - perf_start);
-	return NULL;
+	return lwis_dev;
 }
 
 /*
