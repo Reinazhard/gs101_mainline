@@ -1206,8 +1206,11 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 			} else
 #endif
 			{
+				/* Pairs with smp_store_release() in pktproc_send_pkt_to_cp(). */
+				u32 done_ptr = smp_load_acquire(&q->done_ptr);
+
 				count = circ_get_usage(q->q_info->num_desc,
-						       q->done_ptr, q->q_info->fore_ptr);
+						       done_ptr, q->q_info->fore_ptr);
 				if (count == 0)
 					break;
 

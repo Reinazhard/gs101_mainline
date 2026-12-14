@@ -31,10 +31,8 @@ static int pktproc_send_pkt_to_cp(struct pktproc_queue_ul *q, struct sk_buff *sk
 		return -EACCES;
 	}
 
-	/* avoid race with the done_ptr disordering */
-	smp_rmb();
-
-	space = circ_get_space(q->num_desc, q->done_ptr, q_info->rear_ptr);
+	space = circ_get_space(q->num_desc, q->done_ptr,
+			       READ_ONCE(q_info->rear_ptr));
 	if (space < 1) {
 		mif_err_limited("NOSPC Queue[%d] num_desc:%d fore:%d done:%d rear:%d\n",
 				q->q_idx, q->num_desc, q_info->fore_ptr, q->done_ptr,
@@ -65,9 +63,6 @@ static int pktproc_send_pkt_to_cp(struct pktproc_queue_ul *q, struct sk_buff *sk
 	desc->hw_set = 0;
 	desc->lcid = skbpriv(skb)->sipc_ch;
 
-	/* ensure the descriptor ordering */
-	smp_wmb();
-
 #if IS_ENABLED(CONFIG_EXYNOS_DIT)
 	if (use_dit) {
 		int ret;
@@ -82,10 +77,8 @@ static int pktproc_send_pkt_to_cp(struct pktproc_queue_ul *q, struct sk_buff *sk
 	}
 #endif
 
-	q->done_ptr = circ_new_ptr(q->num_desc, q->done_ptr, 1);
-
-	/* ensure the done_ptr ordering */
-	smp_mb();
+	/* Publish descriptor and payload writes before advancing done_ptr. */
+	smp_store_release(&q->done_ptr, circ_new_ptr(q->num_desc, q->done_ptr, 1));
 
 	return len;
 }
