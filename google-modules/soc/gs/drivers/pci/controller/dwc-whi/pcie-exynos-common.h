@@ -301,7 +301,7 @@ struct exynos_pcie {
 	bool                    cpl_timeout_recovery;
 	bool			sudden_linkdown;
 	spinlock_t		conf_lock;		/* pcie config - link status change */
-	spinlock_t		reg_lock;		/* pcie config - reg_lock(reserved) */
+	raw_spinlock_t		reg_lock;		/* pcie config - reg_lock(reserved) */
 	spinlock_t		pcie_l1_exit_lock;	/* pcie l1.2 exit - ctrl_id_state */
 	spinlock_t		power_stats_lock;	/* pcie config - power state change */
 	spinlock_t		link_duration_lock; /* pcie link speed duration 		*/

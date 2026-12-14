@@ -2114,9 +2114,9 @@ static int exynos_pcie_rc_rd_own_conf(struct dw_pcie_rp *pp, int where, int size
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
 
-	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	ret = dw_pcie_read(exynos_pcie->rc_dbi_base + (where), size, val);
-	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+	raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 	return ret;
 }
@@ -2137,9 +2137,9 @@ static int exynos_pcie_rc_wr_own_conf(struct dw_pcie_rp *pp, int where, int size
 	if (exynos_pcie->phy_control == PCIE_PHY_ISOLATION)
 		return PCIBIOS_DEVICE_NOT_FOUND;
 
-	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	ret = dw_pcie_write(exynos_pcie->rc_dbi_base + (where), size, val);
-	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+	raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 	return ret;
 }
@@ -2463,9 +2463,9 @@ u32 exynos_pcie_rc_read_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg, si
 	if (exynos_pcie->phy_control == PCIE_PHY_ISOLATION)
 		return 0xffffffff;
 
-	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	dw_pcie_read(base + reg, size, &val);
-	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+	raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 	return val;
 }
@@ -2484,9 +2484,9 @@ void exynos_pcie_rc_write_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg, 
 	if (exynos_pcie->phy_control == PCIE_PHY_ISOLATION)
 		return;
 
-	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	dw_pcie_write(base + reg, size, val);
-	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+	raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 }
 
 static const struct dw_pcie_ops dw_pcie_ops = {
@@ -4098,10 +4098,10 @@ void exynos_pcie_rc_force_linkdown_work(int ch_num)
 			       "already in linkdown recovery");
 	} else {
 		logbuffer_log(exynos_pcie->log, "start linkdown recovery");
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 		exynos_pcie->sudden_linkdown = 1;
 		exynos_pcie->state = STATE_LINK_DOWN_TRY;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 		queue_delayed_work(exynos_pcie->pcie_wq,
 				   &exynos_pcie->dislink_work, 0);
 	}
@@ -4760,9 +4760,9 @@ int exynos_pcie_rc_poweron(int ch_num)
 		 * writel(0x0C, exynos_pcie->phy_pcs_base + 0x0180);
 		 */
 
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 		exynos_pcie->state = STATE_LINK_UP_TRY;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 		enable_irq(pp->irq);
 
@@ -4774,9 +4774,9 @@ int exynos_pcie_rc_poweron(int ch_num)
 		exynos_pcie->sudden_linkdown = 0;
 		exynos_pcie->cpl_timeout_recovery = 0;
 
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 		exynos_pcie->state = STATE_LINK_UP;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 
 		power_stats_update_up(exynos_pcie);
 		link_duration_update(exynos_pcie, LINK_DURATION_UP);
@@ -4862,9 +4862,9 @@ int exynos_pcie_rc_poweron(int ch_num)
 poweron_fail:
 	if (did_pwron)
 		pcie_perf_lat_add(ch_num, PCIE_LAT_PWRON, perf_ts);
-	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+	raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	exynos_pcie->state = STATE_LINK_DOWN_TRY;
-	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+	raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 	mutex_unlock(&exynos_pcie->power_onoff_lock);
 	exynos_pcie_rc_poweroff(exynos_pcie->ch_num);
 
@@ -4910,9 +4910,9 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		did_pwroff = true;
 		perf_ts = pcie_perf_ts();
 
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
 		exynos_pcie->state = STATE_LINK_DOWN_TRY;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
 
 		disable_irq(pp->irq);
 
@@ -4974,7 +4974,7 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		/* LTSSM disable */
 		exynos_elbi_write(exynos_pcie, PCIE_ELBI_LTSSM_DISABLE, PCIE_APP_LTSSM_ENABLE);
 
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
 		/* force SOFT_PWR_RESET */
 		val = exynos_elbi_read(exynos_pcie, PCIE_SOFT_RESET);
 		val &= ~SOFT_PWR_RESET;
@@ -4982,7 +4982,7 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		udelay(20);
 		val |= SOFT_PWR_RESET;
 		exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags1);
 
 		/* phy all power down */
 		if (exynos_pcie->phy_ops.phy_all_pwrdn)
@@ -5632,16 +5632,16 @@ int exynos_pcie_rc_chk_link_status(int ch_num)
 		return 0;
 
 	if (exynos_pcie->cpl_timeout_recovery) {
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 		exynos_pcie->state = STATE_LINK_DOWN;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 		return 0;
 	}
 
 	if (exynos_pcie->sudden_linkdown) {
-		spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+		raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 		exynos_pcie->state = STATE_LINK_DOWN;
-		spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 		return 0;
 	}
 
@@ -5656,9 +5656,9 @@ int exynos_pcie_rc_chk_link_status(int ch_num)
 
 			exynos_pcie_rc_print_link_history(&pci->pp);
 
-			spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
+			raw_spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 			exynos_pcie->state = STATE_LINK_DOWN;
-			spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
+			raw_spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
 			link_status = 0;
 		}
 
@@ -6466,7 +6466,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
 	spin_lock_init(&exynos_pcie->conf_lock);
 	spin_lock_init(&exynos_pcie->power_stats_lock);
 	spin_lock_init(&exynos_pcie->link_duration_lock);
-	spin_lock_init(&exynos_pcie->reg_lock);
+	raw_spin_lock_init(&exynos_pcie->reg_lock);
 	spin_lock_init(&exynos_pcie->s2mpu_refcnt_lock);
 
 	if (ch_num == 1) {
