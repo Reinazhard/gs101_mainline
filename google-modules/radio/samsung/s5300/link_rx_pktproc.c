@@ -528,7 +528,17 @@ static int pktproc_update_fore_ptr(struct pktproc_queue *q, u32 count)
 
 	perf_ts = cpif_perf_ts();
 
-	if (q->ppa->buff_rgn_cached) {
+	if (IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOCC) &&
+	    !IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU) &&
+	    !q->ppa->use_netrx_mng && q->ppa->use_hw_iocc) {
+		/*
+		 * With HW IOCC and static RX buffers, descriptors are filled
+		 * once at pktproc_init(); single-consumer NAPI only needs to
+		 * publish the new fore_ptr with release semantics.
+		 */
+		smp_store_release(q->fore_ptr,
+				  circ_new_ptr(q->num_desc, *q->fore_ptr, count));
+	} else if (q->ppa->buff_rgn_cached) {
 		ret = q->alloc_rx_buf(q);
 		if (ret)
 			mif_err_limited("alloc_rx_buf() error %d Q%d\n", ret, q->q_idx);
@@ -983,6 +993,10 @@ int pktproc_get_usage(struct pktproc_queue *q)
 		usage = 0;
 		break;
 	}
+
+	if (usage)
+		/* Order CP descriptor/payload writes before AP reads. */
+		dma_rmb();
 
 	return usage;
 }
