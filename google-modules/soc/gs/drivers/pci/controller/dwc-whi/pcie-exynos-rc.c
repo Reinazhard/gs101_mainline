@@ -68,6 +68,203 @@
 
 #include <soc/google/exynos-el3_mon.h>
 #include <misc/sbbm.h>
+#if IS_ENABLED(CONFIG_CPIF_PERF_STAT)
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/percpu.h>
+#endif
+
+enum exynos_pcie_perf_lat_id {
+	PCIE_LAT_PWRON = 0,
+	PCIE_LAT_PWROFF,
+	PCIE_LAT_POFF_CONF,
+	PCIE_LAT_L1SS_CONF,
+	PCIE_LAT_EST_LINK,
+	PCIE_LAT_L1_EXIT,
+	PCIE_LAT_MAX,
+};
+
+enum exynos_pcie_perf_cnt_id {
+	PCIE_CNT_PME_UDELAY_ITERS = 0,
+	PCIE_CNT_EST_UDELAY_ITERS,
+	PCIE_CNT_EST_MDELAY,
+	PCIE_CNT_L1_EXIT_ITERS,
+	PCIE_CNT_L1SS_EN,
+	PCIE_CNT_L1SS_DIS,
+	PCIE_CNT_MSI_IRQ,
+	PCIE_CNT_MAX,
+};
+
+#if IS_ENABLED(CONFIG_CPIF_PERF_STAT)
+struct exynos_pcie_perf_lat {
+	u64 cnt;
+	u64 sum_ns;
+	u64 max_ns;
+};
+
+struct exynos_pcie_perf_pcpu {
+	struct exynos_pcie_perf_lat lat[PCIE_LAT_MAX];
+	u64 cnt[PCIE_CNT_MAX];
+};
+
+static DEFINE_PER_CPU(struct exynos_pcie_perf_pcpu[MAX_RC_NUM], exynos_pcie_perf);
+
+static const char *const exynos_pcie_lat_names[PCIE_LAT_MAX] = {
+	[PCIE_LAT_PWRON] = "pwron",
+	[PCIE_LAT_PWROFF] = "pwroff",
+	[PCIE_LAT_POFF_CONF] = "poff_conf_irqoff",
+	[PCIE_LAT_L1SS_CONF] = "l1ss_conf_irqoff",
+	[PCIE_LAT_EST_LINK] = "est_link",
+	[PCIE_LAT_L1_EXIT] = "l1_exit_irqoff",
+};
+
+static const char *const exynos_pcie_cnt_names[PCIE_CNT_MAX] = {
+	[PCIE_CNT_PME_UDELAY_ITERS] = "pme_udelay_iters",
+	[PCIE_CNT_EST_UDELAY_ITERS] = "est_udelay_iters",
+	[PCIE_CNT_EST_MDELAY] = "est_mdelay",
+	[PCIE_CNT_L1_EXIT_ITERS] = "l1_exit_iters",
+	[PCIE_CNT_L1SS_EN] = "l1ss_en",
+	[PCIE_CNT_L1SS_DIS] = "l1ss_dis",
+	[PCIE_CNT_MSI_IRQ] = "msi_irq",
+};
+
+static inline u64 pcie_perf_ts(void)
+{
+	return ktime_get_ns();
+}
+
+static void pcie_perf_lat_add(int ch, enum exynos_pcie_perf_lat_id id, u64 start_ns)
+{
+	u64 delta = ktime_get_ns() - start_ns;
+	unsigned long flags;
+	struct exynos_pcie_perf_lat *l;
+
+	if ((unsigned int)ch >= MAX_RC_NUM)
+		return;
+
+	local_irq_save(flags);
+	l = &(*this_cpu_ptr(&exynos_pcie_perf))[ch].lat[id];
+	l->cnt++;
+	l->sum_ns += delta;
+	if (delta > l->max_ns)
+		l->max_ns = delta;
+	local_irq_restore(flags);
+}
+
+static void pcie_perf_cnt_add(int ch, enum exynos_pcie_perf_cnt_id id, u64 delta)
+{
+	unsigned long flags;
+
+	if ((unsigned int)ch >= MAX_RC_NUM)
+		return;
+
+	local_irq_save(flags);
+	(*this_cpu_ptr(&exynos_pcie_perf))[ch].cnt[id] += delta;
+	local_irq_restore(flags);
+}
+
+static inline void pcie_perf_cnt_inc(int ch, enum exynos_pcie_perf_cnt_id id)
+{
+	pcie_perf_cnt_add(ch, id, 1);
+}
+
+static ssize_t perf_stat_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct exynos_pcie *exynos_pcie = dev_get_drvdata(dev);
+	struct exynos_pcie_perf_lat tot_lat[PCIE_LAT_MAX] = {};
+	u64 tot_cnt[PCIE_CNT_MAX] = {};
+	int ch = exynos_pcie->ch_num;
+	int cpu, i, len = 0;
+
+	if ((unsigned int)ch >= MAX_RC_NUM)
+		return -EINVAL;
+
+	for_each_possible_cpu(cpu) {
+		const struct exynos_pcie_perf_pcpu *p =
+			&per_cpu(exynos_pcie_perf, cpu)[ch];
+
+		for (i = 0; i < PCIE_LAT_MAX; i++) {
+			u64 c = READ_ONCE(p->lat[i].cnt);
+			u64 s = READ_ONCE(p->lat[i].sum_ns);
+			u64 m = READ_ONCE(p->lat[i].max_ns);
+
+			tot_lat[i].cnt += c;
+			tot_lat[i].sum_ns += s;
+			if (m > tot_lat[i].max_ns)
+				tot_lat[i].max_ns = m;
+		}
+		for (i = 0; i < PCIE_CNT_MAX; i++)
+			tot_cnt[i] += READ_ONCE(p->cnt[i]);
+	}
+
+	for (i = 0; i < PCIE_LAT_MAX; i++) {
+		u64 avg = tot_lat[i].cnt ?
+			div64_u64(tot_lat[i].sum_ns, tot_lat[i].cnt) : 0;
+
+		len += sysfs_emit_at(buf, len,
+				     "lat.%-16s cnt=%llu avg_ns=%llu max_ns=%llu\n",
+				     exynos_pcie_lat_names[i], tot_lat[i].cnt,
+				     avg, tot_lat[i].max_ns);
+	}
+
+	for (i = 0; i < PCIE_CNT_MAX; i++) {
+		len += sysfs_emit_at(buf, len, "cnt.%-16s %llu\n",
+				     exynos_pcie_cnt_names[i], tot_cnt[i]);
+	}
+
+	len += sysfs_emit_at(buf, len, "msi.cpus");
+	for_each_possible_cpu(cpu) {
+		const struct exynos_pcie_perf_pcpu *p =
+			&per_cpu(exynos_pcie_perf, cpu)[ch];
+
+		len += sysfs_emit_at(buf, len, " cpu%d=%llu", cpu,
+				     READ_ONCE(p->cnt[PCIE_CNT_MSI_IRQ]));
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+
+	return len;
+}
+
+static ssize_t perf_stat_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct exynos_pcie *exynos_pcie = dev_get_drvdata(dev);
+	int ch = exynos_pcie->ch_num;
+	int cpu;
+
+	if ((unsigned int)ch >= MAX_RC_NUM)
+		return -EINVAL;
+
+	for_each_possible_cpu(cpu)
+		memset(&per_cpu(exynos_pcie_perf, cpu)[ch], 0,
+		       sizeof(struct exynos_pcie_perf_pcpu));
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(perf_stat);
+#else
+static inline u64 pcie_perf_ts(void)
+{
+	return 0;
+}
+
+static inline void pcie_perf_lat_add(int ch, enum exynos_pcie_perf_lat_id id,
+				     u64 start_ns)
+{
+}
+
+static inline void pcie_perf_cnt_add(int ch, enum exynos_pcie_perf_cnt_id id,
+				     u64 delta)
+{
+}
+
+static inline void pcie_perf_cnt_inc(int ch, enum exynos_pcie_perf_cnt_id id)
+{
+}
+#endif
 
 struct exynos_pcie g_pcie_rc[MAX_RC_NUM];
 int pcie_is_linkup;	/* checkpatch: do not initialise globals to 0 */
@@ -1374,6 +1571,8 @@ static int check_exynos_pcie_reg_status(struct exynos_pcie *exynos_pcie,
 			break;
 	}
 	*cnt = i;
+	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_EST_UDELAY_ITERS,
+			  i + (status ? 1 : 0));
 
 	timestamp = ktime_sub(ktime_get(), timestamp);
 	dev_dbg(exynos_pcie->pci->dev, "elapsed time: %lld uS\n", ktime_to_us(timestamp));
@@ -1797,11 +1996,22 @@ static inline int create_pcie_sys_file(struct device *dev)
 		return ret;
 	}
 
+#if IS_ENABLED(CONFIG_CPIF_PERF_STAT)
+	ret = device_create_file(dev, &dev_attr_perf_stat);
+	if (ret) {
+		dev_err(dev, "couldn't create device file for perf_stat(%d)\n", ret);
+		return ret;
+	}
+#endif
+
 	return 0;
 }
 
 static inline void remove_pcie_sys_file(struct device *dev)
 {
+#if IS_ENABLED(CONFIG_CPIF_PERF_STAT)
+	device_remove_file(dev, &dev_attr_perf_stat);
+#endif
 	device_remove_file(dev, &dev_attr_pcie_rc_test);
 	device_remove_file(dev, &dev_attr_eom1);
 	device_remove_file(dev, &dev_attr_eom2);
@@ -3978,6 +4188,7 @@ static irqreturn_t exynos_pcie_rc_irq_handler(int irq, void *arg)
 			return IRQ_HANDLED;
 		}
 
+		pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_MSI_IRQ);
 		dw_handle_msi_irq(pp);
 
 		/* Mask & Clear MSI to pend MSI interrupt.
@@ -4141,6 +4352,7 @@ static void exynos_pcie_rc_send_pme_turn_off(struct exynos_pcie *exynos_pcie)
 	if (count >= MAX_L2_TIMEOUT)
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 			       "cannot receive ack message from EP");
+	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_PME_UDELAY_ITERS, count);
 
 	exynos_elbi_write(exynos_pcie, 0x0, XMIT_PME_TURNOFF);
 	logbuffer_log(exynos_pcie->log, "Xmit OFF sent");
@@ -4162,6 +4374,7 @@ static void exynos_pcie_rc_send_pme_turn_off(struct exynos_pcie *exynos_pcie)
 		count++;
 	} while (count < MAX_L2_TIMEOUT);
 
+	pcie_perf_cnt_add(exynos_pcie->ch_num, PCIE_CNT_PME_UDELAY_ITERS, count);
 	if (count >= MAX_L2_TIMEOUT)
 		logbuffer_logk(exynos_pcie->log, LOGLEVEL_ERR,
 			       "cannot receive L23_READY DLLP packet(0x%x)", val);
@@ -4179,6 +4392,7 @@ static int exynos_pcie_rc_establish_link(struct dw_pcie_rp *pp)
 	void __iomem *phy_base_regs = exynos_pcie->phy_base;
 	bool pll_lock, cdr_lock, oc_done;
 	int lock_cnt;
+	u64 perf_ts = pcie_perf_ts();
 
 retry:
 	logbuffer_log(exynos_pcie->log,
@@ -4213,6 +4427,7 @@ retry:
 	val = exynos_elbi_read(exynos_pcie, PCIE_SOFT_RESET);
 	val &= ~SOFT_PWR_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+	pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_EST_MDELAY);
 	mdelay(1);
 	val |= SOFT_PWR_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
@@ -4248,6 +4463,7 @@ retry:
 	usleep_range(10, 12);
 	val &= ~SOFT_NON_STICKY_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+	pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_EST_MDELAY);
 	mdelay(1);
 	val |= SOFT_NON_STICKY_RESET;
 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
@@ -4387,6 +4603,7 @@ retry:
 
 			exynos_elbi_write(exynos_pcie, 0x0, PCIE_APP_XFER_PENDING);
 
+			pcie_perf_lat_add(exynos_pcie->ch_num, PCIE_LAT_EST_LINK, perf_ts);
 			return -EPIPE;
 		}
 	} else {
@@ -4473,6 +4690,7 @@ retry:
 		exynos_elbi_write(exynos_pcie, 0x0, PCIE_APP_XFER_PENDING);
 	}
 
+	pcie_perf_lat_add(exynos_pcie->ch_num, PCIE_LAT_EST_LINK, perf_ts);
 	return 0;
 }
 
@@ -4484,6 +4702,8 @@ int exynos_pcie_rc_poweron(int ch_num)
 	struct device *dev;
 	int ret;
 	unsigned long flags;
+	bool did_pwron = false;
+	u64 perf_ts;
 
 	if (!exynos_pcie) {
 		pr_err("%s: ch#%d PCIe device is not loaded\n", __func__, ch_num);
@@ -4501,6 +4721,8 @@ int exynos_pcie_rc_poweron(int ch_num)
 	logbuffer_log(exynos_pcie->log, "start poweron, state: %d", exynos_pcie->state);
 
 	if (exynos_pcie->state == STATE_LINK_DOWN) {
+		did_pwron = true;
+		perf_ts = pcie_perf_ts();
 		if (exynos_pcie->use_phy_isol_con)
 			exynos_pcie_phy_isolation(exynos_pcie, PCIE_PHY_BYPASS);
 
@@ -4629,6 +4851,8 @@ int exynos_pcie_rc_poweron(int ch_num)
 
 	dev_dbg(dev, "end poweron, state: %d\n", exynos_pcie->state);
 	logbuffer_log(exynos_pcie->log, "end poweron, state: %d\n", exynos_pcie->state);
+	if (did_pwron)
+		pcie_perf_lat_add(ch_num, PCIE_LAT_PWRON, perf_ts);
 	mutex_unlock(&exynos_pcie->power_onoff_lock);
 
 	if (exynos_pcie->ch_num == 1) {
@@ -4652,6 +4876,8 @@ int exynos_pcie_rc_poweron(int ch_num)
 	return 0;
 
 poweron_fail:
+	if (did_pwron)
+		pcie_perf_lat_add(ch_num, PCIE_LAT_PWRON, perf_ts);
 	spin_lock_irqsave(&exynos_pcie->reg_lock, flags);
 	exynos_pcie->state = STATE_LINK_DOWN_TRY;
 	spin_unlock_irqrestore(&exynos_pcie->reg_lock, flags);
@@ -4676,6 +4902,8 @@ void exynos_pcie_rc_poweroff(int ch_num)
 	unsigned long flags, flags1;
 	struct pci_saved_state *newbackup;
 	u32 val;
+	u64 perf_ts = 0, conf_ts;
+	bool did_pwroff = false;
 
 	if (!exynos_pcie) {
 		pr_err("%s: ch#%d PCIe device is not loaded\n", __func__, ch_num);
@@ -4694,6 +4922,9 @@ void exynos_pcie_rc_poweroff(int ch_num)
 	if (exynos_pcie->state == STATE_LINK_UP ||
 	    exynos_pcie->state == STATE_LINK_DOWN_TRY) {
 		bool save_pci_state = (exynos_pcie->state == STATE_LINK_UP);
+
+		did_pwroff = true;
+		perf_ts = pcie_perf_ts();
 
 		spin_lock_irqsave(&exynos_pcie->reg_lock, flags1);
 		exynos_pcie->state = STATE_LINK_DOWN_TRY;
@@ -4726,6 +4957,7 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		}
 
 		spin_lock_irqsave(&exynos_pcie->conf_lock, flags);
+		conf_ts = pcie_perf_ts();
 		exynos_pcie->state = STATE_LINK_DOWN;
 		exynos_pcie_rc_send_pme_turn_off(exynos_pcie);
 		power_stats_update_down(exynos_pcie);
@@ -4763,6 +4995,7 @@ void exynos_pcie_rc_poweroff(int ch_num)
 		if (exynos_pcie->phy_ops.phy_all_pwrdn)
 			exynos_pcie->phy_ops.phy_all_pwrdn(exynos_pcie, exynos_pcie->ch_num);
 
+		pcie_perf_lat_add(ch_num, PCIE_LAT_POFF_CONF, conf_ts);
 		spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
 
 		exynos_pcie_rc_phy_clock_enable(pp, PCIE_DISABLE_CLOCK);
@@ -4800,6 +5033,8 @@ void exynos_pcie_rc_poweroff(int ch_num)
 
 	dev_dbg(dev, "end poweroff, state: %d\n", exynos_pcie->state);
 	logbuffer_log(exynos_pcie->log, "end poweroff, state: %d\n", exynos_pcie->state);
+	if (did_pwroff)
+		pcie_perf_lat_add(ch_num, PCIE_LAT_PWROFF, perf_ts);
 
 	mutex_unlock(&exynos_pcie->power_onoff_lock);
 }
@@ -4901,6 +5136,7 @@ int exynos_pcie_l1_exit(int ch_num)
 	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
 	u32 count = 0, ret = 0, val = 0;
 	unsigned long flags;
+	u64 perf_ts;
 
 	if (exynos_pcie->ep_device_type != EP_BCM_WIFI) {
 		pr_err("%s: EP is not EP_BCM_WIFI (not support l1_exit)\n", __func__);
@@ -4909,6 +5145,7 @@ int exynos_pcie_l1_exit(int ch_num)
 	}
 
 	spin_lock_irqsave(&exynos_pcie->pcie_l1_exit_lock, flags);
+	perf_ts = pcie_perf_ts();
 
 	if (exynos_pcie->l1ss_ctrl_id_state == 0) {
 		/* Set s/w L1 exit mode */
@@ -4942,6 +5179,8 @@ int exynos_pcie_l1_exit(int ch_num)
 		exynos_elbi_write(exynos_pcie, val, PCIE_APP_REQ_EXIT_L1_MODE);
 		/* 2. Reset app_req_exit_l1 Signal */
 		exynos_elbi_write(exynos_pcie, 0x0, PCIE_APP_REQ_EXIT_L1);
+		pcie_perf_cnt_add(ch_num, PCIE_CNT_L1_EXIT_ITERS, count);
+		pcie_perf_lat_add(ch_num, PCIE_LAT_L1_EXIT, perf_ts);
 	}
 
 	spin_unlock_irqrestore(&exynos_pcie->pcie_l1_exit_lock, flags);
@@ -4960,6 +5199,7 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 	int domain_num, aspm_l1_enable = PCI_EXP_LNKCTL_ASPM_L1;
 	struct pci_bus *ep_pci_bus;
 	u32 exp_cap_off = PCIE_CAP_OFFSET;
+	u64 conf_ts;
 
 	/* This function is only working with the devices which support L1SS */
 	if (exynos_pcie->ep_device_type != EP_SAMSUNG_MODEM &&
@@ -5022,15 +5262,18 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 		__func__, domain_num, ep_pci_bus);
 
 	spin_lock_irqsave(&exynos_pcie->conf_lock, flags);
+	conf_ts = pcie_perf_ts();
 	if (exynos_pcie->state != STATE_LINK_UP || !exynos_pcie->atu_ok) {
 		if (enable)
 			exynos_pcie->l1ss_ctrl_id_state &= ~(id);
 		else
 			exynos_pcie->l1ss_ctrl_id_state |= id;
+		pcie_perf_lat_add(exynos_pcie->ch_num, PCIE_LAT_L1SS_CONF, conf_ts);
 		spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
 		return -1;
 	}
 	if (enable) {
+		pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_L1SS_EN);
 		if (exynos_pcie->l1ss_force) {
 			enable &= ~LINK_L11_ENABLE;
 			if (exynos_pcie->l11_enable)
@@ -5216,6 +5459,7 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 			}
 		}
 	} else {	/* enable == 0 */
+		pcie_perf_cnt_inc(exynos_pcie->ch_num, PCIE_CNT_L1SS_DIS);
 		if (exynos_pcie->l1ss_ctrl_id_state) {
 			exynos_pcie->l1ss_ctrl_id_state |= id;
 		} else {
@@ -5299,6 +5543,7 @@ static int exynos_pcie_rc_set_l1ss(int enable, struct dw_pcie_rp *pp, int id)
 		}
 	}
 
+	pcie_perf_lat_add(exynos_pcie->ch_num, PCIE_LAT_L1SS_CONF, conf_ts);
 	spin_unlock_irqrestore(&exynos_pcie->conf_lock, flags);
 
 	dev_dbg(dev, "%s:L1SS_END(l1ss_ctrl_id_state=0x%x, id=0x%x, enable=%d)\n",
@@ -5720,6 +5965,7 @@ static irqreturn_t exynos_pcie_msi0_handler(int irq, void *arg)
 		return IRQ_HANDLED;
 	}
 
+	pcie_perf_cnt_inc(ch_num, PCIE_CNT_MSI_IRQ);
 	dw_handle_msi_irq(pp);
 	exynos_pcie_msi_post_process(pp);
 
@@ -5745,6 +5991,7 @@ static irqreturn_t exynos_pcie_msi1_handler(int irq, void *arg)
 		return IRQ_HANDLED;
 	}
 
+	pcie_perf_cnt_inc(ch_num, PCIE_CNT_MSI_IRQ);
 	if (msi_vec->msi_irq_handler != NULL)
 		msi_vec->msi_irq_handler(irq, msi_vec->context);
 
@@ -5772,6 +6019,7 @@ static irqreturn_t exynos_pcie_msi2_handler(int irq, void *arg)
 		return IRQ_HANDLED;
 	}
 
+	pcie_perf_cnt_inc(ch_num, PCIE_CNT_MSI_IRQ);
 	if (msi_vec->msi_irq_handler != NULL)
 		msi_vec->msi_irq_handler(irq, msi_vec->context);
 
@@ -5799,6 +6047,7 @@ static irqreturn_t exynos_pcie_msi3_handler(int irq, void *arg)
 		return IRQ_HANDLED;
 	}
 
+	pcie_perf_cnt_inc(ch_num, PCIE_CNT_MSI_IRQ);
 	if (msi_vec->msi_irq_handler != NULL)
 		msi_vec->msi_irq_handler(irq, msi_vec->context);
 
@@ -5826,6 +6075,7 @@ static irqreturn_t exynos_pcie_msi4_handler(int irq, void *arg)
 		return IRQ_HANDLED;
 	}
 
+	pcie_perf_cnt_inc(ch_num, PCIE_CNT_MSI_IRQ);
 	if (msi_vec->msi_irq_handler != NULL)
 		msi_vec->msi_irq_handler(irq, msi_vec->context);
 
