@@ -1838,8 +1838,11 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 		exynos_pcie_set_ready_cto_recovery(mc->pcie_ch_num);
 
 	exynos_pcie_set_msi_ctrl_addr(mc->pcie_ch_num, shm_get_msi_base());
-	if (exynos_pcie_poweron(mc->pcie_ch_num, (boot_on ? 1 : 3), (boot_on ? 1 : 2)) != 0)
+	if (exynos_pcie_poweron(mc->pcie_ch_num, (boot_on ? 1 : 3), (boot_on ? 1 : 2)) != 0) {
+		if (cpif_wake_lock_active(mc->ws))
+			cpif_wake_unlock(mc->ws);
 		goto exit;
+	}
 
 	mc->pcie_powered_on = true;
 
