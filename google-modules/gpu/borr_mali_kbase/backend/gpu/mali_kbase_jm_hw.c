@@ -394,8 +394,10 @@ void kbase_job_done(struct kbase_device *kbdev, u32 done)
 			kbase_reg_write32(kbdev, JOB_CONTROL_ENUM(JOB_IRQ_CLEAR),
 					  done & ((1u << i) | (1u << (i + 16))));
 			active = kbase_reg_read32(kbdev, JOB_CONTROL_ENUM(JOB_IRQ_JS_STATE));
+			nr_done = kbase_backend_nr_atoms_submitted(kbdev, i);
 
-			if (((active >> i) & 1) == 0 && (((done >> (i + 16)) & 1) == 0)) {
+			if (nr_done > 1 && ((active >> i) & 1) == 0 &&
+			    (((done >> (i + 16)) & 1) == 0)) {
 				/* There is a potential race we must work
 				 * around:
 				 *
@@ -451,7 +453,6 @@ void kbase_job_done(struct kbase_device *kbdev, u32 done)
 
 			dev_dbg(kbdev->dev, "Job ended with status 0x%08X\n", completion_code);
 
-			nr_done = kbase_backend_nr_atoms_submitted(kbdev, i);
 			nr_done -= (active >> i) & 1;
 			nr_done -= (active >> (i + 16)) & 1;
 
