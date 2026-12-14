@@ -995,14 +995,12 @@ static inline void shmem_start_timers(struct mem_link_device *mld)
 static inline void cancel_tx_timer(struct mem_link_device *mld,
 				   struct hrtimer *timer)
 {
-	struct link_device *ld = &mld->link_dev;
-	struct modem_ctl *mc = ld->mc;
-	unsigned long flags;
-
-	spin_lock_irqsave(&mc->tx_timer_lock, flags);
-	if (hrtimer_active(timer))
-		hrtimer_cancel(timer);
-	spin_unlock_irqrestore(&mc->tx_timer_lock, flags);
+	/*
+	 * hrtimer_cancel() waits for a running callback to complete; holding
+	 * mc->tx_timer_lock across it deadlocks if the timer handler acquires
+	 * the same lock on another CPU.
+	 */
+	hrtimer_cancel(timer);
 }
 
 static inline void shmem_stop_timers(struct mem_link_device *mld)
