@@ -572,6 +572,7 @@ int pktproc_create_ul(struct platform_device *pdev, struct mem_link_device *mld,
 		if ((last_q_desc_offset + q->desc_size) > ppa_ul->desc_rgn_size) {
 			mif_err("Descriptor overflow. 0x%08x + 0x%08x > 0x%08lx\n",
 				last_q_desc_offset, q->desc_size, ppa_ul->desc_rgn_size);
+			ret = -EINVAL;
 			goto create_error;
 		}
 
@@ -627,8 +628,10 @@ int pktproc_create_ul(struct platform_device *pdev, struct mem_link_device *mld,
 	return 0;
 
 create_error:
-	for (i = 0; i < ppa_ul->num_queue; i++)
+	for (i = 0; i < ppa_ul->num_queue; i++) {
 		kfree(ppa_ul->q[i]);
+		ppa_ul->q[i] = NULL;
+	}
 
 	if (!ppa_ul->info_rgn_cached && ppa_ul->info_vbase)
 		vunmap(ppa_ul->info_vbase);
