@@ -29,9 +29,16 @@ module_param(lwis_anchorage_debug, bool, 0644);
 /* Uncomment to let kernel panic when IOMMU hits a page fault. */
 /* #define ENABLE_PAGE_FAULT_PANIC */
 
+static int lwis_iommu_fault_handler(struct iommu_domain *domain,
+				    struct device *dev, unsigned long iova,
+				    int flags, void *token);
+static bool device_support_bts(struct lwis_device *lwis_dev);
+
 int lwis_platform_probe(struct lwis_device *lwis_dev)
 {
 	struct lwis_platform *platform;
+	struct iommu_domain *domain;
+	int iommus_len = 0;
 	int i;
 
 	if (!lwis_dev)
@@ -47,6 +54,12 @@ int lwis_platform_probe(struct lwis_device *lwis_dev)
 	/* Enable runtime power management for the platform device */
 	pm_runtime_enable(lwis_dev->k_dev);
 
+	if (of_find_property(lwis_dev->k_dev->of_node, "iommus", &iommus_len) && iommus_len) {
+		domain = iommu_get_domain_for_dev(lwis_dev->k_dev);
+		if (domain && !domain->handler)
+			iommu_set_fault_handler(domain, lwis_iommu_fault_handler, lwis_dev);
+	}
+
 	/* Only IOREG devices will access DMA resources */
 	if (lwis_dev->type != DEVICE_TYPE_IOREG)
 		return 0;
@@ -61,6 +74,12 @@ int lwis_platform_probe(struct lwis_device *lwis_dev)
 		}
 	}
 
+	if (device_support_bts(lwis_dev) && lwis_dev->bts_scenario_name) {
+		lwis_dev->bts_scenario = bts_get_scenindex(lwis_dev->bts_scenario_name);
+		if (!lwis_dev->bts_scenario)
+			dev_err(lwis_dev->dev, "Failed to get default camera BTS scenario.\n");
+	}
+
 	return 0;
 }
 
@@ -72,6 +91,13 @@ static int lwis_iommu_fault_handler(struct iommu_domain *domain,
 	struct of_phandle_iterator it;
 	struct lwis_device *lwis_dev = token;
 	struct lwis_mem_page_fault_event_payload event_payload;
+
+	if (dev && dev->driver && !strncmp(dev->driver->name, "lwis-", 5)) {
+		struct lwis_device *fault_dev = dev_get_drvdata(dev);
+
+		if (fault_dev)
+			lwis_dev = fault_dev;
+	}
 
 	if (!lwis_dev)
 		return -EAGAIN;
@@ -88,8 +114,8 @@ static int lwis_iommu_fault_handler(struct iommu_domain *domain,
 			port_name, iommus_reg);
 		pr_err("\n");
 	}
-	pr_err("IOMMU Page Fault at Address: 0x%p Flag: 0x%08x. Check dmesg for sysmmu errors\n",
-	       (void *)iova, flags);
+	pr_err("IOMMU Page Fault at Address: %#lx Flag: 0x%08x. Check dmesg for sysmmu errors\n",
+	       iova, flags);
 	pr_err("\n");
 	lwis_debug_print_transaction_info(lwis_dev);
 	pr_err("\n");
@@ -127,9 +153,7 @@ static bool device_support_bts(struct lwis_device *lwis_dev)
 int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 {
 	int ret;
-	int iommus_len = 0;
 	struct lwis_platform *platform;
-	struct iommu_domain *domain;
 
 	const int core_clock_qos = 67000;
 	/* const int hpg_qos = 1; */
@@ -146,16 +170,6 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 	if (ret < 0) {
 		pr_err("Unable to enable platform device\n");
 		return ret;
-	}
-
-	if (of_find_property(lwis_dev->k_dev->of_node, "iommus", &iommus_len) && iommus_len) {
-		/* Activate IOMMU for the platform device */
-		domain = iommu_get_domain_for_dev(lwis_dev->k_dev);
-		if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
-			/* Used just for logging. */
-			iommu_set_fault_handler(domain,
-						lwis_iommu_fault_handler,
-						lwis_dev);
 	}
 
 	if (lwis_dev->clock_family != CLOCK_FAMILY_INVALID &&
@@ -177,7 +191,6 @@ int lwis_platform_device_enable(struct lwis_device *lwis_dev)
 	}
 
 	if (device_support_bts(lwis_dev) && lwis_dev->bts_scenario_name) {
-		lwis_dev->bts_scenario = bts_get_scenindex(lwis_dev->bts_scenario_name);
 		if (!lwis_dev->bts_scenario) {
 			dev_err(lwis_dev->dev, "Failed to get default camera BTS scenario.\n");
 			ret = -EINVAL;
@@ -202,6 +215,8 @@ err_put_pm:
 int lwis_platform_device_disable(struct lwis_device *lwis_dev)
 {
 	struct lwis_platform *platform;
+	struct bts_bw zero_bw = {};
+	int i;
 
 	if (!lwis_dev)
 		return -ENODEV;
@@ -209,6 +224,12 @@ int lwis_platform_device_disable(struct lwis_device *lwis_dev)
 	platform = lwis_dev->platform;
 	if (!platform)
 		return -ENODEV;
+
+	/* Clear any outstanding BTS bandwidth votes for this device. */
+	for (i = 0; i < lwis_dev->bts_block_num && i < MAX_BTS_BLOCK_NUM; i++) {
+		if (lwis_dev->bts_indexes[i] != BTS_UNSUPPORTED)
+			bts_update_bw(lwis_dev->bts_indexes[i], zero_bw);
+	}
 
 	mutex_lock(&platform->qos_lock);
 	if (platform->bts_scenario_active) {
