@@ -43,6 +43,7 @@
 #if IS_ENABLED(CONFIG_EXYNOS_DIT)
 #include "dit.h"
 #endif
+#include "cpif_perf_stat.h"
 #include "direct_dm.h"
 #if IS_ENABLED(CONFIG_BOOT_DEVICE_SPI)
 #include "boot_device_spi.h"
@@ -1186,6 +1187,7 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 	unsigned long flags;
 	unsigned int count;
 	int ret, i;
+	u64 perf_ts = cpif_perf_ts();
 
 	for (i = 0; i < ppa_ul->num_queue; i++) {
 		struct pktproc_queue_ul *q = ppa_ul->q[i];
@@ -1241,6 +1243,10 @@ static enum hrtimer_restart pktproc_tx_timer_func(struct hrtimer *timer)
 		spin_unlock_irqrestore(&mc->tx_timer_lock, flags);
 	}
 
+	if (!need_irq && !need_schedule)
+		cpif_perf_cnt_inc(CPIF_CNT_TX_TMR_IDLE);
+	cpif_perf_lat_add(CPIF_LAT_TX_TMR, perf_ts);
+
 	return HRTIMER_NORESTART;
 }
 
@@ -1284,6 +1290,7 @@ static int xmit_ipc_to_pktproc(struct mem_link_device *mld, struct sk_buff *skb)
 	int ret = -EBUSY;
 	unsigned long flags;
 	bool icmp_pkt = false;
+	u64 perf_ts = cpif_perf_ts();
 
 	if (ppa_ul->padding_required)
 		len = skb->len + CP_PADDING;
@@ -1325,6 +1332,8 @@ static int xmit_ipc_to_pktproc(struct mem_link_device *mld, struct sk_buff *skb)
 	if (spin_trylock_irqsave(&q->lock, flags)) {
 		ret = q->send_packet(q, skb);
 		spin_unlock_irqrestore(&q->lock, flags);
+	} else {
+		cpif_perf_cnt_inc(CPIF_CNT_TX_TRYLOCK_FAIL);
 	}
 
 	if (unlikely(ret < 0)) {
@@ -1334,6 +1343,7 @@ static int xmit_ipc_to_pktproc(struct mem_link_device *mld, struct sk_buff *skb)
 			return ret;
 		}
 
+		cpif_perf_cnt_inc(CPIF_CNT_TX_Q_STOP);
 		pktproc_ul_q_stop(q);
 		goto exit;
 	}
@@ -1352,6 +1362,7 @@ exit:
 		/* start timer even on error */
 		start_tx_timer(mld, &mld->pktproc_tx_timer);
 
+	cpif_perf_lat_add(CPIF_LAT_TX_PP, perf_ts);
 	return ret;
 }
 #endif /* CONFIG_CP_PKTPROC_UL */
@@ -1781,9 +1792,12 @@ static int legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ip
 		 */
 		rcvd += skb->len;
 
+		cpif_perf_cnt_inc(CPIF_CNT_LEG_RX_PKTS);
 		if (ld->is_ps_ch(ch)) {
 			budget--;
 			*work_done += 1;
+		} else {
+			cpif_perf_cnt_inc(CPIF_CNT_LEG_RX_UNBOUNDED);
 		}
 
 		pass_skb_to_demux(mld, skb);
@@ -2524,7 +2538,9 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	int ret = 0;
 	int total_budget = budget;
 	u32 qlen = 0;
+	u64 perf_ts = cpif_perf_ts();
 
+	cpif_perf_cnt_inc(CPIF_CNT_NAPI_POLL);
 	mld->rx_poll_count++;
 
 #if IS_ENABLED(CONFIG_CP_PKTPROC)
@@ -2612,16 +2628,19 @@ static int mld_rx_int_poll(struct napi_struct *napi, int budget)
 	if (total_ps_rcvd < total_budget) {
 		if (napi_complete_done(napi, total_ps_rcvd))
 			ld->enable_rx_int(ld);
+		cpif_perf_lat_add(CPIF_LAT_NAPI, perf_ts);
 		return total_ps_rcvd;
 	}
 
 keep_poll:
+	cpif_perf_lat_add(CPIF_LAT_NAPI, perf_ts);
 	return total_budget;
 
 dummy_poll_complete:
 	napi_complete(napi);
 	ld->enable_rx_int(ld);
 
+	cpif_perf_lat_add(CPIF_LAT_NAPI, perf_ts);
 	return 0;
 }
 
@@ -2934,6 +2953,7 @@ static int shmem_enqueue_snapshot(struct mem_link_device *mld)
 	struct link_device *ld = &mld->link_dev;
 	struct modem_ctl *mc = ld->mc;
 
+	cpif_perf_cnt_inc(CPIF_CNT_MSB_ALLOC);
 	msb = mem_take_snapshot(mld, RX);
 	if (!msb)
 		return -ENOMEM;

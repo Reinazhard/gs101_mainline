@@ -50,6 +50,7 @@
 #include "modem_prj.h"
 #include "modem_variation.h"
 #include "modem_utils.h"
+#include "cpif_perf_stat.h"
 #include "modem_toe_device.h"
 
 #if IS_ENABLED(CONFIG_MODEM_IF_LEGACY_QOS)
@@ -710,6 +711,9 @@ static DEVICE_ATTR_RO(modem_state);
 static struct attribute *modem_attrs[] = {
 	&dev_attr_do_cp_crash.attr,
 	&dev_attr_modem_state.attr,
+#if IS_ENABLED(CONFIG_CPIF_PERF_STAT)
+	&cpif_dev_attr_perf_stat.attr,
+#endif
 	NULL,
 };
 ATTRIBUTE_GROUPS(modem);

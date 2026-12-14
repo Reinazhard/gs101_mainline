@@ -33,3 +33,16 @@ config LWIS_PERF_STAT
 	  hard-IRQ handling, register I/O, IOCTLs, transactions, event queues,
 	  fences, DMA buffers, and DPM QoS. Writing to the attribute resets
 	  all counters. Disable for production builds to avoid overhead.
+
+config CPIF_PERF_STAT
+	bool "CPIF and Exynos PCIe RC sysfs performance statistics"
+	default n
+	help
+	  Expose per-CPU hot-path latency and event counters for the S5300
+	  CPIF modem interface driver at /sys/devices/platform/cpif/perf_stat
+	  and for the Exynos PCIe RC driver at
+	  /sys/devices/platform/*.pcie/perf_stat. Counters cover PCIe doorbell
+	  and link power-on/off stalls, conf_lock IRQ-off durations, L1SS and
+	  L1 exit stalls, NAPI and PktProc RX/TX hot paths, and per-CPU IRQ
+	  and NAPI distribution. Writing to either attribute resets its
+	  counters. Disable for production builds to avoid overhead.

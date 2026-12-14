@@ -37,6 +37,7 @@
 #include "modem_utils.h"
 #include "modem_ctrl.h"
 #include "s51xx_pcie.h"
+#include "cpif_perf_stat.h"
 
 static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
 {
@@ -44,6 +45,7 @@ static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
 	u32 val1, val2, val3, val4;
 
 	/* EP config. full dump: */
+	cpif_perf_cnt_add(CPIF_CNT_EP_CFG_RD, 20);
 	for (i = 0x0; i < 0x50; i += 0x10) {
 		pci_read_config_dword(pdev, i, &val1);
 		pci_read_config_dword(pdev, i + 0x4, &val2);
@@ -62,6 +64,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 	u32 reg, count = 0;
 	int cnt = 0;
 	u16 cmd;
+	u64 perf_ts = cpif_perf_ts();
 
 	if (!s51xx_pcie || !s51xx_pcie->doorbell_addr) {
 		mif_err_limited("Can't send Interrupt (doorbell_addr is NULL)!\n");
@@ -84,6 +87,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 		goto check_cpl_timeout;
 	}
 
+	cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
 	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
 	if ((((cmd & PCI_COMMAND_MEMORY) == 0) ||
 			(cmd & PCI_COMMAND_MASTER) == 0) || (cmd == 0xffff)) {
@@ -95,6 +99,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 			/* set bme bit */
 			pci_set_master(pdev);
 
+			cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
 			pci_read_config_word(pdev, PCI_COMMAND, &cmd);
 			mif_info("cmd reg = 0x%04x\n", cmd);
 
@@ -102,6 +107,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 			cmd |= PCI_COMMAND_MEMORY;
 			pci_write_config_word(pdev, PCI_COMMAND, cmd);
 
+			cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
 			pci_read_config_word(pdev, PCI_COMMAND, &cmd);
 			mif_info("cmd reg = 0x%04x\n", cmd);
 
@@ -130,6 +136,7 @@ send_doorbell_again:
 	 */
 
 	if (reg == 0xffffffff) {
+		cpif_perf_cnt_inc(CPIF_CNT_DB_RETRY);
 		count++;
 		if (count < 100) {
 			if (!in_interrupt())
@@ -137,6 +144,7 @@ send_doorbell_again:
 			else {
 				mif_err_limited("Can't send doorbell in interrupt mode (0x%08X)\n",
 						reg);
+				cpif_perf_lat_add(CPIF_LAT_DB, perf_ts);
 				return 0;
 			}
 
@@ -150,6 +158,7 @@ send_doorbell_again:
 		goto check_cpl_timeout;
 	}
 
+	cpif_perf_lat_add(CPIF_LAT_DB, perf_ts);
 	return 0;
 
 check_cpl_timeout:
@@ -160,6 +169,7 @@ check_cpl_timeout:
 	else
 		exynos_pcie_rc_force_linkdown_work(s51xx_pcie->pcie_channel_num);
 
+	cpif_perf_lat_add(CPIF_LAT_DB, perf_ts);
 	return 0;
 }
 
@@ -298,6 +308,7 @@ int s51xx_check_pcie_link_status(int ch_num)
 
 void s51xx_pcie_l1ss_ctrl(int enable, int ch_num)
 {
+	cpif_perf_cnt_inc(CPIF_CNT_L1SS_CALLS);
 	exynos_pcie_rc_l1ss_ctrl(enable, PCIE_L1SS_CTRL_MODEM_IF, ch_num);
 }
 
@@ -484,6 +495,7 @@ void print_msi_register(struct pci_dev *pdev)
 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
 	u32 msi_val;
 
+	cpif_perf_cnt_add(CPIF_CNT_EP_CFG_RD, 3);
 	pci_read_config_dword(pdev, 0x50, &msi_val);
 	mif_debug("MSI Control Reg(0x50) : 0x%x\n", msi_val);
 	pci_read_config_dword(pdev, 0x54, &msi_val);
@@ -504,6 +516,7 @@ void print_msi_register(struct pci_dev *pdev)
 		mif_debug("exynos_pcie_msi_init_ext is not implemented\n");
 		/* exynos_pcie_msi_init_ext(s51xx_pcie.pcie_channel_num); */
 
+		cpif_perf_cnt_add(CPIF_CNT_EP_CFG_RD, 3);
 		pci_read_config_dword(pdev, 0x50, &msi_val);
 		mif_debug("Recheck - MSI Control Reg : 0x%x (0x50)\n", msi_val);
 		pci_read_config_dword(pdev, 0x54, &msi_val);

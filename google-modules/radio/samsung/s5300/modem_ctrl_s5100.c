@@ -39,6 +39,7 @@
 #include "link_device.h"
 #include "link_device_memory.h"
 #include "s51xx_pcie.h"
+#include "cpif_perf_stat.h"
 
 #if IS_ENABLED(CONFIG_EXYNOS_BUSMONITOR)
 #include <linux/exynos-busmon.h>
@@ -1656,10 +1657,13 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 	struct mem_link_device *mld = to_mem_link_device(ld);
 	bool force_crash = false;
 	bool in_pcie_recovery = false;
+	bool did_work = false;
 	unsigned long flags;
+	u64 perf_ts;
 
 	mutex_lock(&mc->pcie_onoff_lock);
 	mutex_lock(&mc->pcie_check_lock);
+	perf_ts = cpif_perf_ts();
 	mif_debug("+++\n");
 
 	if (!mc->pcie_powered_on &&
@@ -1675,6 +1679,7 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 		spin_lock_irqsave(&mc->pcie_tx_lock, flags);
 		/* wait Tx done if it is running */
 		spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
+		cpif_perf_cnt_inc(CPIF_CNT_POFF_SLEEP30);
 		msleep(30);
 		if (check_mem_link_tx_pending(mld) ||
 			mif_gpio_get_value(&mc->cp_gpio[CP_GPIO_CP2AP_WAKEUP], true) == 1) {
@@ -1716,6 +1721,7 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 	}
 
 	mc->pcie_powered_on = false;
+	did_work = true;
 
 	if (mc->s51xx_pdev != NULL && (mc->phone_state == STATE_ONLINE ||
 				mc->phone_state == STATE_BOOTING)) {
@@ -1735,6 +1741,8 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
 		cpif_wake_unlock(mc->ws);
 
 exit:
+	if (did_work)
+		cpif_perf_lat_add(CPIF_LAT_PWR_OFF, perf_ts);
 	mif_debug("---\n");
 	mutex_unlock(&mc->pcie_check_lock);
 	mutex_unlock(&mc->pcie_onoff_lock);
@@ -1766,7 +1774,9 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 	struct link_device *ld;
 	struct mem_link_device *mld;
 	bool force_crash = false;
+	bool did_work = false;
 	unsigned long flags;
+	u64 perf_ts;
 
 	if (mc == NULL) {
 		mif_err("Skip pci power on: mc is NULL\n");
@@ -1783,6 +1793,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 
 	mutex_lock(&mc->pcie_onoff_lock);
 	mutex_lock(&mc->pcie_check_lock);
+	perf_ts = cpif_perf_ts();
 	mif_debug("+++\n");
 	if (mc->pcie_powered_on &&
 			(s51xx_check_pcie_link_status(mc->pcie_ch_num) != 0)) {
@@ -1803,6 +1814,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 
 	if (!cpif_wake_lock_active(mc->ws))
 		cpif_wake_lock(mc->ws);
+	did_work = true;
 
 	if (!boot_on)
 		mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP], 1, 5);
@@ -1857,6 +1869,8 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 #endif
 
 exit:
+	if (did_work)
+		cpif_perf_lat_add(CPIF_LAT_PWR_ON, perf_ts);
 	mif_debug("---\n");
 	mutex_unlock(&mc->pcie_check_lock);
 	mutex_unlock(&mc->pcie_onoff_lock);
@@ -1897,8 +1911,11 @@ void s5100_set_pcie_irq_affinity(struct modem_ctl *mc)
 	}
 #endif
 
-	if (mld->msi_irq_base)
+	if (mld->msi_irq_base) {
+		if (mld->msi_irq_base_cpu == 0)
+			cpif_perf_cnt_inc(CPIF_CNT_IRQ_PIN_CPU0);
 		irq_set_affinity_hint(mld->msi_irq_base, cpumask_of(mld->msi_irq_base_cpu));
+	}
 }
 
 int s5100_set_outbound_atu(struct modem_ctl *mc, struct cp_btl *btl, loff_t *pos, u32 map_size)

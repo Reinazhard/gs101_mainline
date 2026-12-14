@@ -36,6 +36,7 @@
 #include "modem_prj.h"
 #include "modem_utils.h"
 #include "cpif_version.h"
+#include "cpif_perf_stat.h"
 
 #define TX_SEPARATOR	"cpif: >>>>>>>>>> Outgoing packet\n"
 #define RX_SEPARATOR	"cpif: Incoming packet <<<<<<<<<<\n"
@@ -627,8 +628,11 @@ bool mif_gpio_set_value(struct cpif_gpio *gpio, int value, unsigned int delay_ms
 	if (!strcmp(gpio->label, "AP2CP_PM_WRST_N") || !strcmp(gpio->label, "AP2CP_CP_WRST_N"))
 		mif_info("SET GPIO %s = %d (wait %dms, dup %d)\n", gpio->label, value, delay_ms, dup);
 
-	if (delay_ms > 0 && !dup)
+	if (delay_ms > 0 && !dup) {
+		cpif_perf_cnt_inc(CPIF_CNT_GPIO_MDELAY);
+		cpif_perf_cnt_add(CPIF_CNT_GPIO_MDELAY_MS, delay_ms);
 		mdelay(delay_ms);
+	}
 
 	return (!dup);
 }

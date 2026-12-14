@@ -20,6 +20,7 @@
 #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU)
 #include "link_device_pcie_iommu.h"
 #endif
+#include "cpif_perf_stat.h"
 
 static struct pktproc_perftest_data perftest_data[PERFTEST_MODE_MAX] = {
 	{
@@ -426,6 +427,7 @@ static int pktproc_fill_data_addr_without_bm(struct pktproc_queue *q)
 			q->q_idx, fore, *q->rear_ptr, q->done_ptr);
 
 	spin_lock_irqsave(&q->lock, flags);
+	cpif_perf_cnt_inc(CPIF_CNT_RX_REFILL_LOCK);
 
 	if (q->ppa->buff_rgn_cached) {
 		space = circ_get_space(q->num_desc, fore, q->done_ptr);
@@ -509,6 +511,7 @@ dma_map:
 	pp_debug("Q:%d fore/rear/done:%d/%d/%d\n",
 			q->q_idx, *q->fore_ptr, *q->rear_ptr, q->done_ptr);
 
+	cpif_perf_cnt_add(CPIF_CNT_RX_REFILL_DESC, i);
 	spin_unlock_irqrestore(&q->lock, flags);
 
 	return 0;
@@ -518,9 +521,12 @@ static int pktproc_update_fore_ptr(struct pktproc_queue *q, u32 count)
 {
 	int ret = 0;
 	unsigned long flags;
+	u64 perf_ts;
 
 	if (!count)
 		return 0;
+
+	perf_ts = cpif_perf_ts();
 
 	if (q->ppa->buff_rgn_cached) {
 		ret = q->alloc_rx_buf(q);
@@ -528,10 +534,12 @@ static int pktproc_update_fore_ptr(struct pktproc_queue *q, u32 count)
 			mif_err_limited("alloc_rx_buf() error %d Q%d\n", ret, q->q_idx);
 	} else {
 		spin_lock_irqsave(&q->lock, flags);
+		cpif_perf_cnt_inc(CPIF_CNT_RX_REFILL_LOCK);
 		*q->fore_ptr = circ_new_ptr(q->num_desc, *q->fore_ptr, count);
 		spin_unlock_irqrestore(&q->lock, flags);
 	}
 
+	cpif_perf_lat_add(CPIF_LAT_RX_REFILL, perf_ts);
 	return ret;
 }
 

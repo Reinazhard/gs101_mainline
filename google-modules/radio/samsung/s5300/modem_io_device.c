@@ -26,6 +26,7 @@
 #include "modem_utils.h"
 #include "modem_dump.h"
 #include "modem_toe_device.h"
+#include "cpif_perf_stat.h"
 
 static ssize_t waketime_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
@@ -514,6 +515,7 @@ static int io_dev_recv_skb_single_from_link_dev(struct io_device *iod,
 {
 	int err;
 
+	cpif_perf_cnt_inc(CPIF_CNT_RX_WAKELOCK);
 	cpif_wake_lock_timeout(iod->ws, iod->waketime ?: msecs_to_jiffies(200));
 
 	if (skbpriv(skb)->lnk_hdr && ld->aligned) {
@@ -546,6 +548,7 @@ static int io_dev_recv_net_skb_from_link_dev(struct io_device *iod,
 		return -ENODEV;
 	}
 
+	cpif_perf_cnt_inc(CPIF_CNT_RX_WAKELOCK);
 	cpif_wake_lock_timeout(iod->ws, iod->waketime ?: msecs_to_jiffies(200));
 
 	return rx_multi_pdp(skb);
