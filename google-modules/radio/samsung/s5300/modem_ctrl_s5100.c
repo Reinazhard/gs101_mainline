@@ -1548,19 +1548,27 @@ static int trigger_cp_crash(struct modem_ctl *mc)
 
 int s5100_force_crash_exit_ext(enum crash_type type)
 {
-	struct link_device *ld = get_current_link(g_mc->bootd);
+	struct link_device *ld;
 
+	if (!g_mc || !g_mc->bootd)
+		return -ENODEV;
+
+	ld = get_current_link(g_mc->bootd);
 	ld->crash_reason.type = type;
 
-	if (g_mc)
-		g_mc->ops.trigger_cp_crash(g_mc);
+	g_mc->ops.trigger_cp_crash(g_mc);
 
 	return 0;
 }
 
 static int s5100_force_crash_exit_ext_reason(const char *buf)
 {
-	struct link_device *ld = get_current_link(g_mc->bootd);
+	struct link_device *ld;
+
+	if (!g_mc || !g_mc->bootd)
+		return -ENODEV;
+
+	ld = get_current_link(g_mc->bootd);
 
 	if (strlen(buf) > 0)
 		strscpy(ld->crash_reason.string, buf, CP_CRASH_INFO_SIZE);
