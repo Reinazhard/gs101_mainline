@@ -125,56 +125,60 @@ static int list_transactions(struct lwis_client *client, char *buffer, size_t bu
 static int list_allocated_buffers(struct lwis_client *client, char *buffer, size_t buffer_size)
 {
 	struct lwis_allocated_buffer *alloc_buffer;
+	unsigned long flags;
 	int i;
 	int idx = 0;
 	int count;
 
-	if (hash_empty(client->allocated_buffers))
+	spin_lock_irqsave(&client->buffer_lock, flags);
+	if (hash_empty(client->allocated_buffers)) {
+		spin_unlock_irqrestore(&client->buffer_lock, flags);
 		return scnprintf(buffer, buffer_size, "Allocated buffers: None\n");
+	}
 
 	count = scnprintf(buffer, buffer_size, "Allocated buffers:\n");
 	hash_for_each(client->allocated_buffers, i, alloc_buffer, node) {
 		count += scnprintf(buffer + count, buffer_size - count, "[%2d] FD: %d Size: %zu\n",
 				   ++idx, alloc_buffer->fd, alloc_buffer->size);
 	}
+	spin_unlock_irqrestore(&client->buffer_lock, flags);
 	return count;
 }
 
 static int list_enrolled_buffers(struct lwis_client *client, char *buffer, size_t buffer_size)
 {
-	struct lwis_buffer_enrollment_list *enrollment_list;
-	struct list_head *it_enrollment;
 	struct lwis_enrolled_buffer *enrolled_buffer;
 	dma_addr_t end_dma_vaddr;
+	unsigned long flags;
 	int i;
 	int idx = 0;
 	int count;
 
-	if (hash_empty(client->enrolled_buffers))
+	spin_lock_irqsave(&client->buffer_lock, flags);
+	if (hash_empty(client->enrolled_buffers)) {
+		spin_unlock_irqrestore(&client->buffer_lock, flags);
 		return scnprintf(buffer, buffer_size, "Enrolled buffers: None\n");
+	}
 
 	count = scnprintf(buffer, buffer_size, "Enrolled buffers:\n");
-	hash_for_each(client->enrolled_buffers, i, enrollment_list, node) {
-		list_for_each(it_enrollment, &enrollment_list->list) {
-			enrolled_buffer =
-				list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
-			if (IS_ERR_VALUE(enrolled_buffer->info.dma_vaddr)) {
-				count += scnprintf(buffer + count, buffer_size - count,
-						   "Enrolled buffers: dma_vaddr %pad is invalid\n",
-						   &enrolled_buffer->info.dma_vaddr);
-				continue;
-			}
-			end_dma_vaddr = enrolled_buffer->info.dma_vaddr +
-					(enrolled_buffer->dma_buf->size - 1);
+	hash_for_each(client->enrolled_buffers, i, enrolled_buffer, node) {
+		if (IS_ERR_VALUE(enrolled_buffer->info.dma_vaddr)) {
 			count += scnprintf(buffer + count, buffer_size - count,
-					   "[%2d] FD: %d Mode: %s%s Addr:[%pad ~ %pad] Size: %zu\n",
-					   idx++, enrolled_buffer->info.fd,
-					   enrolled_buffer->info.dma_read ? "r" : "",
-					   enrolled_buffer->info.dma_write ? "w" : "",
-					   &enrolled_buffer->info.dma_vaddr, &end_dma_vaddr,
-					   enrolled_buffer->dma_buf->size);
+					   "Enrolled buffers: dma_vaddr %pad is invalid\n",
+					   &enrolled_buffer->info.dma_vaddr);
+			continue;
 		}
+		end_dma_vaddr = enrolled_buffer->info.dma_vaddr +
+				(enrolled_buffer->dma_buf->size - 1);
+		count += scnprintf(buffer + count, buffer_size - count,
+				   "[%2d] FD: %d Mode: %s%s Addr:[%pad ~ %pad] Size: %zu\n",
+				   idx++, enrolled_buffer->info.fd,
+				   enrolled_buffer->info.dma_read ? "r" : "",
+				   enrolled_buffer->info.dma_write ? "w" : "",
+				   &enrolled_buffer->info.dma_vaddr, &end_dma_vaddr,
+				   enrolled_buffer->dma_buf->size);
 	}
+	spin_unlock_irqrestore(&client->buffer_lock, flags);
 	return count;
 }
 

@@ -967,9 +967,7 @@ static int cmd_dma_buffer_enroll(struct lwis_client *lwis_client, struct lwis_cm
 	buffer->info.dma_read = buf_info.info.dma_read;
 	buffer->info.dma_write = buf_info.info.dma_write;
 
-	mutex_lock(&lwis_client->lock);
 	ret = lwis_buffer_enroll(lwis_client, buffer);
-	mutex_unlock(&lwis_client->lock);
 	if (ret) {
 		dev_err(lwis_dev->dev, "Failed to enroll buffer\n");
 		goto error_enroll;
@@ -981,9 +979,7 @@ static int cmd_dma_buffer_enroll(struct lwis_client *lwis_client, struct lwis_cm
 	buf_info.header.ret_code = ret;
 	ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)&buf_info, sizeof(buf_info));
 	if (ret) {
-		mutex_lock(&lwis_client->lock);
 		lwis_buffer_disenroll(lwis_client, buffer);
-		mutex_unlock(&lwis_client->lock);
 		goto error_enroll;
 	}
 
@@ -1000,7 +996,6 @@ static int cmd_dma_buffer_disenroll(struct lwis_client *lwis_client, struct lwis
 {
 	int ret = 0;
 	struct lwis_cmd_dma_buffer_disenroll info;
-	struct lwis_enrolled_buffer *buffer;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 
 	if (copy_from_user((void *)&info, (void __user *)u_msg, sizeof(info))) {
@@ -1008,26 +1003,15 @@ static int cmd_dma_buffer_disenroll(struct lwis_client *lwis_client, struct lwis
 		return -EFAULT;
 	}
 
-	mutex_lock(&lwis_client->lock);
-	buffer = lwis_client_enrolled_buffer_find(lwis_client, info.info.fd, info.info.dma_vaddr);
-	if (!buffer) {
-		mutex_unlock(&lwis_client->lock);
+	ret = lwis_buffer_disenroll_by_key(lwis_client, info.info.fd, info.info.dma_vaddr);
+	if (ret == -ENOENT) {
 		dev_err(lwis_dev->dev, "Failed to find dma buffer for fd %d vaddr %pad\n",
 			info.info.fd, &info.info.dma_vaddr);
-		header->ret_code = -ENOENT;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
-	}
-
-	ret = lwis_buffer_disenroll(lwis_client, buffer);
-	mutex_unlock(&lwis_client->lock);
-	if (ret) {
+	} else if (ret) {
 		dev_err(lwis_dev->dev, "Failed to disenroll dma buffer for fd %d vaddr %pad\n",
 			info.info.fd, &info.info.dma_vaddr);
-		header->ret_code = ret;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 	}
 
-	kfree(buffer);
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
@@ -1071,9 +1055,7 @@ static int cmd_dma_buffer_alloc(struct lwis_client *lwis_client, struct lwis_cmd
 		goto error_alloc;
 	}
 
-	mutex_lock(&lwis_client->lock);
 	ret = lwis_buffer_alloc(lwis_client, &alloc_info.info, buffer);
-	mutex_unlock(&lwis_client->lock);
 	if (ret) {
 		dev_err(lwis_dev->dev, "Failed to allocate buffer\n");
 		goto error_alloc;
@@ -1082,9 +1064,7 @@ static int cmd_dma_buffer_alloc(struct lwis_client *lwis_client, struct lwis_cmd
 	alloc_info.header.ret_code = 0;
 	ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)&alloc_info, sizeof(alloc_info));
 	if (ret) {
-		mutex_lock(&lwis_client->lock);
 		lwis_buffer_free(lwis_client, buffer);
-		mutex_unlock(&lwis_client->lock);
 		ret = -EFAULT;
 		goto error_alloc;
 	}
@@ -1102,7 +1082,6 @@ static int cmd_dma_buffer_free(struct lwis_client *lwis_client, struct lwis_cmd_
 {
 	int ret = 0;
 	struct lwis_cmd_dma_buffer_free info;
-	struct lwis_allocated_buffer *buffer;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 
 	if (copy_from_user((void *)&info, (void __user *)u_msg, sizeof(info))) {
@@ -1110,24 +1089,11 @@ static int cmd_dma_buffer_free(struct lwis_client *lwis_client, struct lwis_cmd_
 		return -EFAULT;
 	}
 
-	mutex_lock(&lwis_client->lock);
-	buffer = lwis_client_allocated_buffer_find(lwis_client, info.fd);
-	if (!buffer) {
-		mutex_unlock(&lwis_client->lock);
+	ret = lwis_buffer_free_by_fd(lwis_client, info.fd);
+	if (ret == -ENOENT)
 		dev_err(lwis_dev->dev, "Cannot find allocated buffer FD %d\n", info.fd);
-		header->ret_code = -ENOENT;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
-	}
-
-	ret = lwis_buffer_free(lwis_client, buffer);
-	mutex_unlock(&lwis_client->lock);
-	if (ret) {
+	else if (ret)
 		dev_err(lwis_dev->dev, "Failed to free buffer FD %d\n", info.fd);
-		header->ret_code = ret;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
-	}
-
-	kfree(buffer);
 
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));

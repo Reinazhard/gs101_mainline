@@ -22,8 +22,8 @@ struct lwis_enrolled_buffer {
 	struct dma_buf *dma_buf;
 	struct dma_buf_attachment *dma_buf_attachment;
 	struct sg_table *sg_table;
-	struct list_head list_node;
-	struct lwis_buffer_enrollment_list *enrollment_list;
+	struct hlist_node node;
+	struct list_head free_node;
 };
 
 struct lwis_allocated_buffer {
@@ -31,12 +31,7 @@ struct lwis_allocated_buffer {
 	size_t size;
 	struct dma_buf *dma_buf;
 	struct hlist_node node;
-};
-
-struct lwis_buffer_enrollment_list {
-	dma_addr_t vaddr;
-	struct list_head list;
-	struct hlist_node node;
+	struct list_head free_node;
 };
 
 /*
@@ -57,6 +52,7 @@ int lwis_buffer_alloc(struct lwis_client *lwis_client, struct lwis_alloc_buffer_
  * Returns: 0 on success
  */
 int lwis_buffer_free(struct lwis_client *lwis_client, struct lwis_allocated_buffer *buffer);
+int lwis_buffer_free_by_fd(struct lwis_client *lwis_client, int fd);
 
 /*
  * lwis_buffer_enroll: Maps the DMA buffer represented by the file descriptor
@@ -78,6 +74,7 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
  * Returns: 0 on success
  */
 int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_buffer *buffer);
+int lwis_buffer_disenroll_by_key(struct lwis_client *lwis_client, int fd, dma_addr_t dma_vaddr);
 
 /*
  * lwis_buffer_cpu_access: Invalidate/flush the cache for CPU access to the dma buffers
