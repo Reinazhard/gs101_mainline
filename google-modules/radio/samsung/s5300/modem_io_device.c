@@ -254,7 +254,9 @@ static int gather_multi_frame_sit(struct exynos_link_header *hdr, struct sk_buff
 	struct modem_ctl *mc = iod->mc;
 	struct sk_buff_head *multi_q = &iod->sk_multi_q[exynos_multi_packet_index(ctrl)];
 	struct sk_buff_head *rxq = &iod->sk_rx_q;
+	struct sk_buff_head local_q;
 	struct sk_buff *skb_new, *skb_cur, *tmp;
+	unsigned long flags;
 	int total_len = 0;
 	int ret = skb->len;
 
@@ -280,8 +282,13 @@ static int gather_multi_frame_sit(struct exynos_link_header *hdr, struct sk_buff
 	mif_debug("%s<-%s: end multi-frame (CH_ID:0x%02x rcvd:%d)\n",
 		iod->name, mc->name, hdr->ch_id, skb->len);
 
-	/* check totoal multi packet size */
-	skb_queue_walk(multi_q, skb_cur)
+	__skb_queue_head_init(&local_q);
+	spin_lock_irqsave(&multi_q->lock, flags);
+	skb_queue_splice_tail_init(multi_q, &local_q);
+	spin_unlock_irqrestore(&multi_q->lock, flags);
+
+	/* check total multi packet size */
+	skb_queue_walk(&local_q, skb_cur)
 		total_len += skb_cur->len;
 
 	mif_debug("Total multi-frame packet size is %d\n", total_len);
@@ -289,28 +296,18 @@ static int gather_multi_frame_sit(struct exynos_link_header *hdr, struct sk_buff
 	skb_new = dev_alloc_skb(total_len);
 	if (unlikely(!skb_new)) {
 		mif_err("ERR - alloc_skb fail\n");
-		skb_dequeue_tail(multi_q);
-		ret = -ENOMEM;
-
-		goto out;
+		__skb_queue_purge(&local_q);
+		return -ENOMEM;
 	}
 
-	skb_queue_walk_safe(multi_q, skb_cur, tmp) {
-		__skb_unlink(skb_cur, multi_q);
+	skb_queue_walk_safe(&local_q, skb_cur, tmp) {
+		__skb_unlink(skb_cur, &local_q);
 		memcpy(skb_put(skb_new, skb_cur->len), skb_cur->data, skb_cur->len);
 		dev_consume_skb_any(skb_cur);
 	}
 
-out:
-	skb_queue_purge(multi_q);
-	skb_queue_head_init(multi_q);
-
-	if (skb_new) {
-		skb_trim(skb_new, skb_new->len);
-		skb_queue_tail(rxq, skb_new);
-
-		wake_up(&iod->wq);
-	}
+	skb_queue_tail(rxq, skb_new);
+	wake_up(&iod->wq);
 
 	return ret;
 }
