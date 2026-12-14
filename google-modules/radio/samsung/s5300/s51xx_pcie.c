@@ -39,23 +39,6 @@
 #include "s51xx_pcie.h"
 #include "cpif_perf_stat.h"
 
-static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
-{
-	int i;
-	u32 val1, val2, val3, val4;
-
-	/* EP config. full dump: */
-	cpif_perf_cnt_add(CPIF_CNT_EP_CFG_RD, 20);
-	for (i = 0x0; i < 0x50; i += 0x10) {
-		pci_read_config_dword(pdev, i, &val1);
-		pci_read_config_dword(pdev, i + 0x4, &val2);
-		pci_read_config_dword(pdev, i + 0x8, &val3);
-		pci_read_config_dword(pdev, i + 0xC, &val4);
-		dev_dbg(&pdev->dev, "0x%02x:  %08x  %08x  %08x  %08x\n",
-				i, val1, val2, val3, val4);
-	}
-}
-
 inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 {
 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
@@ -219,8 +202,6 @@ void s51xx_pcie_save_state(struct pci_dev *pdev)
 		mif_err("Failed to store saved PCIe state\n");
 	}
 
-	s51xx_pcie_chk_ep_conf(pdev);
-
 	disable_msi_int(pdev);
 
 	/* pci_enable_wake(s51xx_pcie.s51xx_pdev, PCI_D0, 0); */
@@ -271,9 +252,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 	dev_dbg(&pdev->dev, "[%s] PCIe RC bme bit setting\n", __func__);
 	pci_set_master(pdev);
 
-	/* DBG: print out EP config values after restore_state */
-	s51xx_pcie_chk_ep_conf(pdev);
-
 	if (boot_on) {
 		/* Disable L1.2 after PCIe power on when booting */
 		s51xx_pcie_l1ss_ctrl(0, s51xx_pcie->pcie_channel_num);
@@ -290,7 +268,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 					s51xx_pcie->dbaddr_changed_base);
 		pci_write_config_dword(pdev, PCI_BASE_ADDRESS_1, 0x0);
 		mif_info("write BAR0 value: %#x\n", s51xx_pcie->dbaddr_changed_base);
-		s51xx_pcie_chk_ep_conf(pdev);
 	}
 
 	/* Enable L1.2 after PCIe power on when not cold-booting */

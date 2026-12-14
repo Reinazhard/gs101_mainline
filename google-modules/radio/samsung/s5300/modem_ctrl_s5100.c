@@ -1861,9 +1861,6 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
 
 	if (mc->s51xx_pdev != NULL) {
 		s51xx_pcie_restore_state(mc->s51xx_pdev, boot_on);
-
-		/* DBG: check MSI sfr setting values */
-		print_msi_register(mc->s51xx_pdev);
 	} else {
 		mif_err("DBG: MSI sfr not set up, yet(s5100_pdev is NULL)");
 	}
