@@ -84,13 +84,16 @@ static int gpu_dvfs_set_freq(struct kbase_device *kbdev, enum gpu_dvfs_clk_index
 static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 {
 	struct pixel_context *pc = kbdev->platform_context;
+	int old_level = pc->dvfs.level;
+	bool top_changed = pc->dvfs.table[old_level].clk[GPU_DVFS_CLK_TOP_LEVEL] !=
+			   pc->dvfs.table[next_level].clk[GPU_DVFS_CLK_TOP_LEVEL];
 	u64 perf_start = pixel_gpu_perf_now();
 
 	lockdep_assert_held(&pc->dvfs.lock);
 
 #ifdef CONFIG_MALI_PIXEL_GPU_QOS
 	/* If we are clocking up, update QOS frequencies before GPU frequencies */
-	if (next_level < pc->dvfs.level)
+	if (next_level < old_level)
 		gpu_dvfs_qos_set(kbdev, next_level);
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 
@@ -108,14 +111,22 @@ static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 	/* We must enforce the CLK_G3DL2 >= CLK_G3D constraint.
 	 * When clocking down we must set G3D CLK first to avoid violating the constraint.
 	 */
-	if (next_level > pc->dvfs.level) {
+	if (next_level > old_level) {
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_SHADERS, next_level);
 		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_SHD_IPC);
-		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
-		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
+		if (top_changed) {
+			gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
+			pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
+		} else {
+			pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_SKIP);
+		}
 	} else {
-		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
-		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
+		if (top_changed) {
+			gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
+			pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
+		} else {
+			pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_SKIP);
+		}
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_SHADERS, next_level);
 		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_SHD_IPC);
 	}
@@ -124,15 +135,15 @@ static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 	mutex_unlock(&pc->pm.domain->access_lock);
 #endif /* CONFIG_EXYNOS_PD */
 
-	gpu_dvfs_metrics_update(kbdev, pc->dvfs.level, next_level, true);
+	gpu_dvfs_metrics_update(kbdev, old_level, next_level, true);
 
 #ifdef CONFIG_MALI_PIXEL_GPU_QOS
 	/* If we are clocking down, update QOS frequencies after GPU frequencies */
-	if (next_level > pc->dvfs.level)
+	if (next_level > old_level)
 		gpu_dvfs_qos_set(kbdev, next_level);
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 
-	pc->dvfs.level = next_level;
+	WRITE_ONCE(pc->dvfs.level, next_level);
 	pixel_gpu_perf_record_lat(GPU_PERF_LAT_DVFS_SET, pixel_gpu_perf_now() - perf_start);
 
 	return 0;
@@ -268,11 +279,16 @@ void gpu_dvfs_event_power_on(struct kbase_device *kbdev)
 
 	ATRACE_BEGIN(__func__);
 	mutex_lock(&pc->dvfs.lock);
-	if (pc->dvfs.level_target != pc->dvfs.level)
+	if (pc->dvfs.level_target != pc->dvfs.level) {
 		gpu_dvfs_set_new_level(kbdev, pc->dvfs.level_target);
-	else
+	} else {
+#ifdef CONFIG_MALI_PIXEL_GPU_QOS
+		if (!pc->dvfs.qos.enabled)
+			gpu_dvfs_qos_set(kbdev, pc->dvfs.level_target);
+#endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 		gpu_dvfs_metrics_update(kbdev, pc->dvfs.level,
-			pc->dvfs.level_target, true);
+					pc->dvfs.level_target, true);
+	}
 
 	mutex_unlock(&pc->dvfs.lock);
 
@@ -377,12 +393,26 @@ static inline void gpu_dvfs_set_level_locks_from_util(struct kbase_device *kbdev
  *
  * Context: Process context. Must be called with DVFS lock.
  */
+void gpu_dvfs_apply_level_lock(struct kbase_device *kbdev)
+{
+	struct pixel_context *pc = kbdev->platform_context;
+
+	lockdep_assert_held(&pc->dvfs.lock);
+
+	pc->dvfs.level_target = clamp(pc->dvfs.level_target,
+				      pc->dvfs.level_scaling_max,
+				      pc->dvfs.level_scaling_min);
+
+	if (pc->dvfs.updates_enabled && pc->dvfs.level_target != pc->dvfs.level)
+		gpu_dvfs_set_new_level(kbdev, pc->dvfs.level_target);
+}
+
 void gpu_dvfs_select_level(struct kbase_device *kbdev)
 {
 	struct pixel_context *pc = kbdev->platform_context;
 	struct gpu_dvfs_utlization util_stats;
 
-	if (pc->dvfs.updates_enabled && gpu_pm_get_power_state(kbdev)) {
+	if (pc->dvfs.updates_enabled) {
 		util_stats.util = atomic_read(&pc->dvfs.util);
 #if MALI_USE_CSF
 		util_stats.mcu_util = atomic_read(&pc->dvfs.mcu_util);
@@ -963,7 +993,7 @@ static int google_bcl_callback(struct notifier_block *nb, unsigned long max_clk,
 
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_update_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_BCL, -1, max_level);
-	gpu_dvfs_select_level(kbdev);
+	gpu_dvfs_apply_level_lock(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
 
 	return NOTIFY_OK;
@@ -1131,11 +1161,9 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
 	pc->pm.bcl_dev = google_retrieve_bcl_handle();
-	if (pc->pm.bcl_dev) {
-		pc->pm.qos_nb.notifier_call = google_bcl_callback;
-		exynos_pm_qos_add_notifier(PM_QOS_GPU_FREQ_MAX, &pc->pm.qos_nb);
-		pc->pm.qos_nb_registered = true;
-	}
+	pc->pm.qos_nb.notifier_call = google_bcl_callback;
+	exynos_pm_qos_add_notifier(PM_QOS_GPU_FREQ_MAX, &pc->pm.qos_nb);
+	pc->pm.qos_nb_registered = true;
 #endif
 	/* Initialization was successful */
 	goto done;

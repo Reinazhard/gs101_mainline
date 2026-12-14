@@ -87,9 +87,11 @@ static void gpu_dvfs_metrics_trace_clock(struct kbase_device *kbdev, int old_lev
 	int c;
 
 	for (c = 0; c < GPU_DVFS_CLK_COUNT; c++) {
-		nd.gpu_clk_handle = &(pc->dvfs.clks[c]);
 		nd.old_rate = pc->dvfs.table[old_level].clk[c] * 1000;
 		nd.new_rate = pc->dvfs.table[new_level].clk[c] * 1000;
+		if (nd.old_rate == nd.new_rate)
+			continue;
+		nd.gpu_clk_handle = &(pc->dvfs.clks[c]);
 		blocking_notifier_call_chain(&pc->dvfs.clks[c].notifier,
 			POST_RATE_CHANGE, &nd);
 	}

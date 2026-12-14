@@ -360,6 +360,7 @@ struct gpu_dvfs_level_lock {
 };
 
 void gpu_dvfs_select_level(struct kbase_device *kbdev);
+void gpu_dvfs_apply_level_lock(struct kbase_device *kbdev);
 void gpu_dvfs_update_level_lock(struct kbase_device *kbdev,
 	enum gpu_dvfs_level_lock_type lock_type, int level_min, int level_max);
 

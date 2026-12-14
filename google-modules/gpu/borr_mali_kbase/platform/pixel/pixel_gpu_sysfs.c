@@ -499,7 +499,7 @@ static ssize_t hint_max_freq_store(struct device *dev, struct device_attribute *
 
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_update_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_HINT, -1, level);
-	gpu_dvfs_select_level(kbdev);
+	gpu_dvfs_apply_level_lock(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
 
 	return count;
@@ -545,7 +545,7 @@ static ssize_t hint_min_freq_store(struct device *dev, struct device_attribute *
 
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_update_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_HINT, level, -1);
-	gpu_dvfs_select_level(kbdev);
+	gpu_dvfs_apply_level_lock(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
 
 	return count;
@@ -589,7 +589,7 @@ static ssize_t scaling_max_freq_store(struct device *dev, struct device_attribut
 
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_update_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_SYSFS, -1, level);
-	gpu_dvfs_select_level(kbdev);
+	gpu_dvfs_apply_level_lock(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
 
 	return count;
@@ -633,7 +633,7 @@ static ssize_t scaling_min_freq_store(struct device *dev, struct device_attribut
 
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_update_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_SYSFS, level, -1);
-	gpu_dvfs_select_level(kbdev);
+	gpu_dvfs_apply_level_lock(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
 
 	return count;
