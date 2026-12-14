@@ -230,7 +230,13 @@ int kbase_pm_driver_suspend(struct kbase_device *kbdev)
 		/* No error handling for this condition */
 		return 0;
 	}
-	kbdev->pm.suspending = true;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		WRITE_ONCE(kbdev->pm.suspending, true);
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+	}
 	rt_mutex_unlock(&kbdev->pm.lock);
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
@@ -339,7 +345,13 @@ exit:
 	}
 
 	rt_mutex_lock(&kbdev->pm.lock);
-	kbdev->pm.suspending = false;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		WRITE_ONCE(kbdev->pm.suspending, false);
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+	}
 	rt_mutex_unlock(&kbdev->pm.lock);
 
 	if (scheduling_suspended)

@@ -973,7 +973,7 @@ void kbase_hwaccess_pm_resume(struct kbase_device *kbdev)
 
 	/* System resume callback has begun */
 	kbdev->pm.resuming = true;
-	kbdev->pm.suspending = false;
+	WRITE_ONCE(kbdev->pm.suspending, false);
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (kbase_pm_is_gpu_lost(kbdev)) {
 		dev_dbg(kbdev->dev, "%s: GPU lost in progress\n", __func__);

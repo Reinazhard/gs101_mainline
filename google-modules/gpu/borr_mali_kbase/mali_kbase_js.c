@@ -1760,12 +1760,10 @@ kbasep_js_runpool_release_ctx_internal(struct kbase_device *kbdev, struct kbase_
 	KBASE_DEBUG_ASSERT(atomic_read(&kctx->refcount) > 0);
 
 	/*
-	 * Transaction begins on AS and runpool_irq
-	 *
-	 * Assert about out calling contract
+	 * Transaction begins on AS and runpool_irq.
+	 * kbdev->pm.suspending is updated under hwaccess_lock on suspend/resume,
+	 * so hwaccess_lock suffices without contending on kbdev->pm.lock.
 	 */
-	rt_mutex_lock(&kbdev->pm.lock);
-	pixel_gpu_perf_inc(GPU_PERF_CNT_PM_LOCK_REL);
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 
 	KBASE_DEBUG_ASSERT(atomic_read(&kctx->refcount) > 0);
@@ -1863,8 +1861,6 @@ kbasep_js_runpool_release_ctx_internal(struct kbase_device *kbdev, struct kbase_
 
 		kbase_backend_release_ctx_noirq(kbdev, kctx);
 
-		rt_mutex_unlock(&kbdev->pm.lock);
-
 		/* Note: Don't reuse kctx_as_nr now */
 
 		/* Synchronize with any timers */
@@ -1886,7 +1882,6 @@ kbasep_js_runpool_release_ctx_internal(struct kbase_device *kbdev, struct kbase_
 							      runpool_ctx_attr_change);
 
 		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
-		rt_mutex_unlock(&kbdev->pm.lock);
 	}
 
 	return release_result;
