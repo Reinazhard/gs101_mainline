@@ -1333,12 +1333,9 @@ static int xmit_ipc_to_pktproc(struct mem_link_device *mld, struct sk_buff *skb)
 		}
 	}
 
-	if (spin_trylock_irqsave(&q->lock, flags)) {
-		ret = q->send_packet(q, skb);
-		spin_unlock_irqrestore(&q->lock, flags);
-	} else {
-		cpif_perf_cnt_inc(CPIF_CNT_TX_TRYLOCK_FAIL);
-	}
+	spin_lock_irqsave(&q->lock, flags);
+	ret = q->send_packet(q, skb);
+	spin_unlock_irqrestore(&q->lock, flags);
 
 	if (unlikely(ret < 0)) {
 		if ((ret != -EBUSY) && (ret != -ENOSPC)) {
