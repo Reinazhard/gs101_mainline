@@ -18,6 +18,7 @@
 #include "lwis_event.h"
 #include "lwis_transaction.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 /* Maximum number of pending events in the event queues */
 #define MAX_NUM_PENDING_EVENTS 2048
@@ -714,10 +715,13 @@ static int client_event_push_back(struct lwis_client *lwis_client, struct lwis_e
 	}
 
 	list_add_tail(&event->node, &lwis_client->event_queue);
+	if (lwis_client->event_queue_size > 0)
+		lwis_perf_inc(LWIS_PERF_CNT_EVT_WAKEUP_NONEMPTY);
 	lwis_client->event_queue_size++;
 
 	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
 
+	lwis_perf_inc(LWIS_PERF_CNT_EVT_WAKEUP_TOTAL);
 	wake_up_interruptible(&lwis_client->event_wait_queue);
 
 	return 0;
@@ -996,6 +1000,7 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 	bool has_subscriber;
 	int err = 0;
 	int ret;
+	u64 perf_start = lwis_perf_now();
 
 	/* Lock and disable to prevent event_states from changing */
 	spin_lock_irqsave(&lwis_dev->lock, flags);
@@ -1086,6 +1091,7 @@ static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id
 	}
 	rcu_read_unlock();
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_EVT_EMIT, lwis_perf_now() - perf_start);
 	return err;
 }
 
@@ -1115,6 +1121,7 @@ int lwis_pending_event_push(struct list_head *pending_events, int64_t event_id, 
 {
 	struct lwis_event_entry *event;
 
+	lwis_perf_inc(LWIS_PERF_CNT_EVT_PEND_PUSH);
 	event = event_entry_alloc(event_id, 0, 0, payload, payload_size, GFP_ATOMIC);
 	if (!event)
 		return -ENOMEM;

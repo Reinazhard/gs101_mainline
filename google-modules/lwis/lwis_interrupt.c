@@ -19,6 +19,7 @@
 #include "lwis_platform.h"
 #include "lwis_transaction.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 struct lwis_single_event_info {
 	/* Event ID of the event we can emit */
@@ -315,6 +316,7 @@ static int interrupt_read_and_clear_src_reg(struct lwis_interrupt *irq, uint64_t
 					    uint64_t *overflow_value)
 {
 	int ret;
+	u64 perf_start = lwis_perf_now();
 
 	/* Read IRQ status register */
 	ret = lwis_device_single_register_read(irq->lwis_dev, irq->irq_reg_bid, irq->irq_src_reg,
@@ -324,6 +326,9 @@ static int interrupt_read_and_clear_src_reg(struct lwis_interrupt *irq, uint64_t
 			irq->name, ret);
 		return ret;
 	}
+
+	if (*source_value == 0)
+		lwis_perf_inc(LWIS_PERF_CNT_IRQ_ZERO_SRC);
 
 	if (irq->irq_reset_reg) {
 		/* Write back to the reset register */
@@ -364,6 +369,7 @@ static int interrupt_read_and_clear_src_reg(struct lwis_interrupt *irq, uint64_t
 		}
 	}
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_IRQ_MMIO, lwis_perf_now() - perf_start);
 	return 0;
 }
 
@@ -441,6 +447,7 @@ static void interrupt_emit_events(struct lwis_interrupt *irq, uint64_t source_va
 					    irq->name, snapshots[i].event_id);
 		}
 
+		lwis_perf_inc(LWIS_PERF_CNT_IRQ_EN_ONCE_SCAN);
 		rcu_read_lock();
 		list_for_each_entry_rcu(lwis_client, &irq->lwis_dev->clients, node) {
 			spin_lock_irqsave(&lwis_client->event_lock, client_flags);
@@ -501,6 +508,7 @@ static irqreturn_t lwis_interrupt_regular_isr(int irq_number, void *data)
 	int ret;
 	struct lwis_interrupt *irq = (struct lwis_interrupt *)data;
 	uint64_t source_value = 0, overflow_value = 0;
+	u64 perf_start = lwis_perf_now();
 
 	ret = interrupt_read_and_clear_src_reg(irq, &source_value, &overflow_value);
 	if (ret)
@@ -508,10 +516,11 @@ static irqreturn_t lwis_interrupt_regular_isr(int irq_number, void *data)
 
 	/* Nothing is triggered, just return */
 	if (source_value == 0)
-		return IRQ_HANDLED;
+		goto error;
 
 	interrupt_emit_events(irq, source_value, overflow_value);
 error:
+	lwis_perf_record_lat(LWIS_PERF_LAT_IRQ, lwis_perf_now() - perf_start);
 	return IRQ_HANDLED;
 }
 

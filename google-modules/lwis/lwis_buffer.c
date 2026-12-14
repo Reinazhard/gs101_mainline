@@ -20,6 +20,7 @@
 #include "lwis_device_slc.h"
 #include "lwis_platform_dma.h"
 #include "lwis_trace.h"
+#include "lwis_debug.h"
 
 static struct lwis_buffer_enrollment_list *enrollment_list_find(struct lwis_client *client,
 								dma_addr_t dma_vaddr)
@@ -220,11 +221,17 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
 		return err;
 	}
 
+	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_enroll_%s",
 		  lwis_client->lwis_dev->name);
 	LWIS_ATRACE_FUNC_BEGIN(lwis_client->lwis_dev, trace_name);
-	buffer->sg_table =
-		dma_buf_map_attachment(buffer->dma_buf_attachment, buffer->dma_direction);
+	{
+		u64 perf_start = lwis_perf_now();
+
+		buffer->sg_table =
+			dma_buf_map_attachment(buffer->dma_buf_attachment, buffer->dma_direction);
+		lwis_perf_record_lat(LWIS_PERF_LAT_BUF_ENROLL, lwis_perf_now() - perf_start);
+	}
 	LWIS_ATRACE_FUNC_END(lwis_client->lwis_dev, trace_name);
 	if (IS_ERR_OR_NULL(buffer->sg_table)) {
 		int ret = buffer->sg_table ? PTR_ERR(buffer->sg_table) : -ENOMEM;
@@ -314,13 +321,19 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
 	}
 	spin_unlock_irqrestore(&lwis_client->buffer_lock, flags);
 
+	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_disenroll_%s",
 		  lwis_client->lwis_dev->name);
 	LWIS_ATRACE_FUNC_BEGIN(lwis_client->lwis_dev, trace_name);
-	dma_buf_unmap_attachment(buffer->dma_buf_attachment, buffer->sg_table,
-				 buffer->dma_direction);
-	dma_buf_detach(buffer->dma_buf, buffer->dma_buf_attachment);
-	dma_buf_put(buffer->dma_buf);
+	{
+		u64 perf_start = lwis_perf_now();
+
+		dma_buf_unmap_attachment(buffer->dma_buf_attachment, buffer->sg_table,
+					 buffer->dma_direction);
+		dma_buf_detach(buffer->dma_buf, buffer->dma_buf_attachment);
+		dma_buf_put(buffer->dma_buf);
+		lwis_perf_record_lat(LWIS_PERF_LAT_BUF_DISENROLL, lwis_perf_now() - perf_start);
+	}
 	LWIS_ATRACE_FUNC_END(lwis_client->lwis_dev, trace_name);
 	return 0;
 }
@@ -387,10 +400,17 @@ int lwis_buffer_cpu_access(struct lwis_client *lwis_client, struct lwis_buffer_c
 		return -EINVAL;
 	}
 
-	if (op->start)
-		ret = dma_buf_begin_cpu_access_partial(dma_buf, dma_direction, op->offset, op->len);
-	else
-		ret = dma_buf_end_cpu_access_partial(dma_buf, dma_direction, op->offset, op->len);
+	{
+		u64 perf_start = lwis_perf_now();
+
+		if (op->start)
+			ret = dma_buf_begin_cpu_access_partial(dma_buf, dma_direction, op->offset,
+							       op->len);
+		else
+			ret = dma_buf_end_cpu_access_partial(dma_buf, dma_direction, op->offset,
+							     op->len);
+		lwis_perf_record_lat(LWIS_PERF_LAT_BUF_CPU_ACC, lwis_perf_now() - perf_start);
+	}
 
 	dma_buf_put(dma_buf);
 	return ret;

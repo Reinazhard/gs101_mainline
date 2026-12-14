@@ -20,6 +20,7 @@
 #include "lwis_commands.h"
 #include "lwis_fence.h"
 #include "lwis_transaction.h"
+#include "lwis_debug.h"
 
 bool lwis_fence_debug;
 module_param(lwis_fence_debug, bool, 0644);
@@ -168,6 +169,7 @@ int lwis_dma_fence_signal_with_status(struct dma_fence *fence, int errno)
 {
 	unsigned long flags;
 	bool is_lwis_legacy = false;
+	u64 perf_start = lwis_perf_now();
 
 	if (errno > 0 || errno < -MAX_ERRNO)
 		return -EINVAL;
@@ -190,6 +192,7 @@ int lwis_dma_fence_signal_with_status(struct dma_fence *fence, int errno)
 
 	dma_fence_signal_locked(fence);
 	dma_fence_unlock_irqrestore(fence, flags);
+	lwis_perf_record_lat(LWIS_PERF_LAT_FENCE_SIG, lwis_perf_now() - perf_start);
 
 	if (unlikely(is_lwis_legacy)) {
 		struct lwis_fence *lwis_fence =
@@ -438,8 +441,10 @@ int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
 	if (ret)
 		return ret;
 
-	if (!lwis_triggered_by_condition(transaction))
+	if (!lwis_triggered_by_condition(transaction)) {
+		lwis_perf_inc(LWIS_PERF_CNT_FENCE_COND_MEMSET);
 		return 0;
+	}
 
 	if (info->trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
 		dev_err(lwis_dev->dev,
@@ -459,6 +464,7 @@ int lwis_prepare_transaction_fences_unlocked(struct lwis_client *client,
 				ret = -ENOMEM;
 				goto err_cleanup;
 			}
+			lwis_perf_inc(LWIS_PERF_CNT_FENCE_WEAK_TX);
 			prep->nodes[i].weak_tx = weak_tx;
 
 			if (event->precondition_fence_fd >= 0) {

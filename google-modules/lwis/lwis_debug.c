@@ -15,6 +15,10 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/cpumask.h>
+#include <linux/device/class.h>
+#include <linux/percpu.h>
+#include <linux/sysfs.h>
 
 #include "lwis_buffer.h"
 #include "lwis_debug.h"
@@ -756,3 +760,179 @@ int lwis_device_debugfs_cleanup(struct lwis_device *lwis_dev)
 }
 
 #endif
+
+#if IS_ENABLED(CONFIG_LWIS_PERF_STAT)
+
+struct lwis_perf_lat_slot {
+	u64 cnt;
+	u64 sum_ns;
+	u64 max_ns;
+};
+
+struct lwis_perf_cpu {
+	struct lwis_perf_lat_slot lat[LWIS_PERF_LAT_COUNT];
+	u64 cnt[LWIS_PERF_CNT_COUNT];
+};
+
+static DEFINE_PER_CPU(struct lwis_perf_cpu, lwis_perf_stats);
+
+void lwis_perf_record_lat(enum lwis_perf_lat idx, u64 delta_ns)
+{
+	struct lwis_perf_cpu *p;
+
+	preempt_disable();
+	p = this_cpu_ptr(&lwis_perf_stats);
+	this_cpu_inc(lwis_perf_stats.lat[idx].cnt);
+	this_cpu_add(lwis_perf_stats.lat[idx].sum_ns, delta_ns);
+	if (delta_ns > READ_ONCE(p->lat[idx].max_ns))
+		WRITE_ONCE(p->lat[idx].max_ns, delta_ns);
+	preempt_enable();
+}
+
+void lwis_perf_inc(enum lwis_perf_cnt idx)
+{
+	this_cpu_inc(lwis_perf_stats.cnt[idx]);
+}
+
+static void lwis_perf_sum_lat(enum lwis_perf_lat idx, u64 *cnt, u64 *avg_ns, u64 *max_ns)
+{
+	u64 c = 0, s = 0, m = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		const struct lwis_perf_cpu *p = per_cpu_ptr(&lwis_perf_stats, cpu);
+		u64 pm = READ_ONCE(p->lat[idx].max_ns);
+
+		c += READ_ONCE(p->lat[idx].cnt);
+		s += READ_ONCE(p->lat[idx].sum_ns);
+		if (pm > m)
+			m = pm;
+	}
+	*cnt = c;
+	*avg_ns = c ? div64_u64(s, c) : 0;
+	*max_ns = m;
+}
+
+static u64 lwis_perf_sum_cnt(enum lwis_perf_cnt idx)
+{
+	u64 total = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		total += READ_ONCE(per_cpu_ptr(&lwis_perf_stats, cpu)->cnt[idx]);
+	return total;
+}
+
+static ssize_t perf_stat_show(const struct class *cls, const struct class_attribute *attr,
+			      char *buf)
+{
+	u64 c, avg, mx;
+	u64 c2, avg2, mx2;
+	int len = 0;
+	int cpu;
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_IRQ, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_IRQ_MMIO, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "irq: cnt=%llu avg_ns=%llu max_ns=%llu mmio_avg_ns=%llu zero_src=%llu en_once_scan=%llu\n",
+			     c, avg, mx, avg2,
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_IRQ_ZERO_SRC),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_IRQ_EN_ONCE_SCAN));
+
+	len += sysfs_emit_at(buf, len, "irq_cpus:");
+	for_each_possible_cpu(cpu) {
+		u64 ic = READ_ONCE(per_cpu_ptr(&lwis_perf_stats, cpu)->lat[LWIS_PERF_LAT_IRQ].cnt);
+
+		len += sysfs_emit_at(buf, len, " %d=%llu", cpu, ic);
+	}
+	len += sysfs_emit_at(buf, len, "\n");
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_REG_IO, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_REG_HIST, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "reg_io: cnt=%llu avg_ns=%llu max_ns=%llu ioreg_lock=%llu hist_cnt=%llu hist_avg_ns=%llu\n",
+			     c, avg, mx, lwis_perf_sum_cnt(LWIS_PERF_CNT_IOREG_LOCK), c2, avg2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_IOCTL, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_IOCTL_LOCK, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "ioctl: cnt=%llu avg_ns=%llu max_ns=%llu ic_lock_cnt=%llu ic_lock_avg_ns=%llu ic_lock_max_ns=%llu\n",
+			     c, avg, mx, c2, avg2, mx2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_TX_SUBMIT, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_TX_PROC, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "tx: sub_cnt=%llu sub_avg_ns=%llu heap_cmd=%llu wr_only=%llu proc_cnt=%llu proc_avg_ns=%llu proc_max_ns=%llu hist_cp=%llu\n",
+			     c, avg, lwis_perf_sum_cnt(LWIS_PERF_CNT_TX_HEAP_CMD),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_TX_WRITE_ONLY),
+			     c2, avg2, mx2, lwis_perf_sum_cnt(LWIS_PERF_CNT_TX_HIST_COPY));
+
+	len += sysfs_emit_at(buf, len, "bus: wake=%llu client_scans=%llu trace_scnprintf=%llu\n",
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_BUS_WAKE),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_BUS_CLIENT_SCAN),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_TRACE_SCNPRINTF));
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_EVT_EMIT, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_EVT_DEQ, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "event: emit_cnt=%llu emit_avg_ns=%llu pend_push=%llu wake_tot=%llu wake_nonempty=%llu deq_cnt=%llu deq_avg_ns=%llu\n",
+			     c, avg, lwis_perf_sum_cnt(LWIS_PERF_CNT_EVT_PEND_PUSH),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_EVT_WAKEUP_TOTAL),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_EVT_WAKEUP_NONEMPTY), c2, avg2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_POLL, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_TOP_SUB, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "poll_top: poll_cnt=%llu poll_avg_ns=%llu top_notify=%llu top_sub_cnt=%llu top_sub_avg_ns=%llu top_sub_max_ns=%llu\n",
+			     c, avg, lwis_perf_sum_cnt(LWIS_PERF_CNT_TOP_NOTIFY), c2, avg2, mx2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_BUF_ENROLL, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_BUF_DISENROLL, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "buf: enroll_cnt=%llu enroll_avg_ns=%llu disenroll_cnt=%llu disenroll_avg_ns=%llu\n",
+			     c, avg, c2, avg2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_BUF_CPU_ACC, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_FENCE_SIG, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "buf_fence: cpu_acc_cnt=%llu cpu_acc_avg_ns=%llu fence_sig_cnt=%llu fence_sig_avg_ns=%llu cond_memset=%llu weak_tx=%llu\n",
+			     c, avg, c2, avg2,
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_FENCE_COND_MEMSET),
+			     lwis_perf_sum_cnt(LWIS_PERF_CNT_FENCE_WEAK_TX));
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_FIND_DEV, &c, &avg, &mx);
+	lwis_perf_sum_lat(LWIS_PERF_LAT_DPM_QOS, &c2, &avg2, &mx2);
+	len += sysfs_emit_at(buf, len,
+			     "dpm: find_dev_cnt=%llu find_dev_avg_ns=%llu qos_cnt=%llu qos_avg_ns=%llu\n",
+			     c, avg, c2, avg2);
+
+	lwis_perf_sum_lat(LWIS_PERF_LAT_DPM_CLK, &c, &avg, &mx);
+	len += sysfs_emit_at(buf, len, "dpm_clk: cnt=%llu avg_ns=%llu max_ns=%llu\n", c, avg, mx);
+
+	return len;
+}
+
+static ssize_t perf_stat_store(const struct class *cls, const struct class_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&lwis_perf_stats, cpu), 0, sizeof(struct lwis_perf_cpu));
+
+	return count;
+}
+
+static CLASS_ATTR_RW(perf_stat);
+
+int lwis_perf_stat_init(struct class *cls)
+{
+	return class_create_file(cls, &class_attr_perf_stat);
+}
+
+void lwis_perf_stat_exit(struct class *cls)
+{
+	class_remove_file(cls, &class_attr_perf_stat);
+}
+
+#endif /* CONFIG_LWIS_PERF_STAT */

@@ -23,3 +23,13 @@ config MALI_PIXEL_PERF_STAT
 	  Counters cover power-on/off cycles, hard-IRQ job completions, DVFS
 	  ACPM IPCs, SLC liveness, MMU inserts, syncset, and pool syncs.
 	  Disable for production builds to avoid instrumentation overhead.
+
+config LWIS_PERF_STAT
+	bool "LWIS camera pipeline sysfs performance statistics"
+	default n
+	help
+	  Expose per-CPU hot-path latency and event counters for the LWIS
+	  camera pipeline driver at /sys/class/lwis/perf_stat. Counters cover
+	  hard-IRQ handling, register I/O, IOCTLs, transactions, event queues,
+	  fences, DMA buffers, and DPM QoS. Writing to the attribute resets
+	  all counters. Disable for production builds to avoid overhead.

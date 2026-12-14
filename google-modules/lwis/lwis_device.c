@@ -361,6 +361,7 @@ static unsigned int lwis_poll(struct file *fp, poll_table *wait)
 {
 	unsigned int mask = 0;
 	struct lwis_client *lwis_client;
+	u64 perf_start = lwis_perf_now();
 
 	lwis_client = fp->private_data;
 	if (!lwis_client) {
@@ -377,6 +378,7 @@ static unsigned int lwis_poll(struct file *fp, poll_table *wait)
 	else if (lwis_client_event_peek_front(lwis_client, NULL) == 0)
 		mask |= POLLIN;
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_POLL, lwis_perf_now() - perf_start);
 	return mask;
 }
 
@@ -1428,15 +1430,18 @@ static void event_heartbeat_timer(struct timer_list *t)
 struct lwis_device *lwis_find_dev_by_id(int dev_id)
 {
 	struct lwis_device *lwis_dev;
+	u64 perf_start = lwis_perf_now();
 
 	mutex_lock(&core.lock);
 	list_for_each_entry(lwis_dev, &core.lwis_dev_list, dev_list) {
 		if (lwis_dev->id == dev_id) {
 			mutex_unlock(&core.lock);
+			lwis_perf_record_lat(LWIS_PERF_LAT_FIND_DEV, lwis_perf_now() - perf_start);
 			return lwis_dev;
 		}
 	}
 	mutex_unlock(&core.lock);
+	lwis_perf_record_lat(LWIS_PERF_LAT_FIND_DEV, lwis_perf_now() - perf_start);
 	return NULL;
 }
 
@@ -1487,6 +1492,8 @@ void lwis_device_info_dump(const char *name, void (*func)(struct lwis_device *))
 void lwis_save_register_io_info(struct lwis_device *lwis_dev, struct lwis_io_entry *io_entry,
 				size_t access_size)
 {
+	u64 perf_start = lwis_perf_now();
+
 	lwis_dev->debug_info.io_entry_hist[lwis_dev->debug_info.cur_io_entry_hist_idx].io_entry =
 		*io_entry;
 	lwis_dev->debug_info.io_entry_hist[lwis_dev->debug_info.cur_io_entry_hist_idx].access_size =
@@ -1496,6 +1503,7 @@ void lwis_save_register_io_info(struct lwis_device *lwis_dev, struct lwis_io_ent
 	lwis_dev->debug_info.cur_io_entry_hist_idx++;
 	if (lwis_dev->debug_info.cur_io_entry_hist_idx >= IO_ENTRY_DEBUG_HISTORY_SIZE)
 		lwis_dev->debug_info.cur_io_entry_hist_idx = 0;
+	lwis_perf_record_lat(LWIS_PERF_LAT_REG_HIST, lwis_perf_now() - perf_start);
 }
 
 /*
@@ -1714,6 +1722,9 @@ static int __init lwis_register_base_device(void)
 
 	INIT_LIST_HEAD(&core.lwis_dev_list);
 
+	if (lwis_perf_stat_init(core.dev_class))
+		pr_warn("Failed to create LWIS perf_stat sysfs attribute\n");
+
 #ifdef CONFIG_DEBUG_FS
 	/* Create DebugFS directory for LWIS, if avaiable */
 	core.dbg_root = debugfs_create_dir("lwis", NULL);
@@ -1756,6 +1767,7 @@ static void lwis_unregister_base_device(void)
 	cdev_del(core.chr_dev);
 	core.chr_dev = NULL;
 
+	lwis_perf_stat_exit(core.dev_class);
 	class_destroy(core.dev_class);
 	core.dev_class = NULL;
 

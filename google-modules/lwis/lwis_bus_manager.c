@@ -12,6 +12,7 @@
 #include "lwis_device_i2c.h"
 #include "lwis_device_ioreg.h"
 #include "lwis_bus_scheduler.h"
+#include "lwis_debug.h"
 
 bool lwis_bus_manager_debug;
 module_param(lwis_bus_manager_debug, bool, 0644);
@@ -358,10 +359,12 @@ void lwis_bus_manager_process_worker_queue(struct lwis_client *client)
 		dev_info(lwis_dev->dev, "%s scheduled by %s\n", bus_manager->bus_name,
 			 lwis_dev->name);
 
+	lwis_perf_inc(LWIS_PERF_CNT_BUS_WAKE);
 	mutex_lock(&bus_manager->process_queue_lock);
 	for (i = 0; i < MAX_DEVICE_PRIORITY_LEVELS; i++) {
 		process_queue = &bus_manager->bus_process_queue[i];
 		list_for_each_entry(client_to_process, &process_queue->head, bus_process_node) {
+			lwis_perf_inc(LWIS_PERF_CNT_BUS_CLIENT_SCAN);
 			process_high_priority_transaction_queue(bus_manager);
 
 			lwis_dev_to_process = client_to_process->lwis_dev;

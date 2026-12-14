@@ -14,6 +14,7 @@
 
 #include "lwis_commands.h"
 #include "lwis_platform.h"
+#include "lwis_debug.h"
 
 #define LWIS_DRIVER_NAME "lwis-dpm"
 
@@ -34,6 +35,7 @@ static struct lwis_device_subclass_operations dpm_vops = {
 int lwis_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_qos_setting_v3 *qos_setting)
 {
 	int ret = 0;
+	u64 perf_start = lwis_perf_now();
 	struct lwis_device *target_dev = lwis_find_dev_by_id(qos_setting->device_id);
 
 	if (!target_dev) {
@@ -63,6 +65,7 @@ int lwis_dpm_update_qos(struct lwis_device *lwis_dev, struct lwis_qos_setting_v3
 	}
 	mutex_unlock(&target_dev->interclient_lock);
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_DPM_QOS, lwis_perf_now() - perf_start);
 	return ret;
 }
 
@@ -74,6 +77,7 @@ int lwis_dpm_update_clock(struct lwis_device *lwis_dev, struct lwis_clk_setting 
 {
 	int ret = 0, i, clk_index;
 	uint32_t old_clk;
+	u64 perf_start = lwis_perf_now();
 
 	if (!lwis_dev->clocks) {
 		dev_err(lwis_dev->dev, "%s has no clocks\n", lwis_dev->name);
@@ -112,6 +116,7 @@ int lwis_dpm_update_clock(struct lwis_device *lwis_dev, struct lwis_clk_setting 
 			 clk_get_rate(lwis_dev->clocks->clk[clk_index].clk));
 	}
 out:
+	lwis_perf_record_lat(LWIS_PERF_LAT_DPM_CLK, lwis_perf_now() - perf_start);
 	return ret;
 }
 

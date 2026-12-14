@@ -30,6 +30,7 @@
 #include "lwis_io_entry.h"
 #include "lwis_ioctl.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 #define CREATE_TRACE_POINTS
 #include "lwis_trace.h"
@@ -105,6 +106,7 @@ static void save_transaction_to_history(struct lwis_client *client,
 					struct lwis_transaction_info *trans_info,
 					int64_t process_timestamp, int64_t process_duration_ns)
 {
+	lwis_perf_inc(LWIS_PERF_CNT_TX_HIST_COPY);
 	client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx].info =
 		*trans_info;
 	client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx]
@@ -345,6 +347,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 	int current_run_entries;
 	int start_idx;
 	int end_idx;
+	u64 perf_start = lwis_perf_now();
 
 	/*
 	 * Process all the transactions at once if:
@@ -644,6 +647,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 	lwis_transaction_free(lwis_dev, lwis_tx);
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_TX_PROC, lwis_perf_now() - perf_start);
 	return ret;
 }
 
@@ -1135,6 +1139,9 @@ static int prepare_response(struct lwis_client *client, struct lwis_transaction 
 	    check_add_overflow(sizeof(struct lwis_transaction_response_header), results_size,
 			       &resp_size))
 		return -EOVERFLOW;
+
+	if (results_size == 0)
+		lwis_perf_inc(LWIS_PERF_CNT_TX_WRITE_ONLY);
 
 	transaction->resp = kmalloc(resp_size, GFP_KERNEL);
 	if (!transaction->resp)

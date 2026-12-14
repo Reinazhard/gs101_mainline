@@ -22,6 +22,7 @@
 #include "lwis_device.h"
 #include "lwis_event.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 #ifdef CONFIG_OF
 #include "lwis_dt.h"
@@ -141,6 +142,7 @@ static void subscribe_work_func(struct kthread_work *work)
 	struct lwis_event_subscriber_list *event_subscriber_list;
 	struct list_head *it_event_subscriber, *it_event_subscriber_tmp;
 	unsigned long flags;
+	u64 perf_start = lwis_perf_now();
 
 	spin_lock_irqsave(&lwis_top_dev->base_dev.lock, flags);
 	list_for_each_safe(it_sub, it_sub_tmp, &lwis_top_dev->emitted_event_list_work) {
@@ -168,6 +170,7 @@ static void subscribe_work_func(struct kthread_work *work)
 		kfree(trigger_event);
 	}
 	spin_unlock_irqrestore(&lwis_top_dev->base_dev.lock, flags);
+	lwis_perf_record_lat(LWIS_PERF_LAT_TOP_SUB, lwis_perf_now() - perf_start);
 }
 
 static void lwis_top_event_notify(struct lwis_device *lwis_dev, int64_t trigger_event_id,
@@ -175,10 +178,11 @@ static void lwis_top_event_notify(struct lwis_device *lwis_dev, int64_t trigger_
 {
 	struct lwis_top_device *lwis_top_dev =
 		container_of(lwis_dev, struct lwis_top_device, base_dev);
+	struct lwis_trigger_event_info *trigger_event;
 	unsigned long flags;
 
-	struct lwis_trigger_event_info *trigger_event =
-		kmalloc(sizeof(struct lwis_trigger_event_info), GFP_ATOMIC);
+	lwis_perf_inc(LWIS_PERF_CNT_TOP_NOTIFY);
+	trigger_event = kmalloc_obj(*trigger_event, GFP_ATOMIC);
 	if (trigger_event == NULL)
 		return;
 

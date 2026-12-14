@@ -10,6 +10,7 @@
 #include "lwis_i2c.h"
 #include "lwis_trace.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 #include <linux/bits.h>
 #include <linux/kernel.h>
@@ -45,6 +46,7 @@ static int perform_read_transfer(struct i2c_client *client, struct i2c_msg *msg,
 	const int num_msg = 2;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
+	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_read_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, wbuf, offset_size_bytes);
@@ -66,6 +68,7 @@ static int perform_write_transfer(struct i2c_client *client, struct i2c_msg *msg
 	const int num_msg = 1;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
+	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_write_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, buf, offset_size_bytes);
@@ -89,6 +92,7 @@ static int perform_write_batch_transfer(struct i2c_client *client, struct i2c_ms
 	const int num_msg = 1;
 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
+	lwis_perf_inc(LWIS_PERF_CNT_TRACE_SCNPRINTF);
 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "i2c_write_batch_%s", lwis_dev->name);
 
 	lwis_value_to_be_buf(offset, buf, offset_size_bytes);

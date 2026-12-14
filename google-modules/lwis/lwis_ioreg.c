@@ -15,6 +15,7 @@
 #include "lwis_device.h"
 #include "lwis_ioreg.h"
 #include "lwis_util.h"
+#include "lwis_debug.h"
 
 static int find_block_idx_by_name(struct lwis_ioreg_list *list, char *name)
 {
@@ -368,16 +369,19 @@ int lwis_ioreg_io_entry_rw(struct lwis_ioreg_device *ioreg_dev, struct lwis_io_e
 {
 	int ret;
 	unsigned long flags;
+	u64 perf_start = lwis_perf_now();
 
 	if (!ioreg_dev) {
 		pr_err("LWIS IOREG device is NULL\n");
 		return -ENODEV;
 	}
 
+	lwis_perf_inc(LWIS_PERF_CNT_IOREG_LOCK);
 	spin_lock_irqsave(&ioreg_dev->base_dev.lock, flags);
 	ret = lwis_ioreg_io_entry_rw_locked(ioreg_dev, entry, access_size);
 	spin_unlock_irqrestore(&ioreg_dev->base_dev.lock, flags);
 
+	lwis_perf_record_lat(LWIS_PERF_LAT_REG_IO, lwis_perf_now() - perf_start);
 	return ret;
 }
 

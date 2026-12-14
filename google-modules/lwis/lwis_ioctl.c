@@ -1286,6 +1286,7 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 	struct lwis_cmd_event_dequeue info;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 	struct lwis_event_entry *event;
+	u64 perf_start = lwis_perf_now();
 	int ret = 0;
 	int err = 0;
 	bool is_error_event = false;
@@ -1362,7 +1363,9 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 	mutex_unlock(&lwis_client->lock);
 	/* Now let's copy the actual info struct back to user */
 	info.header.ret_code = err;
-	return copy_pkt_to_user(lwis_dev, u_msg, (void *)&info, sizeof(info));
+	ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)&info, sizeof(info));
+	lwis_perf_record_lat(LWIS_PERF_LAT_EVT_DEQ, lwis_perf_now() - perf_start);
+	return ret;
 }
 
 static int cmd_fake_event_inject(struct lwis_client *lwis_client, struct lwis_cmd_pkt *header,
@@ -1407,6 +1410,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	struct lwis_device *lwis_dev = client->lwis_dev;
 	u8 cmd_stack[256] __aligned(8);
 	void *cmd;
+	u64 perf_start = lwis_perf_now();
 	int ret = 0;
 
 	if (lwis_dev->type == DEVICE_TYPE_SLC || lwis_dev->type == DEVICE_TYPE_DPM) {
@@ -1418,6 +1422,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	if (ops->cmd_size <= sizeof(cmd_stack)) {
 		cmd = cmd_stack;
 	} else {
+		lwis_perf_inc(LWIS_PERF_CNT_TX_HEAP_CMD);
 		cmd = kmalloc(ops->cmd_size, GFP_KERNEL);
 		if (cmd == NULL) {
 			ret = -ENOMEM;
@@ -1533,6 +1538,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 
 	if (cmd != cmd_stack)
 		kfree(cmd);
+	lwis_perf_record_lat(LWIS_PERF_LAT_TX_SUBMIT, lwis_perf_now() - perf_start);
 	return 0;
 
 err_free_tx:
@@ -2202,9 +2208,12 @@ static int ioctl_handle_cmd_pkt(struct lwis_client *lwis_client,
 			return -EFAULT;
 		}
 
+		u64 lock_start = lwis_perf_now();
+
 		mutex_lock(&lwis_dev->interclient_lock);
 		device_disabled = (lwis_dev->enabled == 0);
 		mutex_unlock(&lwis_dev->interclient_lock);
+		lwis_perf_record_lat(LWIS_PERF_LAT_IOCTL_LOCK, lwis_perf_now() - lock_start);
 		if (lwis_dev->type != DEVICE_TYPE_TOP && device_disabled &&
 		    (header.cmd_id == LWIS_CMD_ID_DMA_BUFFER_ALLOC ||
 		     header.cmd_id == LWIS_CMD_ID_REG_IO ||
@@ -2224,7 +2233,12 @@ static int ioctl_handle_cmd_pkt(struct lwis_client *lwis_client,
 						sizeof(header));
 		}
 
-		ret = handle_cmd_pkt(lwis_client, &header, user_msg);
+		{
+			u64 cmd_start = lwis_perf_now();
+
+			ret = handle_cmd_pkt(lwis_client, &header, user_msg);
+			lwis_perf_record_lat(LWIS_PERF_LAT_IOCTL, lwis_perf_now() - cmd_start);
+		}
 		if (ret)
 			return ret;
 
