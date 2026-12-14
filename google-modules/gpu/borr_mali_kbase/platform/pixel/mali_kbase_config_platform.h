@@ -364,6 +364,7 @@ struct pixel_context {
 		struct bcl_device *bcl_dev;
 		struct notifier_block qos_nb;
 		bool qos_nb_registered;
+		bool bcl_ratio_initialized;
 #endif
 		struct pixel_rail_state_log *rail_state_log;
 		unsigned int firmware_idle_hysteresis_time_ms;

@@ -253,18 +253,21 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 {
 	int ret;
 	int err;
+	bool top_resumed;
 	struct pixel_context *pc = kbdev->platform_context;
 	u64 perf_start = pixel_gpu_perf_now();
 
 	ATRACE_BEGIN(__func__);
 	ATRACE_BEGIN("pm_runtime_get_sync: top");
-	err = pm_runtime_resume_and_get(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
+	err = pm_runtime_get_sync(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
 	ATRACE_END();
 	if (err < 0) {
+		pm_runtime_put_noidle(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
 		dev_err(kbdev->dev, "failed to power on TOP domain: %d\n", err);
 		ret = err;
 		goto out_err;
 	}
+	top_resumed = (err == 0);
 	ATRACE_BEGIN("pm_runtime_get_sync: cores");
 	err = pm_runtime_resume_and_get(pc->pm.domain_devs[GPU_PM_DOMAIN_CORES]);
 	ATRACE_END();
@@ -305,8 +308,9 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
 	if (!pc->pm.bcl_dev)
 		pc->pm.bcl_dev = google_retrieve_bcl_handle();
-	if (pc->pm.bcl_dev) {
+	if (pc->pm.bcl_dev && (top_resumed || !pc->pm.bcl_ratio_initialized)) {
 		google_init_gpu_ratio(pc->pm.bcl_dev);
+		pc->pm.bcl_ratio_initialized = true;
 		pixel_gpu_perf_inc(GPU_PERF_CNT_BCL_RATIO);
 	}
 #endif
