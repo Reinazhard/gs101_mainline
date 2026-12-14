@@ -1796,12 +1796,8 @@ static int legacy_ipc_rx_func_napi(struct mem_link_device *mld, struct legacy_ip
 		rcvd += skb->len;
 
 		cpif_perf_cnt_inc(CPIF_CNT_LEG_RX_PKTS);
-		if (ld->is_ps_ch(ch)) {
-			budget--;
-			*work_done += 1;
-		} else {
-			cpif_perf_cnt_inc(CPIF_CNT_LEG_RX_UNBOUNDED);
-		}
+		budget--;
+		*work_done += 1;
 
 		pass_skb_to_demux(mld, skb);
 	}
