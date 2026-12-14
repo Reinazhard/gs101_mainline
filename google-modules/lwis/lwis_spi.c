@@ -45,7 +45,6 @@ static int lwis_spi_read_locked(struct lwis_spi_device *spi_dev, uint64_t offset
 	struct spi_message msg;
 	struct spi_transfer tx;
 	struct spi_transfer rx;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
 	if (!value)
 		return -EINVAL;
@@ -85,10 +84,9 @@ static int lwis_spi_read_locked(struct lwis_spi_device *spi_dev, uint64_t offset
 	rx.speed_hz = speed_hz;
 	spi_message_add_tail(&rx, &msg);
 
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_read_%s", spi_dev->base_dev.name);
-	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, "spi_read");
 	ret = spi_sync(spi_dev->spi, &msg);
-	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, "spi_read");
 	if (ret < 0) {
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
 		return ret;
@@ -130,7 +128,6 @@ static int lwis_spi_write_locked(struct lwis_spi_device *spi_dev, uint64_t offse
 	uint8_t *wbuf;
 	struct spi_message msg;
 	struct spi_transfer tx;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
 	if (spi_dev->base_dev.is_read_only) {
 		dev_err(spi_dev->base_dev.dev, "Device is read only\n");
@@ -175,10 +172,9 @@ static int lwis_spi_write_locked(struct lwis_spi_device *spi_dev, uint64_t offse
 	tx.speed_hz = speed_hz;
 	spi_message_add_tail(&tx, &msg);
 
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_write_%s", spi_dev->base_dev.name);
-	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, "spi_write");
 	ret = spi_sync(spi_dev->spi, &msg);
-	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, "spi_write");
 	if (ret < 0)
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
 
@@ -213,7 +209,6 @@ static int lwis_spi_read_batch(struct lwis_spi_device *spi_dev, uint64_t offset,
 	struct spi_message msg;
 	struct spi_transfer tx;
 	struct spi_transfer rx;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
 	if (!spi_dev || !spi_dev->spi) {
 		pr_err("Cannot find SPI instance\n");
@@ -251,13 +246,11 @@ static int lwis_spi_read_batch(struct lwis_spi_device *spi_dev, uint64_t offset,
 	rx.speed_hz = speed_hz;
 	spi_message_add_tail(&rx, &msg);
 
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_read_batch_%s",
-		  spi_dev->base_dev.name);
-	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, "spi_read_batch");
 	mutex_lock(&spi_dev->spi_lock);
 	ret = spi_sync(spi_dev->spi, &msg);
 	mutex_unlock(&spi_dev->spi_lock);
-	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, "spi_read_batch");
 	if (ret < 0) {
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
 		return ret;
@@ -273,11 +266,11 @@ static int lwis_spi_write_batch(struct lwis_spi_device *spi_dev, uint64_t offset
 	unsigned int offset_bits;
 	unsigned int offset_bytes;
 	uint64_t offset_overflow_value;
+	u8 stack_buf[SZ_64];
 	uint8_t *buf;
 	size_t msg_bytes;
 	struct spi_message msg;
 	struct spi_transfer tx;
-	char trace_name[LWIS_MAX_NAME_STRING_LEN];
 
 	if (!spi_dev || !spi_dev->spi) {
 		pr_err("Cannot find SPI instance\n");
@@ -306,9 +299,13 @@ static int lwis_spi_write_batch(struct lwis_spi_device *spi_dev, uint64_t offset
 	}
 
 	msg_bytes = offset_bytes + write_buf_size;
-	buf = kmalloc(msg_bytes, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	if (msg_bytes <= sizeof(stack_buf)) {
+		buf = stack_buf;
+	} else {
+		buf = kmalloc(msg_bytes, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+	}
 
 	spi_message_init(&msg);
 
@@ -321,17 +318,16 @@ static int lwis_spi_write_batch(struct lwis_spi_device *spi_dev, uint64_t offset
 	tx.speed_hz = speed_hz;
 	spi_message_add_tail(&tx, &msg);
 
-	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "spi_write_batch_%s",
-		  spi_dev->base_dev.name);
-	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_BEGIN(&spi_dev->base_dev, "spi_write_batch");
 	mutex_lock(&spi_dev->spi_lock);
 	ret = spi_sync(spi_dev->spi, &msg);
 	mutex_unlock(&spi_dev->spi_lock);
-	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, trace_name);
+	LWIS_ATRACE_FUNC_END(&spi_dev->base_dev, "spi_write_batch");
 	if (ret < 0)
 		dev_err(spi_dev->base_dev.dev, "spi_sync() error:%d\n", ret);
 
-	kfree(buf);
+	if (buf != stack_buf)
+		kfree(buf);
 	return ret;
 }
 
