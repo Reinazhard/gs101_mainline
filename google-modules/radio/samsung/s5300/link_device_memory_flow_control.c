@@ -54,6 +54,9 @@ int pktproc_ul_q_check_busy(struct pktproc_queue_ul *q)
 	int busy_count;
 	unsigned long flags;
 
+	if (likely(!atomic_read(&q->busy)))
+		return 0;
+
 	spin_lock_irqsave(&ld->netif_lock, flags);
 	busy_count = atomic_read(&q->busy);
 	if (unlikely(busy_count))
@@ -117,6 +120,9 @@ int sbd_txq_check_busy(struct sbd_ring_buffer *rb)
 	struct link_device *ld = rb->ld;
 	int busy_count;
 	unsigned long flags;
+
+	if (likely(!atomic_read(&rb->busy)))
+		return 0;
 
 	spin_lock_irqsave(&ld->netif_lock, flags);
 	busy_count = atomic_read(&rb->busy);
@@ -184,6 +190,9 @@ int txq_check_busy(struct mem_link_device *mld, struct legacy_ipc_device *dev)
 	struct modem_ctl *mc = ld->mc;
 	int busy_count;
 	unsigned long flags;
+
+	if (likely(!atomic_read(&dev->txq.busy)))
+		return 0;
 
 	spin_lock_irqsave(&ld->netif_lock, flags);
 	busy_count = atomic_read(&dev->txq.busy);
