@@ -251,12 +251,8 @@ static ssize_t ipc_write(struct file *filp, const char __user *data,
 	unsigned int copied = 0, tot_frame = 0, copied_frm = 0;
 	/* 64bit prevent */
 	unsigned int cnt = (unsigned int)count;
-	struct timespec64 ts;
 	int curr_init_end_cnt;
 	int retry = 0;
-
-	/* Record the timestamp */
-	ktime_get_ts64(&ts);
 
 	if (iod->format <= IPC_RFS && iod->ch == 0)
 		return -EINVAL;
@@ -370,9 +366,6 @@ static ssize_t ipc_write(struct file *filp, const char __user *data,
 
 		skbpriv(skb)->lnk_hdr = iod->link_header;
 		skbpriv(skb)->sipc_ch = iod->ch;
-
-		/* Copy the timestamp to the skb */
-		skbpriv(skb)->ts = ts;
 #ifdef DEBUG_MODEM_IF_IODEV_TX
 		mif_pkt(iod->ch, "IOD-TX", skb);
 #endif

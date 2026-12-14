@@ -107,7 +107,6 @@ static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	unsigned int headroom;
 	unsigned int tailroom;
 	unsigned int tx_bytes;
-	struct timespec64 ts;
 
 	if (unlikely(!cp_online(mc))) {
 		if (!netif_queue_stopped(ndev))
@@ -115,9 +114,6 @@ static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 		/* Just drop the TX packet */
 		goto drop;
 	}
-
-	/* Record the timestamp */
-	ktime_get_ts64(&ts);
 
 #if IS_ENABLED(CONFIG_CP_PKTPROC_UL)
 	/* no need of head and tail */
@@ -168,9 +164,6 @@ static netdev_tx_t vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 
 	skbpriv(skb_new)->lnk_hdr = iod->link_header;
 	skbpriv(skb_new)->sipc_ch = iod->ch;
-
-	/* Copy the timestamp to the skb */
-	skbpriv(skb_new)->ts = ts;
 #if defined(DEBUG_MODEM_IF_IODEV_TX) && defined(DEBUG_MODEM_IF_PS_DATA)
 	mif_pkt(iod->ch, "IOD-TX", skb_new);
 #endif
