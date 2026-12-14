@@ -254,6 +254,7 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 	int ret;
 	int err;
 	struct pixel_context *pc = kbdev->platform_context;
+	u64 perf_start = pixel_gpu_perf_now();
 
 	ATRACE_BEGIN(__func__);
 	ATRACE_BEGIN("pm_runtime_get_sync: top");
@@ -304,8 +305,10 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
 	if (!pc->pm.bcl_dev)
 		pc->pm.bcl_dev = google_retrieve_bcl_handle();
-	if (pc->pm.bcl_dev)
+	if (pc->pm.bcl_dev) {
 		google_init_gpu_ratio(pc->pm.bcl_dev);
+		pixel_gpu_perf_inc(GPU_PERF_CNT_BCL_RATIO);
+	}
 #endif
 
 #ifdef CONFIG_MALI_PIXEL_GPU_SECURE_RENDERING
@@ -317,6 +320,7 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 #endif
 
 	pc->pm.state = GPU_POWER_LEVEL_STACKS;
+	pixel_gpu_perf_record_lat(GPU_PERF_LAT_PWR_ON, pixel_gpu_perf_now() - perf_start);
 
 out_err:
 	ATRACE_END();
@@ -364,6 +368,8 @@ static int gpu_pm_power_on_top(struct kbase_device *kbdev)
 static void gpu_pm_power_off_top_nolock(struct kbase_device *kbdev)
 {
 	struct pixel_context *pc = kbdev->platform_context;
+	u64 perf_start = pixel_gpu_perf_now();
+	bool did_off = false;
 
 	if (pc->pm.state == GPU_POWER_LEVEL_STACKS) {
 		gpu_dvfs_disable_updates(kbdev);
@@ -392,12 +398,16 @@ static void gpu_pm_power_off_top_nolock(struct kbase_device *kbdev)
 			pm_runtime_put_sync_suspend(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
 		}
 		pc->pm.state = GPU_POWER_LEVEL_OFF;
+		did_off = true;
 
 #ifdef CONFIG_MALI_MIDGARD_DVFS
 		gpu_dvfs_event_power_off(kbdev);
 		kbase_pm_metrics_stop(kbdev);
 #endif
 	}
+
+	if (did_off)
+		pixel_gpu_perf_record_lat(GPU_PERF_LAT_PWR_OFF, pixel_gpu_perf_now() - perf_start);
 }
 
 /**

@@ -50,6 +50,7 @@
 
 #include <mali_kbase_trace_gpu_mem.h>
 #include <backend/gpu/mali_kbase_pm_internal.h>
+#include <pixel_gpu_control.h>
 
 /* Threshold used to decide whether to flush full caches or just a physical range */
 #define KBASE_PA_RANGE_THRESHOLD_NR_PAGES 20
@@ -2694,6 +2695,7 @@ static int mmu_insert_pages_no_flush(struct kbase_device *kbdev, struct kbase_mm
 	phys_addr_t new_pgds[MIDGARD_MMU_BOTTOMLEVEL + 1];
 	int l, cur_level, insert_level;
 	struct tagged_addr *start_phys = phys;
+	u64 perf_start;
 
 	if (mmut->kctx)
 		lockdep_assert_held(&mmut->kctx->reg_lock);
@@ -2707,6 +2709,8 @@ static int mmu_insert_pages_no_flush(struct kbase_device *kbdev, struct kbase_mm
 	/* Early out if there is nothing to do */
 	if (nr == 0)
 		return 0;
+
+	perf_start = pixel_gpu_perf_now();
 
 	/* Convert to GPU_PAGE_SIZE units. */
 	insert_vpfn *= GPU_PAGES_PER_CPU_PAGE;
@@ -2880,6 +2884,7 @@ repeat_page_table_walk:
 	}
 
 	rt_mutex_unlock(&mmut->mmu_lock);
+	pixel_gpu_perf_record_mmu_ins(nr, pixel_gpu_perf_now() - perf_start);
 
 	return 0;
 

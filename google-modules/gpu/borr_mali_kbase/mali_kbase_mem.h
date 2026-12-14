@@ -44,6 +44,7 @@
 #include <linux/sched/mm.h>
 #include <linux/kref.h>
 #include <linux/vmalloc.h>
+#include <pixel_gpu_control.h>
 
 static inline void kbase_process_page_usage_inc(struct kbase_context *kctx, int pages);
 
@@ -928,10 +929,12 @@ static inline struct kbase_mem_phy_alloc *kbase_alloc_create(struct kbase_contex
 		return ERR_PTR(-ENOMEM);
 
 	/* Allocate based on the size to reduce internal fragmentation of vmem */
-	if (alloc_size > KBASE_MEM_PHY_ALLOC_LARGE_THRESHOLD)
+	if (alloc_size > KBASE_MEM_PHY_ALLOC_LARGE_THRESHOLD) {
 		alloc = vmalloc(alloc_size);
-	else
+		pixel_gpu_perf_inc(GPU_PERF_CNT_VMALLOC_ALLOCS);
+	} else {
 		alloc = kmalloc(alloc_size, GFP_KERNEL);
+	}
 
 	if (!alloc)
 		return ERR_PTR(-ENOMEM);

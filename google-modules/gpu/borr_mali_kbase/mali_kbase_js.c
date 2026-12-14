@@ -39,6 +39,7 @@
 #if IS_ENABLED(CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD)
 #include <mali_kbase_gpu_metrics.h>
 #endif
+#include <pixel_gpu_control.h>
 
 /*
  * Private types
@@ -1764,6 +1765,7 @@ kbasep_js_runpool_release_ctx_internal(struct kbase_device *kbdev, struct kbase_
 	 * Assert about out calling contract
 	 */
 	rt_mutex_lock(&kbdev->pm.lock);
+	pixel_gpu_perf_inc(GPU_PERF_CNT_PM_LOCK_REL);
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 
 	KBASE_DEBUG_ASSERT(atomic_read(&kctx->refcount) > 0);
@@ -2991,7 +2993,10 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 	struct kbase_context *last_active_kctx[BASE_JM_MAX_NR_SLOTS];
 	bool timer_sync = false;
 	bool ctx_waiting[BASE_JM_MAX_NR_SLOTS];
+	bool any_pulled = false;
 	unsigned int js;
+
+	pixel_gpu_perf_inc(GPU_PERF_CNT_JS_SCHED);
 
 	KBASE_TLSTREAM_TL_JS_SCHED_START(kbdev, 0);
 
@@ -3172,6 +3177,7 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 				js_mask &= ~(1UL << js);
 				break; /* Could not run atoms on this slot */
 			}
+			any_pulled = true;
 
 			dev_dbg(kbdev->dev, "Push kctx %pK to back of list\n", (void *)kctx);
 			if (kbase_js_ctx_pullable(kctx, js, true))
@@ -3199,6 +3205,8 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 
 	rt_mutex_unlock(&js_devdata->queue_mutex);
 	up(&js_devdata->schedule_sem);
+	if (!any_pulled)
+		pixel_gpu_perf_inc(GPU_PERF_CNT_JS_SCHED_NOOP);
 	KBASE_TLSTREAM_TL_JS_SCHED_END(kbdev, 0);
 }
 

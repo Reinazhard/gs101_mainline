@@ -838,6 +838,108 @@ static ssize_t capacity_history_depth_store(struct device *dev, struct device_at
 }
 #endif
 
+#ifdef CONFIG_MALI_PIXEL_PERF_STAT
+DEFINE_PER_CPU(struct pixel_gpu_perf_cpu, pixel_gpu_perf_stats);
+
+static ssize_t perf_stat_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct kbase_device *kbdev = dev->driver_data;
+	struct pixel_context *pc = kbdev->platform_context;
+	struct pixel_gpu_perf_cpu tot = {};
+	int cpu, i;
+
+	for_each_possible_cpu(cpu) {
+		const struct pixel_gpu_perf_cpu *s = per_cpu_ptr(&pixel_gpu_perf_stats, cpu);
+
+		for (i = 0; i < GPU_PERF_LAT_MAX; i++) {
+			tot.lat_cnt[i] += s->lat_cnt[i];
+			tot.lat_ns[i] += s->lat_ns[i];
+			if (s->lat_max_ns[i] > tot.lat_max_ns[i])
+				tot.lat_max_ns[i] = s->lat_max_ns[i];
+		}
+		for (i = 0; i < GPU_PERF_CNT_MAX; i++)
+			tot.cnt[i] += s->cnt[i];
+
+		tot.mmu_ins_cnt += s->mmu_ins_cnt;
+		tot.mmu_ins_pages += s->mmu_ins_pages;
+		tot.mmu_ins_ns += s->mmu_ins_ns;
+		tot.syncset_cnt += s->syncset_cnt;
+		tot.syncset_pages += s->syncset_pages;
+		tot.syncset_ns += s->syncset_ns;
+	}
+
+	return sysfs_emit(buf,
+		"pwr_on: cnt=%llu avg_ns=%llu max_ns=%llu resets=%llu bcl_ratio=%llu\n"
+		"pwr_off: cnt=%llu avg_ns=%llu max_ns=%llu\n"
+		"job_irq: cnt=%llu avg_ns=%llu max_ns=%llu pm_upd=%llu rawstat_rd=%llu\n"
+		"submit: cnt=%llu avg_ns=%llu max_ns=%llu\n"
+		"jd_done: cnt=%llu avg_ns=%llu max_ns=%llu pm_lock_rel=%llu\n"
+		"js_sched: cnt=%llu noop=%llu\n"
+		"dvfs: cnt=%llu avg_ns=%llu max_ns=%llu top_ipc=%llu top_skip=%llu shd_ipc=%llu\n"
+		"slc: liveness=%llu ticks=%llu demand_bytes=%lld\n"
+		"mmu_ins: cnt=%llu pages=%llu avg_ns=%llu ns_per_pg=%llu\n"
+		"syncset: cnt=%llu pages=%llu avg_ns=%llu\n"
+		"mem: pool_sync_locked=%llu vmalloc_allocs=%llu\n",
+		tot.lat_cnt[GPU_PERF_LAT_PWR_ON],
+		tot.lat_cnt[GPU_PERF_LAT_PWR_ON] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_PWR_ON],
+				  tot.lat_cnt[GPU_PERF_LAT_PWR_ON]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_PWR_ON],
+		tot.cnt[GPU_PERF_CNT_SOFT_RESET], tot.cnt[GPU_PERF_CNT_BCL_RATIO],
+		tot.lat_cnt[GPU_PERF_LAT_PWR_OFF],
+		tot.lat_cnt[GPU_PERF_LAT_PWR_OFF] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_PWR_OFF],
+				  tot.lat_cnt[GPU_PERF_LAT_PWR_OFF]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_PWR_OFF],
+		tot.lat_cnt[GPU_PERF_LAT_JOB_DONE],
+		tot.lat_cnt[GPU_PERF_LAT_JOB_DONE] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_JOB_DONE],
+				  tot.lat_cnt[GPU_PERF_LAT_JOB_DONE]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_JOB_DONE],
+		tot.cnt[GPU_PERF_CNT_PM_UPD_IRQ], tot.cnt[GPU_PERF_CNT_RAWSTAT_RD],
+		tot.lat_cnt[GPU_PERF_LAT_SUBMIT],
+		tot.lat_cnt[GPU_PERF_LAT_SUBMIT] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_SUBMIT],
+				  tot.lat_cnt[GPU_PERF_LAT_SUBMIT]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_SUBMIT],
+		tot.lat_cnt[GPU_PERF_LAT_JD_DONE],
+		tot.lat_cnt[GPU_PERF_LAT_JD_DONE] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_JD_DONE],
+				  tot.lat_cnt[GPU_PERF_LAT_JD_DONE]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_JD_DONE], tot.cnt[GPU_PERF_CNT_PM_LOCK_REL],
+		tot.cnt[GPU_PERF_CNT_JS_SCHED], tot.cnt[GPU_PERF_CNT_JS_SCHED_NOOP],
+		tot.lat_cnt[GPU_PERF_LAT_DVFS_SET],
+		tot.lat_cnt[GPU_PERF_LAT_DVFS_SET] ?
+			div64_u64(tot.lat_ns[GPU_PERF_LAT_DVFS_SET],
+				  tot.lat_cnt[GPU_PERF_LAT_DVFS_SET]) : 0,
+		tot.lat_max_ns[GPU_PERF_LAT_DVFS_SET],
+		tot.cnt[GPU_PERF_CNT_DVFS_TOP_IPC], tot.cnt[GPU_PERF_CNT_DVFS_TOP_SKIP],
+		tot.cnt[GPU_PERF_CNT_DVFS_SHD_IPC],
+		tot.cnt[GPU_PERF_CNT_SLC_LIVENESS], tot.cnt[GPU_PERF_CNT_SLC_TICK],
+		pc ? (long long)atomic64_read(&pc->slc_demand) : 0LL,
+		tot.mmu_ins_cnt, tot.mmu_ins_pages,
+		tot.mmu_ins_cnt ? div64_u64(tot.mmu_ins_ns, tot.mmu_ins_cnt) : 0,
+		tot.mmu_ins_pages ? div64_u64(tot.mmu_ins_ns, tot.mmu_ins_pages) : 0,
+		tot.syncset_cnt, tot.syncset_pages,
+		tot.syncset_cnt ? div64_u64(tot.syncset_ns, tot.syncset_cnt) : 0,
+		tot.cnt[GPU_PERF_CNT_POOL_SYNC_LOCKED], tot.cnt[GPU_PERF_CNT_VMALLOC_ALLOCS]);
+}
+
+static ssize_t perf_stat_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&pixel_gpu_perf_stats, cpu), 0,
+		       sizeof(struct pixel_gpu_perf_cpu));
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(perf_stat);
+#endif /* CONFIG_MALI_PIXEL_PERF_STAT */
+
 /* Define devfreq-like attributes */
 DEVICE_ATTR_RO(available_frequencies);
 DEVICE_ATTR_RO(cur_freq);
@@ -892,6 +994,9 @@ static struct {
 	{ "available_governors", &dev_attr_available_governors },
 	{ "governor", &dev_attr_governor },
 	{ "trigger_core_dump", &dev_attr_trigger_core_dump },
+#ifdef CONFIG_MALI_PIXEL_PERF_STAT
+	{ "perf_stat", &dev_attr_perf_stat },
+#endif
 #if MALI_USE_CSF
 	{ "capacity_headroom", &dev_attr_capacity_headroom },
 	{ "capacity_history_depth", &dev_attr_capacity_history_depth },

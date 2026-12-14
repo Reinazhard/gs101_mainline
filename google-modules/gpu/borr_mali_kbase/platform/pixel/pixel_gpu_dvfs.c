@@ -84,6 +84,7 @@ static int gpu_dvfs_set_freq(struct kbase_device *kbdev, enum gpu_dvfs_clk_index
 static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 {
 	struct pixel_context *pc = kbdev->platform_context;
+	u64 perf_start = pixel_gpu_perf_now();
 
 	lockdep_assert_held(&pc->dvfs.lock);
 
@@ -109,10 +110,14 @@ static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 	 */
 	if (next_level > pc->dvfs.level) {
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_SHADERS, next_level);
+		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_SHD_IPC);
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
+		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
 	} else {
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_TOP_LEVEL, next_level);
+		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_TOP_IPC);
 		gpu_dvfs_set_freq(kbdev, GPU_DVFS_CLK_SHADERS, next_level);
+		pixel_gpu_perf_inc(GPU_PERF_CNT_DVFS_SHD_IPC);
 	}
 
 #if IS_ENABLED(CONFIG_EXYNOS_PD)
@@ -128,6 +133,7 @@ static int gpu_dvfs_set_new_level(struct kbase_device *kbdev, int next_level)
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 
 	pc->dvfs.level = next_level;
+	pixel_gpu_perf_record_lat(GPU_PERF_LAT_DVFS_SET, pixel_gpu_perf_now() - perf_start);
 
 	return 0;
 }

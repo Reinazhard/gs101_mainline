@@ -39,6 +39,7 @@
 #include <device/mali_kbase_device.h>
 #include <backend/gpu/mali_kbase_jm_internal.h>
 #include <backend/gpu/mali_kbase_pm_internal.h>
+#include <pixel_gpu_control.h>
 
 /**
  * SLOT_RB_EMPTY - Return whether the specified ringbuffer is empty.
@@ -1388,6 +1389,7 @@ void kbase_gpu_complete_hw(struct kbase_device *kbdev, unsigned int js, u32 comp
 	}
 
 	/* For partial shader core off L2 cache flush */
+	pixel_gpu_perf_inc(GPU_PERF_CNT_PM_UPD_IRQ);
 	kbase_pm_update_state(kbdev);
 
 	/* Job completion may have unblocked other atoms. Try to update all job

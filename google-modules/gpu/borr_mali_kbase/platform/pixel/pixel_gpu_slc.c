@@ -15,6 +15,7 @@
 
 /* Pixel integration includes */
 #include "mali_kbase_config_platform.h"
+#include "pixel_gpu_control.h"
 #include "pixel_gpu_slc.h"
 
 /**
@@ -114,6 +115,7 @@ static void gpu_slc_liveness_update(struct kbase_context* kctx,
 	new_demand = (s64)min_t(u64, peak_demand, (u64)S64_MAX);
 	old_demand = atomic64_xchg(&kctx_pd->slc_demand, new_demand);
 	atomic64_add(new_demand - old_demand, &pc->slc_demand);
+	pixel_gpu_perf_inc(GPU_PERF_CNT_SLC_LIVENESS);
 }
 
 /**
@@ -292,6 +294,8 @@ void gpu_slc_tick_tock(struct kbase_device *kbdev)
 {
 	if (!kbdev->mgm_dev || !kbdev->mgm_dev->owner)
 		return;
+
+	pixel_gpu_perf_inc(GPU_PERF_CNT_SLC_TICK);
 
 #ifndef PIXEL_GPU_SLC_ACPM_SIGNAL
 	struct pixel_context* pc = kbdev->platform_context;

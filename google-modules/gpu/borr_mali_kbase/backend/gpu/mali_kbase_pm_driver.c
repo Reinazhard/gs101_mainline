@@ -59,6 +59,7 @@
 #include <linux/of.h>
 
 #include <trace/hooks/systrace.h>
+#include <pixel_gpu_control.h>
 
 #ifdef CONFIG_MALI_CORESTACK
 bool corestack_driver_control = true;
@@ -3649,6 +3650,7 @@ static int kbase_pm_do_reset(struct kbase_device *kbdev)
 #endif
 
 	KBASE_KTRACE_ADD(kbdev, CORE_GPU_SOFT_RESET, NULL, 0);
+	pixel_gpu_perf_inc(GPU_PERF_CNT_SOFT_RESET);
 
 	KBASE_TLSTREAM_JD_GPU_SOFT_RESET(kbdev, kbdev);
 

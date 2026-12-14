@@ -13,3 +13,13 @@ config GOOGLE_MODULES
 	select REGMAP_IRQ
 	select SND_SOC_COMPRESS
 	select VIDEOMODE_HELPERS
+
+config MALI_PIXEL_PERF_STAT
+	bool "Pixel Mali GPU sysfs performance statistics"
+	default n
+	help
+	  Expose per-CPU hot-path latency and event counters for the Pixel
+	  Mali Valhall GPU driver at /sys/devices/platform/*.mali/perf_stat.
+	  Counters cover power-on/off cycles, hard-IRQ job completions, DVFS
+	  ACPM IPCs, SLC liveness, MMU inserts, syncset, and pool syncs.
+	  Disable for production builds to avoid instrumentation overhead.

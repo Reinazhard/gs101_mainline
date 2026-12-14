@@ -39,6 +39,7 @@
 #include <backend/gpu/mali_kbase_irq_internal.h>
 #include <backend/gpu/mali_kbase_jm_internal.h>
 #include <mali_kbase_regs_history_debugfs.h>
+#include <pixel_gpu_control.h>
 
 static void kbasep_try_reset_gpu_early_locked(struct kbase_device *kbdev);
 static u64 kbasep_apply_limited_core_mask(const struct kbase_device *kbdev, const u64 affinity,
@@ -123,6 +124,7 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
 	u64 jc_head = katom->jc;
 	u64 affinity;
 	struct slot_rb *ptr_slot_rb = &kbdev->hwaccess.backend.slot_rb[js];
+	u64 perf_start = pixel_gpu_perf_now();
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 
@@ -247,6 +249,7 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
 	trace_sysgraph_gpu(SGR_SUBMIT, kctx->id, kbase_jd_atom_id(kctx, katom), js);
 
 	kbase_reg_write32(kbdev, JOB_SLOT_OFFSET(js, COMMAND_NEXT), JS_COMMAND_START);
+	pixel_gpu_perf_record_lat(GPU_PERF_LAT_SUBMIT, pixel_gpu_perf_now() - perf_start);
 
 	return 0;
 }
@@ -303,6 +306,7 @@ void kbase_job_done(struct kbase_device *kbdev, u32 done)
 {
 	u32 count = 0;
 	ktime_t end_timestamp;
+	u64 perf_start = pixel_gpu_perf_now();
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 
@@ -434,6 +438,8 @@ void kbase_job_done(struct kbase_device *kbdev, u32 done)
 				u32 rawstat =
 					kbase_reg_read32(kbdev, JOB_CONTROL_ENUM(JOB_IRQ_RAWSTAT));
 
+				pixel_gpu_perf_inc(GPU_PERF_CNT_RAWSTAT_RD);
+
 				if ((rawstat >> (i + 16)) & 1) {
 					/* There is a failed job that we've
 					 * missed - add it back to active
@@ -503,6 +509,7 @@ spurious:
 		kbasep_try_reset_gpu_early_locked(kbdev);
 	}
 	KBASE_KTRACE_ADD_JM(kbdev, JM_IRQ_END, NULL, NULL, 0, count);
+	pixel_gpu_perf_record_lat(GPU_PERF_LAT_JOB_DONE, pixel_gpu_perf_now() - perf_start);
 }
 
 void kbasep_job_slot_soft_or_hard_stop_do_action(struct kbase_device *kbdev, unsigned int js,

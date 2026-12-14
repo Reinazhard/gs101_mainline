@@ -40,6 +40,7 @@
 #include <tl/mali_kbase_tracepoints.h>
 #include <mali_linux_trace.h>
 #include <mali_kbase_caps.h>
+#include <pixel_gpu_control.h>
 
 /* Return whether katom will run on the GPU or not. Currently only soft jobs and
  * dependency-only atoms do not run on the GPU
@@ -1302,6 +1303,7 @@ void kbase_jd_done_worker(struct kthread_work *data)
 	struct kbasep_js_atom_retained_state katom_retained_state;
 	bool context_idle;
 	base_jd_core_req core_req = katom->core_req;
+	u64 perf_start = pixel_gpu_perf_now();
 
 	/* Soft jobs should never reach this function */
 	KBASE_DEBUG_ASSERT((katom->core_req & BASE_JD_REQ_SOFT_JOB) == 0);
@@ -1457,6 +1459,7 @@ void kbase_jd_done_worker(struct kthread_work *data)
 		kbase_pm_context_idle(kbdev);
 
 	KBASE_KTRACE_ADD_JM(kbdev, JD_DONE_WORKER_END, kctx, NULL, cache_jc, 0);
+	pixel_gpu_perf_record_lat(GPU_PERF_LAT_JD_DONE, pixel_gpu_perf_now() - perf_start);
 
 	dev_dbg(kbdev->dev, "Leave atom %pK done worker for kctx %pK\n", (void *)katom,
 		(void *)kctx);

@@ -33,6 +33,7 @@
 #else
 #include <linux/signal.h>
 #endif
+#include <pixel_gpu_control.h>
 
 #define pool_dbg(pool, format, ...)                                              \
 	dev_dbg(pool->kbdev->dev, "%s-pool [%zu/%zu]: " format,                  \
@@ -707,8 +708,10 @@ void kbase_mem_pool_free(struct kbase_mem_pool *pool, struct page *p, bool dirty
 	kbase_mem_pool_lock(pool);
 	if (!kbase_mem_pool_is_full(pool)) {
 		/* Add to our own pool */
-		if (dirty)
+		if (dirty) {
+			pixel_gpu_perf_inc(GPU_PERF_CNT_POOL_SYNC_LOCKED);
 			kbase_mem_pool_sync_page(pool, p);
+		}
 
 		kbase_mem_pool_add_locked(pool, p);
 		kbase_mem_pool_unlock(pool);
@@ -736,8 +739,10 @@ void kbase_mem_pool_free_locked(struct kbase_mem_pool *pool, struct page *p, boo
 
 	if (!kbase_mem_pool_is_full(pool)) {
 		/* Add to our own pool */
-		if (dirty)
+		if (dirty) {
+			pixel_gpu_perf_inc(GPU_PERF_CNT_POOL_SYNC_LOCKED);
 			kbase_mem_pool_sync_page(pool, p);
+		}
 
 		kbase_mem_pool_add_locked(pool, p);
 	} else {

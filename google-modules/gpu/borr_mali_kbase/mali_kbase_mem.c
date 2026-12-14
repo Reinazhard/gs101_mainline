@@ -44,6 +44,7 @@
 #include <mmu/mali_kbase_mmu.h>
 #include <mali_kbase_trace_gpu_mem.h>
 #include <linux/version_compat_defs.h>
+#include <pixel_gpu_control.h>
 
 /* Static key used to determine if large pages are enabled or not */
 static DEFINE_STATIC_KEY_FALSE(large_pages_static_key);
@@ -850,6 +851,7 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 	u64 page_off = 0, page_count = 0, offset = 0;
 	u64 i;
 	size_t sz;
+	u64 perf_start = pixel_gpu_perf_now();
 
 	kbase_os_mem_map_lock(kctx);
 	kbase_gpu_vm_lock(kctx);
@@ -938,6 +940,9 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 out_unlock:
 	kbase_gpu_vm_unlock(kctx);
 	kbase_os_mem_map_unlock(kctx);
+	if (!err)
+		pixel_gpu_perf_record_syncset(page_count,
+					      pixel_gpu_perf_now() - perf_start);
 	return err;
 }
 
