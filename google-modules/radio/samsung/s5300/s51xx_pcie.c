@@ -252,14 +252,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 	dev_dbg(&pdev->dev, "[%s] PCIe RC bme bit setting\n", __func__);
 	pci_set_master(pdev);
 
-	if (boot_on) {
-		/* Disable L1.2 after PCIe power on when booting */
-		s51xx_pcie_l1ss_ctrl(0, s51xx_pcie->pcie_channel_num);
-	} else {
-		/* Enable L1.2 after PCIe power on */
-		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
-	}
-
 	/* BAR0 value correction  */
 	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &val);
 	dev_dbg(&pdev->dev, "restored:PCI_BASE_ADDRESS_0 = %#x\n", val);
@@ -270,9 +262,8 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
 		mif_info("write BAR0 value: %#x\n", s51xx_pcie->dbaddr_changed_base);
 	}
 
-	/* Enable L1.2 after PCIe power on when not cold-booting */
-	if (!boot_on)
-		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
+	/* Enable or disable L1.2 once after BAR0 is settled */
+	s51xx_pcie_l1ss_ctrl(!boot_on, s51xx_pcie->pcie_channel_num);
 
 	s51xx_pcie->link_status = 1;
 	/* pci_pme_active(s51xx_pcie.s51xx_pdev, 1); */
