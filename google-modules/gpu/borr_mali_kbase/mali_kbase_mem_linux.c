@@ -1071,7 +1071,6 @@ int kbase_mem_flags_change(struct kbase_context *kctx, u64 gpu_addr, unsigned in
 	flags &= mask;
 
 	/* Lock down the context, and find the region */
-	down_write(kbase_mem_get_process_mmap_lock());
 	kbase_gpu_vm_lock_with_pmode_sync(kctx);
 
 	/* Validate the region */
@@ -1125,7 +1124,6 @@ int kbase_mem_flags_change(struct kbase_context *kctx, u64 gpu_addr, unsigned in
 
 out_unlock:
 	kbase_gpu_vm_unlock_with_pmode_sync(kctx);
-	up_write(kbase_mem_get_process_mmap_lock());
 
 	return ret;
 }
@@ -2130,7 +2128,6 @@ int kbase_mem_commit(struct kbase_context *kctx, u64 gpu_addr, u64 new_pages)
 	u64 delta = 0;
 	int res = -EINVAL;
 	struct kbase_va_region *reg;
-	bool read_locked = false;
 
 	/* Calls to this function are inherently asynchronous, with respect to
 	 * MMU operations.
@@ -2150,7 +2147,6 @@ int kbase_mem_commit(struct kbase_context *kctx, u64 gpu_addr, u64 new_pages)
 		return -EINVAL;
 	}
 
-	down_write(kbase_mem_get_process_mmap_lock());
 	kbase_gpu_vm_lock_with_pmode_sync(kctx);
 
 	/* Validate the region */
@@ -2219,13 +2215,6 @@ int kbase_mem_commit(struct kbase_context *kctx, u64 gpu_addr, u64 new_pages)
 	if (new_pages > old_pages) {
 		delta = new_pages - old_pages;
 
-		/*
-		 * No update to the mm so downgrade the writer lock to a read
-		 * lock so other readers aren't blocked after this point.
-		 */
-		downgrade_write(kbase_mem_get_process_mmap_lock());
-		read_locked = true;
-
 		/* Allocate some more pages */
 		if (kbase_alloc_phy_pages_helper(reg->cpu_alloc, delta) != 0) {
 			res = -ENOMEM;
@@ -2260,10 +2249,6 @@ int kbase_mem_commit(struct kbase_context *kctx, u64 gpu_addr, u64 new_pages)
 
 out_unlock:
 	kbase_gpu_vm_unlock_with_pmode_sync(kctx);
-	if (read_locked)
-		up_read(kbase_mem_get_process_mmap_lock());
-	else
-		up_write(kbase_mem_get_process_mmap_lock());
 
 	return res;
 }
