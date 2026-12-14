@@ -17,6 +17,7 @@
 #include "mfc_core_qos.h"
 #include "mfc_utils.h"
 #include "mfc_core_pm.h"
+#include "mfc_perf_stat.h"
 
 #ifdef CONFIG_MFC_USE_BUS_DEVFREQ
 #define MFC_THROUGHPUT_OFFSET	(PM_QOS_MFC_THROUGHPUT)
@@ -210,6 +211,8 @@ static void __mfc_qos_operate(struct mfc_core *core, int opr_type, int table_typ
 					qos_table[idx].mo_value, qos_table[idx].mo_10bit_value,
 					qos_table[idx].mo_uhd_enc60_value);
 #else
+			if (qos_table[idx].bts_scen_idx == core->prev_bts_scen_idx)
+				mfc_perf_cnt_inc(MFC_CNT_BTS_CHURN);
 			bts_add_scenario(qos_table[idx].bts_scen_idx);
 			bts_del_scenario(core->prev_bts_scen_idx);
 			core->prev_bts_scen_idx = qos_table[idx].bts_scen_idx;

@@ -13,6 +13,7 @@
 #include  "mfc_common.h"
 
 #include "mfc_core_reg_api.h"
+#include "mfc_perf_stat.h"
 
 #define NUM_CTRL_CFGS ARRAY_SIZE(mfc_ctrl_list)
 
@@ -584,13 +585,17 @@ static int mfc_dec_to_buf_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 {
 	struct mfc_ctx_ctrl *ctx_ctrl;
 	struct mfc_buf_ctrl *buf_ctrl;
+	u64 perf_ts = mfc_perf_ts();
+	u64 iters = 0;
 
 	list_for_each_entry(ctx_ctrl, &ctx->ctrls, list) {
+		iters++;
 		if (!(ctx_ctrl->type & MFC_CTRL_TYPE_SET) ||
 					!ctx_ctrl->set.has_new)
 			continue;
 
 		list_for_each_entry(buf_ctrl, head, list) {
+			iters++;
 			if (!(buf_ctrl->type & MFC_CTRL_TYPE_SET))
 				continue;
 
@@ -607,6 +612,8 @@ static int mfc_dec_to_buf_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 		}
 	}
 
+	mfc_perf_cnt_add(MFC_CNT_TO_BUF_CTRL_ITERS, iters);
+	mfc_perf_lat_add(MFC_LAT_TO_BUF_CTRLS, perf_ts);
 	return 0;
 }
 
@@ -614,12 +621,16 @@ static int mfc_dec_to_ctx_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 {
 	struct mfc_ctx_ctrl *ctx_ctrl;
 	struct mfc_buf_ctrl *buf_ctrl;
+	u64 perf_ts = mfc_perf_ts();
+	u64 iters = 0;
 
 	list_for_each_entry(buf_ctrl, head, list) {
+		iters++;
 		if (!(buf_ctrl->type & MFC_CTRL_TYPE_GET) || !buf_ctrl->has_new)
 			continue;
 
 		list_for_each_entry(ctx_ctrl, &ctx->ctrls, list) {
+			iters++;
 			if (!(ctx_ctrl->type & MFC_CTRL_TYPE_GET))
 				continue;
 
@@ -633,6 +644,8 @@ static int mfc_dec_to_ctx_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 		}
 	}
 
+	mfc_perf_cnt_add(MFC_CNT_TO_CTX_CTRL_ITERS, iters);
+	mfc_perf_lat_add(MFC_LAT_TO_CTX_CTRLS, perf_ts);
 	return 0;
 }
 

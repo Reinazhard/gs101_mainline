@@ -21,6 +21,7 @@
 #include "mfc_core_hw_reg_api.h"
 
 #include "mfc_sync.h"
+#include "mfc_perf_stat.h"
 
 void mfc_core_pm_init(struct mfc_core *core)
 {
@@ -236,6 +237,7 @@ int mfc_core_pm_power_on(struct mfc_core *core)
 	}
 #endif
 
+	mfc_perf_cnt_inc(MFC_CNT_CLK_GET);
 	core->pm.clock = clk_get(core->device, "aclk_mfc");
 	if (IS_ERR(core->pm.clock)) {
 		mfc_core_err("failed to get parent clock: ret(%ld)\n",

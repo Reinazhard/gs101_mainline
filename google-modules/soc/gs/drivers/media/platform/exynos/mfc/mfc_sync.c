@@ -17,6 +17,7 @@
 #include "mfc_core_hw_reg_api.h"
 
 #include "mfc_queue.h"
+#include "mfc_perf_stat.h"
 
 #define R2H_BIT(x)	(((x) > 0) ? (1 << ((x) - 1)) : 0)
 
@@ -328,10 +329,12 @@ int mfc_core_get_new_ctx(struct mfc_core *core)
 			cnt++;
 			if (cnt > MFC_NUM_CONTEXTS) {
 				/* No contexts to run */
+				mfc_perf_cnt_add(MFC_CNT_GET_NEW_CTX_ITERS, cnt);
 				spin_unlock_irqrestore(&core->work_bits.lock, wflags);
 				return -EAGAIN;
 			}
 		}
+		mfc_perf_cnt_add(MFC_CNT_GET_NEW_CTX_ITERS, cnt);
 	}
 
 	spin_unlock_irqrestore(&core->work_bits.lock, wflags);

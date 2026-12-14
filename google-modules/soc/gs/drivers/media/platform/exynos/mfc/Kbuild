@@ -19,3 +19,4 @@ exynos_mfc-y += mfc_core_enc_param.o mfc_core_cmd.o
 exynos_mfc-y += mfc_core_hw_reg_api.o mfc_core_reg_api.o
 #Common base layer
 exynos_mfc-y += mfc_queue.o mfc_buf.o mfc_utils.o mfc_mem.o
+exynos_mfc-$(CONFIG_GCHIPS_PERF_STAT) += mfc_perf_stat.o

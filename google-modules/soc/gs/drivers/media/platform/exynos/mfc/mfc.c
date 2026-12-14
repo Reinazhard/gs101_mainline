@@ -49,6 +49,7 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/mfc.h>
+#include "mfc_perf_stat.h"
 
 #define MFC_NAME			"s5p-mfc"
 #define MFC_DEC_NAME			"s5p-mfc-dec"
@@ -1220,6 +1221,11 @@ static int mfc_probe(struct platform_device *pdev)
 
 	dev_info(&pdev->dev, "%s is completed\n", __func__);
 
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	if (device_create_file(&pdev->dev, &mfc_dev_attr_perf_stat))
+		dev_warn(&pdev->dev, "failed to create mfc perf_stat sysfs\n");
+#endif
+
 	return 0;
 
 /* Deinit MFC if probe had failed */
@@ -1258,6 +1264,9 @@ static void mfc_remove(struct platform_device *pdev)
 	struct mfc_dev *dev = platform_get_drvdata(pdev);
 
 	dev_dbg(&pdev->dev, "%s++\n", __func__);
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	device_remove_file(&pdev->dev, &mfc_dev_attr_perf_stat);
+#endif
 	v4l2_info(&dev->v4l2_dev, "Removing %s\n", pdev->name);
 	of_platform_depopulate(&pdev->dev);
 	platform_driver_unregister(&mfc_core_driver);

@@ -33,6 +33,7 @@
 #include "mfc_queue.h"
 #include "mfc_buf.h"
 #include "mfc_mem.h"
+#include "mfc_perf_stat.h"
 
 static void __mfc_handle_black_bar_info(struct mfc_core *core,
 				struct mfc_ctx *ctx)
@@ -1830,6 +1831,7 @@ irqreturn_t mfc_core_top_half_irq(int irq, void *priv)
 	struct mfc_ctx *ctx;
 	unsigned int err;
 	unsigned int reason;
+	u64 perf_ts = mfc_perf_ts();
 
 	if (core->curr_core_ctx < 0 || core->curr_core_ctx >= MFC_NUM_CONTEXTS)
 		core_ctx = NULL;
@@ -1872,6 +1874,7 @@ irqreturn_t mfc_core_top_half_irq(int irq, void *priv)
 		ctx->nal_q_cnt = 0;
 	}
 
+	mfc_perf_lat_add(MFC_LAT_TOP_IRQ, perf_ts);
 	return IRQ_WAKE_THREAD;
 }
 
@@ -1965,8 +1968,10 @@ static inline int __mfc_nal_q_irq(struct mfc_core *core,
 		break;
 	}
 
-	if (ret == 0)
+	if (ret == 0) {
+		mfc_perf_cnt_inc(MFC_CNT_BUTLER_WAKE);
 		queue_work(core->butler_wq, &core->butler_work);
+	}
 
 	return ret;
 }

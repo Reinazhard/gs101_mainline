@@ -12,6 +12,7 @@
 
 #include "mfc_core_intlock.h"
 #include "mfc_core_isr.h"
+#include "mfc_perf_stat.h"
 
 int mfc_get_core_intlock(struct mfc_core_ctx *core_ctx)
 {
@@ -62,6 +63,7 @@ void mfc_release_core_intlock(struct mfc_core_ctx *core_ctx)
 	int i;
 
 	mutex_lock(&ctx->intlock.core_mutex);
+	mfc_perf_cnt_inc(MFC_CNT_INTLOCK_REL_MUTEX);
 
 	if (!ctx->intlock.lock || !(ctx->intlock.bits & (1UL << core->id))) {
 		mfc_debug(4, "[2CORE] have been didn't get intlock\n");

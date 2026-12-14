@@ -25,6 +25,7 @@
 #include "mfc_mem.h"
 
 #include "mfc_perf_measure.h"
+#include "mfc_perf_stat.h"
 
 #define CBR_I_LIMIT_MAX			5
 int mfc_core_nal_q_check_enable(struct mfc_core *core)
@@ -2868,7 +2869,12 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 		return -EINVAL;
 	}
 
+	{
+	u64 perf_ts = mfc_perf_ts();
+	u64 lock_ts;
+
 	spin_lock_irqsave(&nal_q_in_handle->nal_q_handle->lock, flags);
+	lock_ts = mfc_perf_ts();
 
 	input_count = mfc_core_get_nal_q_input_count();
 	input_exe_count = mfc_core_get_nal_q_input_exe_count();
@@ -2889,7 +2895,9 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 
 	if ((input_diff < 0) || (input_diff >= NAL_Q_QUEUE_SIZE)) {
 		mfc_err("[NALQ] No available input slot(%d)\n", input_diff);
+		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
 		spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
+		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
 		return -EINVAL;
 	}
 
@@ -2906,7 +2914,9 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 
 	if (ret != 0) {
 		mfc_debug(2, "[NALQ] Failed to set input queue\n");
+		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
 		spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
+		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
 		return ret;
 	}
 
@@ -2927,7 +2937,10 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 	MFC_TRACE_LOG_CORE("N%d", input_diff);
 	mfc_perf_trace(ctx, "fps", ctx->framerate / 1000);
 
+	mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
 	spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
+	mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
+	}
 
 	MFC_TRACE_CTX("NAL %s in: diff %d count %d exe %d\n",
 			ctx->type == MFCINST_ENCODER ? "ENC" : "DEC",
@@ -2954,6 +2967,7 @@ EncoderOutputStr *mfc_core_nal_q_dequeue_out_buf(struct mfc_core *core,
 	int output_diff = 0;
 	unsigned int index = 0, offset = 0;
 	EncoderOutputStr *pStr = NULL;
+	u64 perf_ts = mfc_perf_ts();
 
 	mfc_core_debug_enter();
 
@@ -2981,6 +2995,7 @@ EncoderOutputStr *mfc_core_nal_q_dequeue_out_buf(struct mfc_core *core,
 			output_diff, output_count, output_exe_count);
 	if ((output_diff <= 0) || (output_diff > NAL_Q_QUEUE_SIZE)) {
 		spin_unlock_irqrestore(&nal_q_out_handle->nal_q_handle->lock, flags);
+	mfc_perf_lat_add(MFC_LAT_NAL_Q_DEQ, perf_ts);
 		mfc_core_debug(2, "[NALQ] No available output slot(%d)\n", output_diff);
 		return pStr;
 	}
@@ -2992,6 +3007,7 @@ EncoderOutputStr *mfc_core_nal_q_dequeue_out_buf(struct mfc_core *core,
 	nal_q_out_handle->nal_q_ctx = __mfc_core_nal_q_find_ctx(core, pStr);
 	if (nal_q_out_handle->nal_q_ctx < 0) {
 		spin_unlock_irqrestore(&nal_q_out_handle->nal_q_handle->lock, flags);
+	mfc_perf_lat_add(MFC_LAT_NAL_Q_DEQ, perf_ts);
 		mfc_core_err("[NALQ] Can't find ctx in nal q\n");
 		pStr = NULL;
 		return pStr;
@@ -3023,6 +3039,7 @@ EncoderOutputStr *mfc_core_nal_q_dequeue_out_buf(struct mfc_core *core,
 		mfc_core_meerkat_reset_tick(core);
 
 	spin_unlock_irqrestore(&nal_q_out_handle->nal_q_handle->lock, flags);
+	mfc_perf_lat_add(MFC_LAT_NAL_Q_DEQ, perf_ts);
 
 	MFC_TRACE_CTX("NAL %s out: diff %d count %d exe %d\n",
 			ctx->type == MFCINST_ENCODER ? "ENC" : "DEC",

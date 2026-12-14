@@ -22,6 +22,7 @@
 #include "mfc_queue.h"
 #include "mfc_mem.h"
 #include "mfc_core_ops.h"
+#include "mfc_perf_stat.h"
 
 static void __mfc_rm_request_butler(struct mfc_dev *dev, struct mfc_ctx *ctx)
 {
@@ -1384,6 +1385,7 @@ void mfc_rm_request_work(struct mfc_dev *dev, enum mfc_request_work work,
 	}
 
 	mutex_lock(&ctx->drc_wait_mutex);
+	mfc_perf_cnt_inc(MFC_CNT_DRC_MUTEX);
 	if ((ctx->wait_state == WAIT_G_FMT) &&
 			(mfc_get_queue_count(&ctx->buf_queue_lock, &ctx->dst_buf_queue) > 0))
 		mfc_dec_drc_find_del_buf(core_ctx);
@@ -1508,7 +1510,9 @@ int mfc_rm_query_state(struct mfc_ctx *ctx, enum mfc_inst_state_query query,
 	enum mfc_inst_state sub_state = MFCINST_FREE;
 	int main_condition = 0, sub_condition = 0;
 	int ret = 0;
+	u64 perf_ts = mfc_perf_ts();
 
+	mfc_perf_cnt_inc(MFC_CNT_CORELOCK_QSTATE);
 	mfc_get_corelock_ctx(ctx);
 
 	core = mfc_get_main_core(dev, ctx);
@@ -1593,6 +1597,7 @@ int mfc_rm_query_state(struct mfc_ctx *ctx, enum mfc_inst_state_query query,
 
 err_query_state:
 	mfc_release_corelock_ctx(ctx);
+	mfc_perf_lat_add(MFC_LAT_RM_QSTATE, perf_ts);
 
 	return ret;
 }
