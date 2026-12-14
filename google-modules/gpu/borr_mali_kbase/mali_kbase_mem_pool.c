@@ -255,6 +255,9 @@ static bool kbase_mem_pool_spill(struct kbase_mem_pool *next_pool, struct page *
 {
 	bool spilled = false;
 
+	if (kbase_mem_pool_is_full(next_pool))
+		return false;
+
 	/* Zero page before spilling */
 	kbase_mem_pool_zero_page(next_pool, p);
 
@@ -395,21 +398,49 @@ static size_t kbase_mem_pool_shrink(struct kbase_mem_pool *pool, size_t nr_to_sh
 	return nr_freed;
 }
 
+#define KBASE_MEM_POOL_GROW_BATCH 64
+
 int kbase_mem_pool_grow(struct kbase_mem_pool *pool, size_t nr_to_grow,
 			struct task_struct *page_owner)
 {
 	struct page *p;
-	size_t i;
+	size_t grown = 0;
 	int err = 0;
 
 	atomic_inc(&pool->dont_reclaim);
-	kbase_mem_pool_lock(pool);
 
-	for (i = 0; i < nr_to_grow; i++) {
-		if (pool->dying) {
+	while (grown < nr_to_grow) {
+		size_t batch_target = min_t(size_t, nr_to_grow - grown,
+					    KBASE_MEM_POOL_GROW_BATCH);
+		LIST_HEAD(batch_list);
+		size_t batch_nr = 0;
+		size_t i;
+
+		for (i = 0; i < batch_target; i++) {
+			if (unlikely(READ_ONCE(pool->dying)))
+				break;
+
+			if (unlikely(!can_alloc_page(pool, page_owner))) {
+				err = -EPERM;
+				break;
+			}
+
+			p = kbase_mem_alloc_page(pool);
+			if (!p) {
+				err = -ENOMEM;
+				break;
+			}
+
+			list_add(&p->lru, &batch_list);
+			batch_nr++;
+		}
+
+		kbase_mem_pool_lock(pool);
+		if (unlikely(pool->dying)) {
 			LIST_HEAD(free_list);
 
 			kbase_mem_pool_detach_pages_locked(pool, nr_to_grow, &free_list);
+			list_splice(&batch_list, &free_list);
 			kbase_mem_pool_unlock(pool);
 			kbase_mem_pool_free_page_list(pool, &free_list);
 			if (page_owner)
@@ -419,23 +450,15 @@ int kbase_mem_pool_grow(struct kbase_mem_pool *pool, size_t nr_to_grow,
 			err = -EPERM;
 			goto out;
 		}
+		if (batch_nr) {
+			kbase_mem_pool_add_list_locked(pool, &batch_list, batch_nr);
+			grown += batch_nr;
+		}
 		kbase_mem_pool_unlock(pool);
 
-		if (unlikely(!can_alloc_page(pool, page_owner))) {
-			err = -EPERM;
+		if (err)
 			goto out;
-		}
-
-		p = kbase_mem_alloc_page(pool);
-		if (!p) {
-			err = -ENOMEM;
-			goto out;
-		}
-
-		kbase_mem_pool_lock(pool);
-		kbase_mem_pool_add_locked(pool, p);
 	}
-	kbase_mem_pool_unlock(pool);
 
 out:
 	atomic_dec(&pool->dont_reclaim);
@@ -600,7 +623,7 @@ KBASE_EXPORT_TEST_API(kbase_mem_pool_init);
 void kbase_mem_pool_mark_dying(struct kbase_mem_pool *pool)
 {
 	kbase_mem_pool_lock(pool);
-	pool->dying = true;
+	WRITE_ONCE(pool->dying, true);
 	kbase_mem_pool_unlock(pool);
 }
 
@@ -705,19 +728,24 @@ void kbase_mem_pool_free(struct kbase_mem_pool *pool, struct page *p, bool dirty
 
 	pool_dbg(pool, "free()\n");
 
-	kbase_mem_pool_lock(pool);
 	if (!kbase_mem_pool_is_full(pool)) {
-		/* Add to our own pool */
-		if (dirty) {
-			pixel_gpu_perf_inc(GPU_PERF_CNT_POOL_SYNC_LOCKED);
+		/*
+		 * Sync dirty pages before taking pool_lock so the 4 KiB
+		 * cache clean and barrier do not stall other pool users.
+		 * Ownership of @p remains exclusive until add_locked().
+		 */
+		if (dirty)
 			kbase_mem_pool_sync_page(pool, p);
-		}
 
-		kbase_mem_pool_add_locked(pool, p);
+		kbase_mem_pool_lock(pool);
+		if (!kbase_mem_pool_is_full(pool)) {
+			/* Add to our own pool */
+			kbase_mem_pool_add_locked(pool, p);
+			kbase_mem_pool_unlock(pool);
+			return;
+		}
 		kbase_mem_pool_unlock(pool);
-		return;
 	}
-	kbase_mem_pool_unlock(pool);
 
 	if (next_pool && !kbase_mem_pool_is_full(next_pool)) {
 		/* Spill to next pool */
