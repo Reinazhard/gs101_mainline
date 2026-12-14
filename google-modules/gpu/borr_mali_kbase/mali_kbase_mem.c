@@ -839,6 +839,15 @@ static int kbase_sync_imported_user_buf(struct kbase_context *kctx, struct kbase
 	return 0;
 }
 
+static inline void kbase_sync_dma_run(struct device *dev, dma_addr_t dma_addr, size_t size,
+				      enum kbase_sync_type sync_fn)
+{
+	if (sync_fn == KBASE_SYNC_TO_CPU)
+		dma_sync_single_for_cpu(dev, dma_addr, size, DMA_BIDIRECTIONAL);
+	else if (sync_fn == KBASE_SYNC_TO_DEVICE)
+		dma_sync_single_for_device(dev, dma_addr, size, DMA_BIDIRECTIONAL);
+}
+
 static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *sset,
 			    enum kbase_sync_type sync_fn)
 {
@@ -850,7 +859,10 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 	struct tagged_addr *gpu_pa;
 	u64 page_off = 0, page_count = 0, offset = 0;
 	u64 i;
-	size_t sz;
+	size_t last_sz;
+	dma_addr_t run_dma = 0;
+	size_t run_sz = 0;
+	bool mmap_locked = true;
 	u64 perf_start = pixel_gpu_perf_now();
 
 	kbase_os_mem_map_lock(kctx);
@@ -873,10 +885,40 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 	 * memory may be cached.
 	 */
 	if (kbase_mem_is_imported(reg->gpu_alloc->type)) {
-		if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_USER_BUF)
+		if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_USER_BUF) {
 			err = kbase_sync_imported_user_buf(kctx, reg, sset, sync_fn);
-		else
-			err = kbase_sync_imported_umm(kctx, reg, sync_fn);
+			goto out_unlock;
+		}
+		if (reg->gpu_alloc->type == KBASE_MEM_TYPE_IMPORTED_UMM) {
+			struct dma_buf *dma_buf;
+
+			WARN_ON(reg->cpu_alloc != reg->gpu_alloc);
+			if ((IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) &&
+			     !reg->gpu_alloc->imported.umm.current_mapping_usage_count) ||
+			    (sync_fn != KBASE_SYNC_TO_DEVICE && sync_fn != KBASE_SYNC_TO_CPU)) {
+				err = -EINVAL;
+				goto out_unlock;
+			}
+
+			/*
+			 * Pin the dma_buf and drop both reg_lock and mmap_lock
+			 * before cache maintenance so concurrent GPU VM ops and
+			 * CPU faults are not stalled during multi-MB flushes.
+			 */
+			dma_buf = reg->gpu_alloc->imported.umm.dma_buf;
+			page_count = reg->gpu_alloc->nents;
+			get_dma_buf(dma_buf);
+			kbase_gpu_vm_unlock(kctx);
+			kbase_os_mem_map_unlock(kctx);
+
+			if (sync_fn == KBASE_SYNC_TO_DEVICE)
+				err = dma_buf_end_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+			else
+				err = dma_buf_begin_cpu_access(dma_buf, DMA_BIDIRECTIONAL);
+			dma_buf_put(dma_buf);
+			goto out_record;
+		}
+		err = kbase_sync_imported_umm(kctx, reg, sync_fn);
 		goto out_unlock;
 	}
 
@@ -890,7 +932,12 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 	size = (size_t)sset->size;
 
 	err = kbase_get_sync_scope_params(kctx, start, size, &page_off, &page_count, &offset);
+	kbase_os_mem_map_unlock(kctx);
+	mmap_locked = false;
 	if (err)
+		goto out_unlock;
+
+	if (!size || !page_count)
 		goto out_unlock;
 
 	cpu_pa = kbase_get_cpu_phy_pages(reg);
@@ -908,13 +955,8 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 		goto out_unlock;
 	}
 
-	/* Sync first page */
-	sz = MIN(((size_t)PAGE_SIZE - offset), size);
-
-	kbase_sync_single(kctx, cpu_pa[page_off], gpu_pa[page_off], (off_t)offset, sz, sync_fn);
-
 	/* Calculate the size for last page */
-	sz = ((start + size - 1) & ~PAGE_MASK) + 1;
+	last_sz = ((start + size - 1) & ~PAGE_MASK) + 1;
 
 	/* Limit the sync range to the physically backed region */
 	if (page_off + page_count > reg->gpu_alloc->nents) {
@@ -922,24 +964,54 @@ static int kbase_do_syncset(struct kbase_context *kctx, struct basep_syncset *ss
 		/* Since we limit the pages then size for last page
 		 * is the whole page
 		 */
-		sz = PAGE_SIZE;
+		last_sz = PAGE_SIZE;
 	}
 
-	/* Sync middle pages (if any) */
-	for (i = 1; page_count > 2 && i < page_count - 1; i++) {
-		kbase_sync_single(kctx, cpu_pa[page_off + i], gpu_pa[page_off + i], 0, PAGE_SIZE,
-				  sync_fn);
+	for (i = 0; i < page_count; i++) {
+		size_t pg_off = (i == 0) ? (size_t)offset : 0;
+		size_t pg_sz;
+		struct tagged_addr t_cpu = cpu_pa[page_off + i];
+		struct tagged_addr t_gpu = gpu_pa[page_off + i];
+
+		if (page_count == 1)
+			pg_sz = MIN(((size_t)PAGE_SIZE - offset), size);
+		else if (i == 0)
+			pg_sz = PAGE_SIZE - offset;
+		else if (i == page_count - 1)
+			pg_sz = last_sz;
+		else
+			pg_sz = PAGE_SIZE;
+
+		if (likely(as_phys_addr_t(t_cpu) == as_phys_addr_t(t_gpu)) &&
+		    !IS_ENABLED(CONFIG_DMA_API_DEBUG)) {
+			dma_addr_t dma_addr = kbase_dma_addr_from_tagged(t_cpu) + pg_off;
+
+			if (run_sz && dma_addr == run_dma + run_sz) {
+				run_sz += pg_sz;
+			} else {
+				if (run_sz)
+					kbase_sync_dma_run(kctx->kbdev->dev, run_dma, run_sz,
+							   sync_fn);
+				run_dma = dma_addr;
+				run_sz = pg_sz;
+			}
+		} else {
+			if (run_sz) {
+				kbase_sync_dma_run(kctx->kbdev->dev, run_dma, run_sz, sync_fn);
+				run_sz = 0;
+			}
+			kbase_sync_single(kctx, t_cpu, t_gpu, (off_t)pg_off, pg_sz, sync_fn);
+		}
 	}
 
-	/* Sync last page (if any) */
-	if (page_count > 1) {
-		kbase_sync_single(kctx, cpu_pa[page_off + page_count - 1],
-				  gpu_pa[page_off + page_count - 1], 0, sz, sync_fn);
-	}
+	if (run_sz)
+		kbase_sync_dma_run(kctx->kbdev->dev, run_dma, run_sz, sync_fn);
 
 out_unlock:
 	kbase_gpu_vm_unlock(kctx);
-	kbase_os_mem_map_unlock(kctx);
+	if (mmap_locked)
+		kbase_os_mem_map_unlock(kctx);
+out_record:
 	if (!err)
 		pixel_gpu_perf_record_syncset(page_count,
 					      pixel_gpu_perf_now() - perf_start);
