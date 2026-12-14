@@ -1752,7 +1752,9 @@ fault_done:
  *
  * Return:    Physical address of the allocated PGD.
  */
-static phys_addr_t kbase_mmu_alloc_pgd(struct kbase_device *kbdev, struct kbase_mmu_table *mmut)
+static phys_addr_t kbase_mmu_alloc_pgd_opt(struct kbase_device *kbdev,
+					   struct kbase_mmu_table *mmut,
+					   bool skip_sync)
 {
 	u64 *page;
 	struct page *p;
@@ -1804,10 +1806,13 @@ static phys_addr_t kbase_mmu_alloc_pgd(struct kbase_device *kbdev, struct kbase_
 
 	kbdev->mmu_mode->entries_invalidate(page, KBASE_MMU_PAGE_ENTRIES * GPU_PAGES_PER_CPU_PAGE);
 
-	/* As this page is newly created, therefore there is no content to
-	 * clean or invalidate in the GPU caches.
+	/* As this page is newly created, there is no content to clean or
+	 * invalidate in GPU caches. Callers that populate the leaf PGD
+	 * immediately can defer the CPU clean until after ATE writes so the
+	 * page is cleaned once before linking into its parent PGD.
 	 */
-	kbase_mmu_sync_pgd_cpu(kbdev, pgd_dma_addr(p, pgd), PAGE_SIZE);
+	if (!skip_sync)
+		kbase_mmu_sync_pgd_cpu(kbdev, pgd_dma_addr(p, pgd), PAGE_SIZE);
 
 	kbase_kunmap(p, page);
 	return pgd;
@@ -1816,6 +1821,11 @@ alloc_free:
 	kbase_mem_pool_free(&kbdev->mem_pools.small[mmut->group_id], p, false);
 
 	return KBASE_INVALID_PHYSICAL_ADDRESS;
+}
+
+static phys_addr_t kbase_mmu_alloc_pgd(struct kbase_device *kbdev, struct kbase_mmu_table *mmut)
+{
+	return kbase_mmu_alloc_pgd_opt(kbdev, mmut, false);
 }
 
 /**
@@ -2328,7 +2338,7 @@ failure_recovery:
  */
 static int mmu_insert_alloc_pgds(struct kbase_device *kbdev, struct kbase_mmu_table *mmut,
 				 phys_addr_t *new_pgds, int level_low, int level_high,
-				 bool *pool_grown)
+				 bool *pool_grown, bool defer_leaf_sync)
 {
 	int err = 0;
 	int i;
@@ -2337,10 +2347,13 @@ static int mmu_insert_alloc_pgds(struct kbase_device *kbdev, struct kbase_mmu_ta
 
 	*pool_grown = false;
 	for (i = level_low; i <= level_high; i++) {
+		bool skip_sync = defer_leaf_sync && (i == level_high) &&
+				 (GPU_PAGES_PER_CPU_PAGE == 1);
+
 		if (new_pgds[i] != KBASE_INVALID_PHYSICAL_ADDRESS)
 			continue;
 		do {
-			new_pgds[i] = kbase_mmu_alloc_pgd(kbdev, mmut);
+			new_pgds[i] = kbase_mmu_alloc_pgd_opt(kbdev, mmut, skip_sync);
 			if (new_pgds[i] != KBASE_INVALID_PHYSICAL_ADDRESS)
 				break;
 			rt_mutex_unlock(&mmut->mmu_lock);
@@ -2378,6 +2391,7 @@ static int kbase_mmu_insert_single_page(struct kbase_context *kctx, u64 start_vp
 	struct kbase_mmu_table *mmut = &kctx->mmu;
 	int l, cur_level, insert_level;
 	const phys_addr_t base_phys_address = as_phys_addr_t(phys);
+	u64 ate_template;
 
 	if (WARN_ON(kctx == NULL))
 		return -EINVAL;
@@ -2392,6 +2406,9 @@ static int kbase_mmu_insert_single_page(struct kbase_context *kctx, u64 start_vp
 	/* Early out if there is nothing to do */
 	if (nr == 0)
 		return 0;
+
+	ate_template = kbase_mmu_create_ate(kbdev, as_tagged(0), flags,
+					    MIDGARD_MMU_BOTTOMLEVEL, group_id);
 
 	/* Convert to GPU_PAGE_SIZE units. */
 	insert_vpfn *= GPU_PAGES_PER_CPU_PAGE;
@@ -2454,7 +2471,7 @@ repeat_page_table_walk:
 			 * down to the lowest valid pgd at insert_level
 			 */
 			err = mmu_insert_alloc_pgds(kbdev, mmut, new_pgds, (insert_level + 1),
-						    cur_level, &pool_grown);
+						    cur_level, &pool_grown, false);
 			if (err)
 				goto fail_unlock_free_pgds;
 
@@ -2493,9 +2510,12 @@ repeat_page_table_walk:
 
 				/* Fail if the current page is a valid ATE entry */
 				WARN_ON_ONCE((pgd_page[ofs] & 1UL));
-				pgd_page[ofs] = kbase_mmu_create_ate(kbdev, as_tagged(page_address),
-								     flags, MIDGARD_MMU_BOTTOMLEVEL,
-								     group_id);
+				if (IS_ENABLED(CONFIG_MALI_MEMORY_GROUP_MANAGER_DEBUG_FS))
+					pgd_page[ofs] = kbase_mmu_create_ate(
+						kbdev, as_tagged(page_address), flags,
+						MIDGARD_MMU_BOTTOMLEVEL, group_id);
+				else
+					pgd_page[ofs] = page_address | ate_template;
 			}
 		}
 
@@ -2695,6 +2715,7 @@ static int mmu_insert_pages_no_flush(struct kbase_device *kbdev, struct kbase_mm
 	phys_addr_t new_pgds[MIDGARD_MMU_BOTTOMLEVEL + 1];
 	int l, cur_level, insert_level;
 	struct tagged_addr *start_phys = phys;
+	u64 ate_template;
 	u64 perf_start;
 
 	if (mmut->kctx)
@@ -2711,6 +2732,8 @@ static int mmu_insert_pages_no_flush(struct kbase_device *kbdev, struct kbase_mm
 		return 0;
 
 	perf_start = pixel_gpu_perf_now();
+	ate_template = kbase_mmu_create_ate(kbdev, as_tagged(0), flags,
+					    MIDGARD_MMU_BOTTOMLEVEL, group_id);
 
 	/* Convert to GPU_PAGE_SIZE units. */
 	insert_vpfn *= GPU_PAGES_PER_CPU_PAGE;
@@ -2771,7 +2794,8 @@ repeat_page_table_walk:
 			 * down to the lowest valid pgd at insert_level
 			 */
 			err = mmu_insert_alloc_pgds(kbdev, mmut, new_pgds, (insert_level + 1),
-						    cur_level, &pool_grown);
+						    cur_level, &pool_grown,
+						    cur_level == MIDGARD_MMU_BOTTOMLEVEL);
 			if (err)
 				goto fail_unlock_free_pgds;
 
@@ -2829,9 +2853,13 @@ repeat_page_table_walk:
 					 */
 					WARN_ON_ONCE((*target & 1UL) != 0);
 
-					*target = kbase_mmu_create_ate(kbdev,
-								       as_tagged(page_address),
-								       flags, cur_level, group_id);
+					if (IS_ENABLED(CONFIG_MALI_MEMORY_GROUP_MANAGER_DEBUG_FS) ||
+					    cur_level != MIDGARD_MMU_BOTTOMLEVEL)
+						*target = kbase_mmu_create_ate(
+							kbdev, as_tagged(page_address), flags,
+							cur_level, group_id);
+					else
+						*target = page_address | ate_template;
 				}
 
 				/* If page migration is enabled, this is the right time
@@ -2859,9 +2887,14 @@ repeat_page_table_walk:
 		 */
 		flush_op = newly_created_pgd ? KBASE_MMU_OP_NONE : KBASE_MMU_OP_FLUSH_PT;
 
-		kbase_mmu_sync_pgd(kbdev, mmut->kctx, pgd + (vindex * sizeof(u64)),
-				   pgd_dma_addr(p, pgd) + (vindex * sizeof(u64)),
-				   count * sizeof(u64), flush_op);
+		if (newly_created_pgd && cur_level == MIDGARD_MMU_BOTTOMLEVEL &&
+		    GPU_PAGES_PER_CPU_PAGE == 1)
+			kbase_mmu_sync_pgd(kbdev, mmut->kctx, pgd,
+					   pgd_dma_addr(p, pgd), PAGE_SIZE, flush_op);
+		else
+			kbase_mmu_sync_pgd(kbdev, mmut->kctx, pgd + (vindex * sizeof(u64)),
+					   pgd_dma_addr(p, pgd) + (vindex * sizeof(u64)),
+					   count * sizeof(u64), flush_op);
 
 		if (newly_created_pgd) {
 			err = update_parent_pgds(kbdev, mmut, cur_level, insert_level, insert_vpfn,
@@ -3662,6 +3695,7 @@ int kbase_mmu_update_pages_no_flush(struct kbase_device *kbdev, struct kbase_mmu
 {
 	phys_addr_t pgd;
 	u64 *pgd_page;
+	u64 ate_template;
 	int err;
 
 	KBASE_DEBUG_ASSERT(vpfn <= (U64_MAX / PAGE_SIZE));
@@ -3669,6 +3703,9 @@ int kbase_mmu_update_pages_no_flush(struct kbase_device *kbdev, struct kbase_mmu
 	/* Early out if there is nothing to do */
 	if (nr == 0)
 		return 0;
+
+	ate_template = kbase_mmu_create_ate(kbdev, as_tagged(0), flags,
+					    MIDGARD_MMU_BOTTOMLEVEL, group_id);
 
 	/* Convert to GPU_PAGE_SIZE units. */
 	vpfn *= GPU_PAGES_PER_CPU_PAGE;
@@ -3730,9 +3767,13 @@ int kbase_mmu_update_pages_no_flush(struct kbase_device *kbdev, struct kbase_mmu
 					WARN_ON_ONCE(!kbdev->mmu_mode->ate_is_valid(
 						pgd_page[index + i + j], MIDGARD_MMU_BOTTOMLEVEL));
 #endif
-					pgd_page[index + i + j] = kbase_mmu_create_ate(
-						kbdev, as_tagged(page_address), flags,
-						MIDGARD_MMU_BOTTOMLEVEL, group_id);
+					if (IS_ENABLED(CONFIG_MALI_MEMORY_GROUP_MANAGER_DEBUG_FS))
+						pgd_page[index + i + j] = kbase_mmu_create_ate(
+							kbdev, as_tagged(page_address), flags,
+							MIDGARD_MMU_BOTTOMLEVEL, group_id);
+					else
+						pgd_page[index + i + j] =
+							page_address | ate_template;
 				}
 			}
 
