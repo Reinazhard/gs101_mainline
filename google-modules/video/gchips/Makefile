@@ -9,6 +9,7 @@ ifneq ($(CONFIG_SLC_PARTITION_MANAGER),)
 bigwave-$(CONFIG_BIGWAVE) += bigo_slc.o
 endif
 bigwave-$(CONFIG_DEBUG_FS) += bigo_debug.o
+bigwave-$(CONFIG_GCHIPS_PERF_STAT) += bigo_perf_stat.o
 
 KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
 M ?= $(shell pwd)

@@ -30,6 +30,7 @@
 #include "bigo_slc.h"
 #include "bigo_debug.h"
 #include "bigo_prioq.h"
+#include "bigo_perf_stat.h"
 
 #define BIGO_DEVCLASS_NAME "video_codec"
 
@@ -481,6 +482,7 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	u32 hbd;
 	u32 bpp;
 	int rc = 0;
+	u64 perf_ts = bigo_perf_ts();
 
 	/*
 	 * inst->job and inst->job.regs are a single per-instance slot shared
@@ -528,7 +530,11 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	 * left behind by an earlier job cannot satisfy this request's wait.
 	 */
 	job->seq = ++inst->job_seq;
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	job->submit_ns = bigo_perf_ts();
+#endif
 
+	bigo_perf_cnt_inc(BIGO_CNT_KREF_OP);
 	kref_get(&inst->refcount);
 	if (enqueue_prioq(core, inst)) {
 		pr_err("Failed enqueue frame\n");
@@ -558,12 +564,17 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	}
 
 	rc = job->status;
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	if (job->done_ns)
+		bigo_perf_lat_add(BIGO_LAT_RETURN, job->done_ns);
+#endif
 	if (copy_regs_to_user(&desc, job)) {
 		pr_err("Failed to copy regs to user\n");
 		rc = -EFAULT;
 	}
 process_out:
 	mutex_unlock(&inst->job_lock);
+	bigo_perf_lat_add(BIGO_LAT_IOCTL_PROC, perf_ts);
 	return rc;
 }
 
@@ -887,7 +898,15 @@ static int bigo_worker_thread(void *data)
 			}
 		}
 
+		u64 hw_ts;
+
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+		if (job->submit_ns)
+			bigo_perf_lat_add(BIGO_LAT_DISPATCH, job->submit_ns);
+#endif
+		hw_ts = bigo_perf_ts();
 		rc = bigo_run_job(core, job);
+		bigo_perf_lat_add(BIGO_LAT_HW_RUN, hw_ts);
 
 		if (is_secure) {
 			bigo_ssmt_invalidate(core);
@@ -898,9 +917,13 @@ static int bigo_worker_thread(void *data)
 
 	done:
 		job->status = rc;
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+		job->done_ns = bigo_perf_ts();
+#endif
 		/* Order job->status and job->regs stores before job_done_seq */
 		smp_store_release(&inst->job_done_seq, job->seq);
 		wake_up(&inst->job_wait);
+		bigo_perf_cnt_inc(BIGO_CNT_KREF_OP);
 		kref_put(&inst->refcount, bigo_close);
 	}
 	return 0;
@@ -1010,6 +1033,11 @@ static int bigo_probe(struct platform_device *pdev)
 		goto err_init_chardev;
 	}
 
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	if (device_create_file(&pdev->dev, &bigo_dev_attr_perf_stat))
+		pr_warn("Failed to create bigo perf_stat sysfs attribute\n");
+#endif
+
 	return 0;
 
 err_init_chardev:
@@ -1044,6 +1072,9 @@ static void bigo_remove(struct platform_device *pdev)
 	 * the active driver lifetime.
 	 */
 	deinit_chardev(core);
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	device_remove_file(&pdev->dev, &bigo_dev_attr_perf_stat);
+#endif
 
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 	if (core->itmon_registered)

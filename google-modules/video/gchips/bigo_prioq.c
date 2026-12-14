@@ -11,6 +11,7 @@
 #include <linux/module.h>
 
 #include "bigo_prioq.h"
+#include "bigo_perf_stat.h"
 
 int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst)
 {
@@ -22,6 +23,7 @@ int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst)
 
 	job = &inst->job;
 	spin_lock(&core->prioq.lock);
+	bigo_perf_cnt_inc(BIGO_CNT_PRIOQ_LOCK);
 
 	if (!list_empty(&job->list)) {
 		spin_unlock(&core->prioq.lock);
@@ -34,6 +36,7 @@ int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst)
 	__set_bit(prio, &core->prioq.bitmap);
 	spin_unlock(&core->prioq.lock);
 
+	bigo_perf_cnt_inc(BIGO_CNT_WORKER_WAKE);
 	wake_up(&core->worker);
 	return 0;
 }
@@ -55,6 +58,7 @@ bool dequeue_prioq(struct bigo_core *core, struct bigo_job **job,
 	}
 
 	spin_lock(&core->prioq.lock);
+	bigo_perf_cnt_inc(BIGO_CNT_PRIOQ_LOCK);
 	high_prio = ffs(core->prioq.bitmap) - 1;
 	if (high_prio < 0)
 		goto exit;
@@ -83,6 +87,7 @@ bool clear_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst)
 
 	job = &inst->job;
 	spin_lock(&core->prioq.lock);
+	bigo_perf_cnt_inc(BIGO_CNT_PRIOQ_LOCK);
 	if (!list_empty(&job->list)) {
 		list_del_init(&job->list);
 		if (list_empty(&core->prioq.queue[job->prio]))

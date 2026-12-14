@@ -46,3 +46,13 @@ config CPIF_PERF_STAT
 	  L1 exit stalls, NAPI and PktProc RX/TX hot paths, and per-CPU IRQ
 	  and NAPI distribution. Writing to either attribute resets its
 	  counters. Disable for production builds to avoid overhead.
+
+config GCHIPS_PERF_STAT
+	bool "BigOcean and Exynos MFC sysfs performance statistics"
+	default n
+	help
+	  Expose per-CPU hot-path latency and event counters for the BigOcean
+	  AV1 decoder at /sys/devices/platform/1cb00000.bigocean/perf_stat
+	  and the Exynos MFC codec at /sys/devices/platform/mfc/perf_stat.
+	  Writing to either attribute resets its counters. Disable for
+	  production builds to avoid instrumentation overhead.

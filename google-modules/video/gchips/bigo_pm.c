@@ -13,6 +13,7 @@
 #include <soc/google/bts.h>
 
 #include "bigo_pm.h"
+#include "bigo_perf_stat.h"
 #include "bigo_io.h"
 
 static inline u32 bigo_get_total_load(struct bigo_core *core, bool use_bpp)
@@ -272,6 +273,7 @@ void bigo_update_qos(struct bigo_core *core)
 
 	mutex_lock(&core->lock);
 	if (atomic_xchg(&core->qos_dirty, 0)) {
+		bigo_perf_cnt_inc(BIGO_CNT_QOS_UPDATE);
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
 		int rc = bigo_scale_bw(core);
 

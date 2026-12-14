@@ -93,6 +93,10 @@ struct bigo_job {
 	/* sequence number assigned by the submitting BIGO_IOCX_PROCESS */
 	u32 seq;
 	u8 prio;
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	u64 submit_ns;
+	u64 done_ns;
+#endif
 };
 
 struct bigo_debugfs {
