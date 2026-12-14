@@ -488,7 +488,7 @@ void kbasep_as_do_poke(struct work_struct *work);
  */
 static inline bool kbase_pm_is_suspending(struct kbase_device *kbdev)
 {
-	return kbdev->pm.suspending;
+	return READ_ONCE(kbdev->pm.suspending);
 }
 
 /**

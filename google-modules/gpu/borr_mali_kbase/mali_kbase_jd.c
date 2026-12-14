@@ -1437,9 +1437,9 @@ void kbase_jd_done_worker(struct kthread_work *data)
 	 * atom's retained state
 	 */
 
-	kbasep_js_runpool_release_ctx_and_katom_retained_state(kbdev, kctx, &katom_retained_state);
-
-	kbase_js_sched_all(kbdev);
+	if (!kbasep_js_runpool_release_ctx_and_katom_retained_state(kbdev, kctx,
+								    &katom_retained_state))
+		kbase_js_sched_all(kbdev);
 
 	if (!atomic_dec_return(&kctx->work_count)) {
 		/* If worker now idle then post all events that kbase_jd_done_nolock()

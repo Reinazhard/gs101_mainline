@@ -998,7 +998,8 @@ static bool kbase_js_ctx_list_add_pullable_nolock(struct kbase_device *kbdev,
 		      &kbdev->js_data.ctx_list_pullable[js][kctx->priority]);
 
 	if (!kctx->slots_pullable) {
-		kbdev->js_data.nr_contexts_pullable++;
+		WRITE_ONCE(kbdev->js_data.nr_contexts_pullable,
+			   kbdev->js_data.nr_contexts_pullable + 1);
 		ret = true;
 		if (!kbase_jsctx_atoms_pulled(kctx)) {
 			WARN_ON(kbase_ctx_flag(kctx, KCTX_RUNNABLE_REF));
@@ -1039,7 +1040,8 @@ static bool kbase_js_ctx_list_add_pullable_head_nolock(struct kbase_device *kbde
 		 &kbdev->js_data.ctx_list_pullable[js][kctx->priority]);
 
 	if (!kctx->slots_pullable) {
-		kbdev->js_data.nr_contexts_pullable++;
+		WRITE_ONCE(kbdev->js_data.nr_contexts_pullable,
+			   kbdev->js_data.nr_contexts_pullable + 1);
 		ret = true;
 		if (!kbase_jsctx_atoms_pulled(kctx)) {
 			WARN_ON(kbase_ctx_flag(kctx, KCTX_RUNNABLE_REF));
@@ -1109,7 +1111,8 @@ static bool kbase_js_ctx_list_add_unpullable_nolock(struct kbase_device *kbdev,
 		       &kbdev->js_data.ctx_list_unpullable[js][kctx->priority]);
 
 	if (kctx->slots_pullable == (1UL << js)) {
-		kbdev->js_data.nr_contexts_pullable--;
+		WRITE_ONCE(kbdev->js_data.nr_contexts_pullable,
+			   kbdev->js_data.nr_contexts_pullable - 1);
 		ret = true;
 		if (!kbase_jsctx_atoms_pulled(kctx)) {
 			WARN_ON(!kbase_ctx_flag(kctx, KCTX_RUNNABLE_REF));
@@ -1150,7 +1153,8 @@ static bool kbase_js_ctx_list_remove_nolock(struct kbase_device *kbdev, struct k
 	list_del_init(&kctx->jctx.sched_info.ctx.ctx_list_entry[js]);
 
 	if (kctx->slots_pullable == (1UL << js)) {
-		kbdev->js_data.nr_contexts_pullable--;
+		WRITE_ONCE(kbdev->js_data.nr_contexts_pullable,
+			   kbdev->js_data.nr_contexts_pullable - 1);
 		ret = true;
 		if (!kbase_jsctx_atoms_pulled(kctx)) {
 			WARN_ON(!kbase_ctx_flag(kctx, KCTX_RUNNABLE_REF));
@@ -1919,13 +1923,14 @@ void kbasep_js_runpool_requeue_or_kill_ctx(struct kbase_device *kbdev, struct kb
 	}
 }
 
-void kbasep_js_runpool_release_ctx_and_katom_retained_state(
+bool kbasep_js_runpool_release_ctx_and_katom_retained_state(
 	struct kbase_device *kbdev, struct kbase_context *kctx,
 	struct kbasep_js_atom_retained_state *katom_retained_state)
 {
 	struct kbasep_js_device_data *js_devdata;
 	struct kbasep_js_kctx_info *js_kctx_info;
 	kbasep_js_release_result release_result;
+	bool did_sched = false;
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 	KBASE_DEBUG_ASSERT(kctx != NULL);
@@ -1949,8 +1954,12 @@ void kbasep_js_runpool_release_ctx_and_katom_retained_state(
 	rt_mutex_unlock(&js_kctx_info->ctx.jsctx_mutex);
 	rt_mutex_unlock(&js_devdata->queue_mutex);
 
-	if (release_result & KBASEP_JS_RELEASE_RESULT_SCHED_ALL)
+	if (release_result & KBASEP_JS_RELEASE_RESULT_SCHED_ALL) {
 		kbase_js_sched_all(kbdev);
+		did_sched = true;
+	}
+
+	return did_sched;
 }
 
 void kbasep_js_runpool_release_ctx(struct kbase_device *kbdev, struct kbase_context *kctx)
@@ -3018,6 +3027,12 @@ void kbase_js_sched(struct kbase_device *kbdev, unsigned int js_mask)
 		(unsigned int)js_mask);
 
 	js_devdata = &kbdev->js_data;
+
+	if (!READ_ONCE(js_devdata->nr_contexts_pullable)) {
+		pixel_gpu_perf_inc(GPU_PERF_CNT_JS_SCHED_NOOP);
+		KBASE_TLSTREAM_TL_JS_SCHED_END(kbdev, 0);
+		return;
+	}
 
 	down(&js_devdata->schedule_sem);
 	rt_mutex_lock(&js_devdata->queue_mutex);

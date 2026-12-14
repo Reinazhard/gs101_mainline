@@ -379,7 +379,7 @@ void kbasep_js_runpool_release_ctx(struct kbase_device *kbdev, struct kbase_cont
  * The locking conditions of this function are the same as those for
  * kbasep_js_runpool_release_ctx()
  */
-void kbasep_js_runpool_release_ctx_and_katom_retained_state(
+bool kbasep_js_runpool_release_ctx_and_katom_retained_state(
 	struct kbase_device *kbdev, struct kbase_context *kctx,
 	struct kbasep_js_atom_retained_state *katom_retained_state);
 
