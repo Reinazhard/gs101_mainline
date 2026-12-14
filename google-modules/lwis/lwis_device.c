@@ -278,9 +278,11 @@ static int lwis_release(struct inode *node, struct file *fp)
 		return 0;
 
 	lwis_dev = lwis_client->lwis_dev;
+	mutex_lock(&lwis_client->lock);
 	is_client_enabled = lwis_client->is_enabled;
+	mutex_unlock(&lwis_client->lock);
 
-	dev_info(lwis_dev->dev, "Closing instance %d\n", iminor(node));
+	dev_dbg(lwis_dev->dev, "Closing instance %d\n", iminor(node));
 
 	/*
 	 * Run cleanup_client() before taking interclient_lock because it
@@ -308,7 +310,7 @@ static int lwis_release(struct inode *node, struct file *fp)
 		}
 	}
 
-	if (lwis_dev->enabled == 0) {
+	if (lwis_dev->enabled == 0 && list_empty(&lwis_dev->clients)) {
 		for (i = 0; i < lwis_dev->bts_block_num; i++) {
 			if (lwis_dev->bts_indexes[i] != BTS_UNSUPPORTED) {
 				lwis_platform_update_bts(lwis_dev, i, /*bw_peak=*/0,
@@ -372,10 +374,13 @@ static unsigned int lwis_poll(struct file *fp, poll_table *wait)
 	/* Add our wait queue to the poll table */
 	poll_wait(fp, &lwis_client->event_wait_queue, wait);
 
-	/* Check if we have anything in the event lists */
-	if (lwis_client_error_event_peek_front(lwis_client, NULL) == 0)
+	/*
+	 * poll_wait() orders queue insertion against event push + wake_up;
+	 * reading the queue sizes locklessly avoids two IRQ-off spinlocks.
+	 */
+	if (READ_ONCE(lwis_client->error_event_queue_size) > 0)
 		mask |= POLLERR;
-	else if (lwis_client_event_peek_front(lwis_client, NULL) == 0)
+	else if (READ_ONCE(lwis_client->event_queue_size) > 0)
 		mask |= POLLIN;
 
 	lwis_perf_record_lat(LWIS_PERF_LAT_POLL, lwis_perf_now() - perf_start);
@@ -384,21 +389,11 @@ static unsigned int lwis_poll(struct file *fp, poll_table *wait)
 
 static ssize_t lwis_read(struct file *fp, char __user *user_buf, size_t count, loff_t *pos)
 {
-	int ret = 0;
-	/* Buffer to store information */
-	const size_t buffer_size = 8192;
-	char *buffer = kzalloc(buffer_size, GFP_KERNEL);
+	char buffer[256] = {};
 
-	if (!buffer)
-		return -ENOMEM;
+	lwis_get_feature_flags(buffer, sizeof(buffer));
 
-	lwis_get_feature_flags(buffer, buffer_size);
-
-	ret = simple_read_from_buffer(user_buf, count, pos, buffer, strlen(buffer));
-
-	kfree(buffer);
-
-	return ret;
+	return simple_read_from_buffer(user_buf, count, pos, buffer, strlen(buffer));
 }
 
 static int base_setup(struct lwis_device *lwis_dev)
@@ -1075,6 +1070,8 @@ static int power_up_by_default(struct lwis_device *lwis_dev)
 	return 0;
 }
 
+static int power_down_by_default(struct lwis_device *lwis_dev);
+
 /*
  * Power up a LWIS device, should be called when lwis_dev->enabled is 0
  * lwis_dev->interclient_lock should be held before this function.
@@ -1096,7 +1093,7 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 	ret = lwis_platform_device_enable(lwis_dev);
 	if (ret) {
 		dev_err(lwis_dev->dev, "Platform-specific device enable fail: %d\n", ret);
-		goto error_power_up;
+		return ret;
 	}
 
 	if (lwis_dev->clocks) {
@@ -1104,7 +1101,7 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 		ret = lwis_clock_enable_all(lwis_dev->clocks);
 		if (ret) {
 			dev_err(lwis_dev->dev, "Error enabling clocks (%d)\n", ret);
-			goto error_power_up;
+			goto err_platform;
 		}
 	}
 
@@ -1121,7 +1118,7 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 					"Error lwis_dev_process_power_sequence (%d)\n", ret);
 				if (lwis_dev->type == DEVICE_TYPE_I2C)
 					mutex_unlock(i2c_dev->group_i2c_lock);
-				goto error_power_up;
+				goto err_clocks;
 			}
 		}
 		increase_unified_power_count(lwis_dev);
@@ -1131,7 +1128,7 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 			dev_err(lwis_dev->dev, "Error power_up_by_default (%d)\n", ret);
 			if (lwis_dev->type == DEVICE_TYPE_I2C)
 				mutex_unlock(i2c_dev->group_i2c_lock);
-			goto error_power_up;
+			goto err_clocks;
 		}
 	}
 	if (lwis_dev->type == DEVICE_TYPE_I2C)
@@ -1143,7 +1140,7 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 					     /* power_on = */ true);
 		if (ret) {
 			dev_err(lwis_dev->dev, "Error powering on PHY\n");
-			goto error_power_up;
+			goto err_power_seq;
 		}
 	}
 
@@ -1151,15 +1148,36 @@ int lwis_dev_power_up_locked(struct lwis_device *lwis_dev)
 		ret = lwis_dev->vops.device_enable(lwis_dev);
 		if (ret) {
 			dev_err(lwis_dev->dev, "Error executing device enable function\n");
-			goto error_power_up;
+			goto err_phy;
 		}
 	}
 
 	return 0;
 
-	/* Error handling */
-error_power_up:
-	lwis_dev_power_down_locked(lwis_dev);
+err_phy:
+	if (lwis_dev->phys)
+		lwis_phy_set_power_all(lwis_dev->phys, /* power_on = */ false);
+err_power_seq:
+	if (lwis_dev->type == DEVICE_TYPE_I2C)
+		mutex_lock(i2c_dev->group_i2c_lock);
+	if (lwis_dev->power_down_sequence) {
+		if (need_to_power_down(lwis_dev)) {
+			struct lwis_device *power_dev = get_power_down_dev(lwis_dev);
+
+			lwis_dev_process_power_sequence(power_dev, power_dev->power_down_sequence,
+							/*set_active=*/false, /*skip_error=*/true);
+		}
+		decrease_unified_power_count(lwis_dev);
+	} else {
+		power_down_by_default(lwis_dev);
+	}
+	if (lwis_dev->type == DEVICE_TYPE_I2C)
+		mutex_unlock(i2c_dev->group_i2c_lock);
+err_clocks:
+	if (lwis_dev->clocks)
+		lwis_clock_disable_all(lwis_dev->clocks);
+err_platform:
+	lwis_platform_device_disable(lwis_dev);
 	return ret;
 }
 
@@ -1578,7 +1596,11 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 	}
 
 	/* Call platform-specific probe function */
-	lwis_platform_probe(lwis_dev);
+	ret = lwis_platform_probe(lwis_dev);
+	if (ret) {
+		dev_err(lwis_dev->dev, "Platform probe failed (%d)\n", ret);
+		goto error_init;
+	}
 
 	lwis_device_debugfs_setup(lwis_dev, core.dbg_root);
 
@@ -1589,9 +1611,6 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
 	/* Error conditions */
 error_init:
 	lwis_base_unprobe(lwis_dev);
-	mutex_lock(&core.lock);
-	idr_remove(core.idr, lwis_dev->id);
-	mutex_unlock(&core.lock);
 	return ret;
 }
 
@@ -1637,6 +1656,14 @@ void lwis_base_unprobe(struct lwis_device *unprobe_lwis_dev)
 				lwis_dev_power_seq_list_free(lwis_dev->power_down_sequence);
 				lwis_dev->power_down_sequence = NULL;
 			}
+			if (lwis_dev->suspend_sequence) {
+				lwis_dev_power_seq_list_free(lwis_dev->suspend_sequence);
+				lwis_dev->suspend_sequence = NULL;
+			}
+			if (lwis_dev->resume_sequence) {
+				lwis_dev_power_seq_list_free(lwis_dev->resume_sequence);
+				lwis_dev->resume_sequence = NULL;
+			}
 			/* Release device gpio list */
 			if (!list_empty(&lwis_dev->gpios_list))
 				lwis_gpios_list_free(&lwis_dev->gpios_list);
@@ -1659,6 +1686,8 @@ void lwis_base_unprobe(struct lwis_device *unprobe_lwis_dev)
 					       MKDEV(core.device_major, lwis_dev->id));
 
 			list_del(&lwis_dev->dev_list);
+			if (core.idr)
+				idr_remove(core.idr, lwis_dev->id);
 
 			timer_delete_sync(&lwis_dev->heartbeat_timer);
 		}
@@ -1759,7 +1788,7 @@ static void lwis_unregister_base_device(void)
 {
 	mutex_lock(&core.lock);
 
-#ifdef CONFIG_DEBUGFS
+#ifdef CONFIG_DEBUG_FS
 	debugfs_remove(core.dbg_root);
 	core.dbg_root = NULL;
 #endif
