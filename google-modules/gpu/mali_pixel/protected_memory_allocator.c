@@ -223,9 +223,10 @@ static bool mali_pma_slab_alloc(
 	mutex_lock(&mali_pma_dev->slab_mutex);
 	found = mali_pma_slab_find_available(
 		mali_pma_dev, size, &slab, &start_block);
-	mutex_unlock(&mali_pma_dev->slab_mutex);
 
 	if (!found) {
+		mutex_unlock(&mali_pma_dev->slab_mutex);
+
 		new_slab = mali_pma_slab_create(mali_pma_dev);
 		if (!new_slab)
 			return false;
@@ -238,26 +239,6 @@ static bool mali_pma_slab_alloc(
 			slab = new_slab;
 			new_slab = NULL;
 			start_block = 0;
-		}
-	} else {
-		mutex_lock(&mali_pma_dev->slab_mutex);
-		if (!mali_pma_slab_find_available(
-			mali_pma_dev, size, &slab, &start_block)) {
-			mutex_unlock(&mali_pma_dev->slab_mutex);
-
-			new_slab = mali_pma_slab_create(mali_pma_dev);
-			if (!new_slab)
-				return false;
-
-			mutex_lock(&mali_pma_dev->slab_mutex);
-			if (!mali_pma_slab_find_available(
-				mali_pma_dev, size, &slab, &start_block)) {
-				list_add(&new_slab->list_entry,
-					 &mali_pma_dev->slab_list);
-				slab = new_slab;
-				new_slab = NULL;
-				start_block = 0;
-			}
 		}
 	}
 
