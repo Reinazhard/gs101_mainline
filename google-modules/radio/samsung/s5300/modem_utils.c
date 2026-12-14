@@ -630,9 +630,10 @@ bool mif_gpio_set_value(struct cpif_gpio *gpio, int value, unsigned int delay_ms
 		mif_info("SET GPIO %s = %d (wait %dms, dup %d)\n", gpio->label, value, delay_ms, dup);
 
 	if (delay_ms > 0 && !dup) {
-		cpif_perf_cnt_inc(CPIF_CNT_GPIO_MDELAY);
-		cpif_perf_cnt_add(CPIF_CNT_GPIO_MDELAY_MS, delay_ms);
-		mdelay(delay_ms);
+		if (delay_ms < 20)
+			usleep_range(delay_ms * 1000, delay_ms * 1000 + 500);
+		else
+			msleep(delay_ms);
 	}
 
 	return (!dup);
