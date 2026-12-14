@@ -66,7 +66,6 @@ static struct modem_shared *create_modem_shared_data(
 {
 	struct device *dev = &pdev->dev;
 	struct modem_shared *msd;
-	int size = MAX_MIF_BUFF_SIZE;
 
 	msd = devm_kzalloc(dev, sizeof(struct modem_shared), GFP_KERNEL);
 	if (!msd)
@@ -79,19 +78,6 @@ static struct modem_shared *create_modem_shared_data(
 	/* initialize tree of io devices */
 	msd->iodevs_tree_fmt = RB_ROOT;
 
-	msd->storage.cnt = 0;
-	msd->storage.addr = devm_kcalloc(dev, MAX_MIF_BUFF_SIZE +
-		(MAX_MIF_SEPA_SIZE * 2), sizeof(*msd->storage.addr), GFP_KERNEL);
-	if (!msd->storage.addr) {
-		mif_err("IPC logger buff alloc failed!!\n");
-		devm_kfree(dev, msd);
-		return NULL;
-	}
-	memset(msd->storage.addr, 0, size + (MAX_MIF_SEPA_SIZE * 2));
-	memcpy(msd->storage.addr, MIF_SEPARATOR, strlen(MIF_SEPARATOR));
-	msd->storage.addr += MAX_MIF_SEPA_SIZE;
-	memcpy(msd->storage.addr, &size, sizeof(int));
-	msd->storage.addr += MAX_MIF_SEPA_SIZE;
 	spin_lock_init(&msd->lock);
 	spin_lock_init(&msd->active_list_lock);
 
