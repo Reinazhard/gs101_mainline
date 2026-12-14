@@ -295,8 +295,6 @@ static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
 	struct device *dev;
 	struct dma_iovm_map *iovm_map;
 	bool need_sync = false;
-	struct scatterlist *sg;
-	int i;
 
 	if (dma_heap_skip_cache_ops(buffer->flags))
 		return;
@@ -330,14 +328,10 @@ static void samsung_heap_sync_cpu_access(struct dma_buf *dmabuf,
 
 	dev = dma_heap_get_dev(buffer->heap->dma_heap);
 
-	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
-		dma_addr_t dma_addr = phys_to_dma(dev, sg_phys(sg));
-
-		if (for_device)
-			dma_sync_single_for_device(dev, dma_addr, sg->length, direction);
-		else
-			dma_sync_single_for_cpu(dev, dma_addr, sg->length, direction);
-	}
+	if (for_device)
+		dma_sync_sgtable_for_device(dev, &buffer->sg_table, direction);
+	else
+		dma_sync_sgtable_for_cpu(dev, &buffer->sg_table, direction);
 }
 
 static int samsung_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,

@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/trusty/trusty.h>
 #include <linux/of.h>
+#include <linux/dma-direct.h>
 
 #include "samsung-dma-heap.h"
 
@@ -277,6 +278,17 @@ struct dma_buf *samsung_export_dmabuf(struct samsung_dma_buffer *buffer, u32 fd_
 {
 	DEFINE_SAMSUNG_DMA_BUF_EXPORT_INFO(exp_info, buffer->heap->name);
 	struct dma_buf *dmabuf;
+
+	if (!dma_heap_skip_cache_ops(buffer->flags)) {
+		struct device *dev = dma_heap_get_dev(buffer->heap->dma_heap);
+		struct scatterlist *sg;
+		int i;
+
+		for_each_sgtable_sg(&buffer->sg_table, sg, i) {
+			sg_dma_address(sg) = phys_to_dma(dev, sg_phys(sg));
+			sg_dma_len(sg) = sg->length;
+		}
+	}
 
 	exp_info.ops = &samsung_dma_buf_ops;
 	exp_info.size = buffer->len;
