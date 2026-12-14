@@ -1044,8 +1044,11 @@ static int pktproc_clean_rx_ring(struct pktproc_queue *q, int budget, int *work_
 #endif
 
 		ret = q->mld->pass_skb_to_net(q->mld, skb);
-		if (ret < 0)
-			break;
+		if (unlikely(ret < 0)) {
+			if (ret == -EBUSY || ret == -ENOMEM)
+				break;
+			ret = 0;
+		}
 	}
 
 #if IS_ENABLED(CONFIG_EXYNOS_DIT)
