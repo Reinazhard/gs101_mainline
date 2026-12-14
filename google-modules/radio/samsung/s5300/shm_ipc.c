@@ -405,8 +405,12 @@ EXPORT_SYMBOL(cp_shmem_get_region);
 
 void cp_shmem_release_region(u32 cp, u32 idx)
 {
-	if (_cp_shmem[cp][idx].v_base)
+	if (!_cp_shmem[cp][idx].v_base)
+		return;
+
+	if (!_cp_shmem[cp][idx].cached)
 		vunmap(_cp_shmem[cp][idx].v_base);
+	_cp_shmem[cp][idx].v_base = NULL;
 }
 EXPORT_SYMBOL(cp_shmem_release_region);
 
