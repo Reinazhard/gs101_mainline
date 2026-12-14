@@ -32,6 +32,8 @@ struct lwis_periodic_io {
 	 * batch is done
 	 */
 	int batch_count;
+	/* Cached byte size of one period's read results */
+	size_t per_batch_size;
 	/* The timer/lwis_periodic_io_list which this periodic_io belongs to */
 	struct lwis_periodic_io_list *periodic_io_list;
 	/* Whether this periodic io is still active */

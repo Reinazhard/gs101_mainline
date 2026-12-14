@@ -121,14 +121,12 @@ periodic_io_list_find_or_create_locked(struct lwis_client *client, int64_t perio
 		return periodic_io_list_create_locked(client, period_ns);
 
 	/* If there is already a timer with the same period and it is inactive,
-	 * then restart the timer
+	 * start it with a fresh relative expiry instead of hrtimer_restart(),
+	 * which would fire immediately on a stale deadline.
 	 */
 	if (list->hr_timer_state == LWIS_HRTIMER_INACTIVE) {
 		list->hr_timer_state = LWIS_HRTIMER_ACTIVE;
-		/* If this does not restart the hrtimer properly, consider
-		 * repeating the steps when starting a new timer.
-		 */
-		hrtimer_restart(&list->hr_timer);
+		hrtimer_start(&list->hr_timer, ns_to_ktime(list->period_ns), HRTIMER_MODE_REL);
 	}
 	return list;
 }
@@ -168,7 +166,7 @@ static int process_io_entries(struct lwis_client *client, struct lwis_periodic_i
 	unsigned long flags;
 
 	read_buf = (uint8_t *)resp + sizeof(struct lwis_periodic_io_response_header) +
-		   periodic_io->batch_count * (resp->results_size_bytes / info->batch_size);
+		   periodic_io->batch_count * periodic_io->per_batch_size;
 
 	/* Use write memory barrier at the beginning of I/O entries if the access protocol
 	 * allows it
@@ -179,20 +177,17 @@ static int process_io_entries(struct lwis_client *client, struct lwis_periodic_i
 						   /*use_write_barrier=*/true);
 	}
 
-	reinit_completion(&periodic_io->io_done);
 	lwis_bus_manager_lock_bus(lwis_dev);
 	for (i = 0; i < info->num_io_entries; ++i) {
 		/* Abort if periodic io is deactivated during processing.
 		 * Abort can only apply to <= 1 write entries to prevent partial writes,
 		 * or we just started the process.
 		 */
-		spin_lock_irqsave(&client->periodic_io_lock, flags);
-		if (!periodic_io->active && (i == 0 || !periodic_io->contains_multiple_writes)) {
+		if (!READ_ONCE(periodic_io->active) &&
+		    (i == 0 || !periodic_io->contains_multiple_writes)) {
 			resp->error_code = -ECANCELED;
-			spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 			goto event_push;
 		}
-		spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 		entry = &info->io_entries[i];
 		if (entry->type == LWIS_IO_ENTRY_WRITE || entry->type == LWIS_IO_ENTRY_WRITE_V2 ||
 		    entry->type == LWIS_IO_ENTRY_WRITE_BATCH ||
@@ -272,10 +267,9 @@ static int process_io_entries(struct lwis_client *client, struct lwis_periodic_i
 	resp->batch_size = periodic_io->batch_count;
 
 event_push:
-	complete_all(&periodic_io->io_done);
 	lwis_bus_manager_unlock_bus(lwis_dev);
 
-	/* Use read memory barrier at the beginning of I/O entries if the access protocol
+	/* Use read memory barrier at the end of I/O entries if the access protocol
 	 * allows it
 	 */
 	if (lwis_dev->vops.register_io_barrier != NULL) {
@@ -283,7 +277,7 @@ event_push:
 						   /*use_write_barrier=*/false);
 	}
 	resp_size = sizeof(struct lwis_periodic_io_response_header) +
-		    periodic_io->batch_count * (resp->results_size_bytes / info->batch_size);
+		    periodic_io->batch_count * periodic_io->per_batch_size;
 
 	/* Only push when the periodic io is executed for batch_size times or
 	 * there is an error
@@ -296,6 +290,7 @@ event_push:
 				__func__, resp->error_code, info->id, i,
 				entry ? entry->type : -1);
 		}
+		complete_all(&periodic_io->io_done);
 		return ret;
 	}
 
@@ -305,21 +300,22 @@ event_push:
 		 */
 		resp->results_size_bytes =
 			resp_size - sizeof(struct lwis_periodic_io_response_header);
-		lwis_pending_event_push(pending_events, info->emit_error_event_id, (void *)resp,
-					resp_size);
+		lwis_pending_event_push_gfp(pending_events, info->emit_error_event_id, (void *)resp,
+					    resp_size, GFP_KERNEL);
 
 		/* Flag the periodic io as inactive */
 		spin_lock_irqsave(&client->periodic_io_lock, flags);
-		periodic_io->active = false;
+		WRITE_ONCE(periodic_io->active, false);
 		spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 	} else {
 		if (periodic_io->batch_count == info->batch_size) {
-			lwis_pending_event_push(pending_events, info->emit_success_event_id,
-						(void *)resp, resp_size);
+			lwis_pending_event_push_gfp(pending_events, info->emit_success_event_id,
+						    (void *)resp, resp_size, GFP_KERNEL);
 			periodic_io->batch_count = 0;
 			resp->batch_size = 0;
 		}
 	}
+	complete_all(&periodic_io->io_done);
 	return ret;
 }
 
@@ -344,6 +340,13 @@ void lwis_process_periodic_io_in_queue(struct lwis_client *client)
 			push_periodic_io_error_event_locked(periodic_io, error_code,
 							    &pending_events);
 		} else {
+			/*
+			 * Arm io_done before dropping periodic_io_lock so a
+			 * concurrent lwis_periodic_io_cancel() cannot observe
+			 * the previous iteration's completed state and free
+			 * periodic_io while process_io_entries() runs.
+			 */
+			reinit_completion(&periodic_io->io_done);
 			spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 			process_io_entries(client, periodic_io, &pending_events);
 			spin_lock_irqsave(&client->periodic_io_lock, flags);
@@ -425,6 +428,8 @@ static int prepare_response(struct lwis_client *client, struct lwis_periodic_io 
 	periodic_io->resp->error_code = 0;
 	periodic_io->resp->num_entries_per_period = read_entries;
 	periodic_io->resp->results_size_bytes = result_size + read_buf_total;
+	periodic_io->per_batch_size =
+		read_entries * sizeof(struct lwis_periodic_io_result) + read_buf_size;
 
 	periodic_io->batch_count = 0;
 	return 0;
@@ -527,7 +532,7 @@ int lwis_periodic_io_submit(struct lwis_client *client, struct lwis_periodic_io 
 	init_completion(&periodic_io->io_done);
 	complete_all(&periodic_io->io_done);
 	spin_lock_irqsave(&client->periodic_io_lock, flags);
-	periodic_io->active = true;
+	WRITE_ONCE(periodic_io->active, true);
 	ret = queue_periodic_io_locked(client, periodic_io);
 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
 	return ret;
@@ -552,7 +557,7 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 		list_for_each_safe(it_period, it_period_tmp, &it_periodic_io_list->list) {
 			periodic_io =
 				list_entry(it_period, struct lwis_periodic_io, timer_list_node);
-			periodic_io->active = false;
+			WRITE_ONCE(periodic_io->active, false);
 		}
 		it_periodic_io_list->hr_timer_state = LWIS_HRTIMER_INACTIVE;
 		spin_unlock_irqrestore(&client->periodic_io_lock, flags);
@@ -571,7 +576,7 @@ int lwis_periodic_io_client_flush(struct lwis_client *client)
 		periodic_cleanup_io =
 			list_entry(it_cleanup_period, struct lwis_periodic_io, process_queue_node);
 		list_del_init(&periodic_cleanup_io->process_queue_node);
-		periodic_cleanup_io->active = false;
+		WRITE_ONCE(periodic_cleanup_io->active, false);
 	}
 
 	/* Release the periodic io list of from all timers */
@@ -616,7 +621,7 @@ int lwis_periodic_io_client_cleanup(struct lwis_client *client)
 static int mark_periodic_io_resp_error_locked(struct lwis_periodic_io *periodic_io)
 {
 	periodic_io->resp->error_code = -ECANCELED;
-	periodic_io->active = false;
+	WRITE_ONCE(periodic_io->active, false);
 	return 0;
 }
 
@@ -645,23 +650,39 @@ int lwis_periodic_io_cancel(struct lwis_client *client, int64_t id)
 	int ret;
 	unsigned long flags;
 	struct lwis_periodic_io *periodic_io;
+	struct lwis_periodic_io_response_header err_resp = {};
+	int64_t emit_err_id = LWIS_EVENT_ID_NONE;
+	bool need_emit_err = false;
 
-	/* Always search for the id in the list. The id may be valid(still an
-	 * erroreous usage from user space), but not queued into the list yet.
-	 * Mark the periodic_io resp as error and leverage the work_func
-	 * procedure to handle the cancellation to avoid racing.
-	 */
 	spin_lock_irqsave(&client->periodic_io_lock, flags);
 	periodic_io = periodic_io_find_locked(client, id);
-	if (periodic_io != NULL)
+	if (periodic_io != NULL) {
 		ret = mark_periodic_io_resp_error_locked(periodic_io);
-	else
+		/*
+		 * Detach from timer and process queues before waiting on
+		 * io_done so neither the hrtimer nor the worker can touch this
+		 * entry again, then free it instead of leaking until close().
+		 */
+		list_del_init(&periodic_io->timer_list_node);
+		if (!list_empty(&periodic_io->process_queue_node)) {
+			list_del_init(&periodic_io->process_queue_node);
+			emit_err_id = periodic_io->info.emit_error_event_id;
+			err_resp.id = periodic_io->info.id;
+			err_resp.error_code = -ECANCELED;
+			need_emit_err = true;
+		}
+	} else {
 		ret = -ENOENT;
-
+	}
 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
+
 	if (!ret) {
 		/* If there is any ongoing io, wait until it's finished */
 		wait_for_completion(&periodic_io->io_done);
+		if (need_emit_err && emit_err_id != LWIS_EVENT_ID_NONE)
+			lwis_device_event_emit(client->lwis_dev, emit_err_id, &err_resp,
+					       sizeof(err_resp));
+		lwis_periodic_io_free(client->lwis_dev, periodic_io);
 	}
 	return ret;
 }
