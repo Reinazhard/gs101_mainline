@@ -1578,9 +1578,13 @@ void kbase_jd_done(struct kbase_jd_atom *katom, unsigned int slot_nr, ktime_t *e
 	atomic_inc(&kctx->work_count);
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
-	/* a failed job happened and is waiting for dumping*/
-	if (!katom->will_fail_event_code && kbase_debug_job_fault_process(katom, katom->event_code))
-		return;
+	/* a failed job happened and is waiting for dumping */
+	if (unlikely(katom->event_code != BASE_JD_EVENT_DONE ||
+		     atomic_read(&kctx->job_fault_count) > 0)) {
+		if (!katom->will_fail_event_code &&
+		    kbase_debug_job_fault_process(katom, katom->event_code))
+			return;
+	}
 #endif
 
 	/* At this point no work should be pending on katom->work */
