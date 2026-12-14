@@ -44,8 +44,7 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
 	struct pci_driver *driver = pdev->driver;
 	struct modem_ctl *mc = container_of(driver, struct modem_ctl, pci_driver);
-	u32 reg, count = 0;
-	int cnt = 0;
+	u32 reg;
 	u16 cmd;
 	u64 perf_ts = cpif_perf_ts();
 
@@ -70,75 +69,26 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
 		goto check_cpl_timeout;
 	}
 
-	cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
-	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-	if ((((cmd & PCI_COMMAND_MEMORY) == 0) ||
-			(cmd & PCI_COMMAND_MASTER) == 0) || (cmd == 0xffff)) {
-		mif_err_limited("Can't send Interrupt(not setted bme_en, 0x%04x)!!!\n", cmd);
-
-		do {
-			cnt++;
-
-			/* set bme bit */
-			pci_set_master(pdev);
-
-			cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
-			pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-			mif_info("cmd reg = 0x%04x\n", cmd);
-
-			/* set mse bit */
-			cmd |= PCI_COMMAND_MEMORY;
-			pci_write_config_word(pdev, PCI_COMMAND, cmd);
-
-			cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
-			pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-			mif_info("cmd reg = 0x%04x\n", cmd);
-
-			if ((cmd & PCI_COMMAND_MEMORY) &&
-					(cmd & PCI_COMMAND_MASTER) && (cmd != 0xffff))
-				break;
-		} while (cnt < 10);
-
-		if (cnt >= 10) {
-			mif_err_limited("BME is not set(cnt=%d)\n", cnt);
-			exynos_pcie_rc_register_dump(
-					s51xx_pcie->pcie_channel_num);
-			goto check_cpl_timeout;
-		}
-	}
-
-send_doorbell_again:
 	iowrite32(int_num, s51xx_pcie->doorbell_addr);
-
 	reg = ioread32(s51xx_pcie->doorbell_addr);
 
-	/* debugging:
-	 * mif_info("s51xx_pcie.doorbell_addr = 0x%p -
-	 * written(int_num=0x%x) read(reg=0x%x)\n", \
-	 *	s51xx_pcie->doorbell_addr, int_num, reg);
-	 */
-
-	if (reg == 0xffffffff) {
+	if (unlikely(reg == 0xffffffff)) {
 		cpif_perf_cnt_inc(CPIF_CNT_DB_RETRY);
-		count++;
-		if (count < 100) {
-			if (!in_interrupt())
-				udelay(1000); /* 1ms */
-			else {
-				mif_err_limited("Can't send doorbell in interrupt mode (0x%08X)\n",
-						reg);
-				cpif_perf_lat_add(CPIF_LAT_DB, perf_ts);
-				return 0;
-			}
-
-			goto send_doorbell_again;
+		cpif_perf_cnt_inc(CPIF_CNT_DB_CFG_RD);
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (cmd != 0xffff &&
+		    (!(cmd & PCI_COMMAND_MEMORY) || !(cmd & PCI_COMMAND_MASTER))) {
+			pci_set_master(pdev);
+			cmd |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+			pci_write_config_word(pdev, PCI_COMMAND, cmd);
+			iowrite32(int_num, s51xx_pcie->doorbell_addr);
+			reg = ioread32(s51xx_pcie->doorbell_addr);
 		}
-		mif_err("[Need to CHECK] Can't send doorbell int (0x%x)\n", reg);
-		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &reg);
-		mif_err("Check BAR0 register : %#x\n", reg);
-		exynos_pcie_rc_register_dump(s51xx_pcie->pcie_channel_num);
-
-		goto check_cpl_timeout;
+		if (reg == 0xffffffff) {
+			mif_err_limited("Doorbell failed (reg=0x%x cmd=0x%04x)\n",
+					reg, cmd);
+			goto check_cpl_timeout;
+		}
 	}
 
 	cpif_perf_lat_add(CPIF_LAT_DB, perf_ts);
