@@ -1374,8 +1374,9 @@ void mfc_rm_request_work(struct mfc_dev *dev, enum mfc_request_work work,
 
 	/* move src buffer to src_buf_queue from src_buf_ready_queue */
 	core_ctx = core->core_ctx[ctx->num];
-	mfc_move_buf_all(ctx, &core_ctx->src_buf_queue,
-			&ctx->src_buf_ready_queue, MFC_QUEUE_ADD_BOTTOM);
+	if (READ_ONCE(ctx->src_buf_ready_queue.count))
+		mfc_move_buf_all(ctx, &core_ctx->src_buf_queue,
+				 &ctx->src_buf_ready_queue, MFC_QUEUE_ADD_BOTTOM);
 	if (IS_TWO_MODE2(ctx)) {
 		mfc_debug(2, "[RM] all buffer is moved but MODE2\n");
 		MFC_TRACE_RM("[c:%d] all buffer is moved but MODE2\n", ctx->num);
