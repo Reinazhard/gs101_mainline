@@ -35,6 +35,7 @@ struct lwis_io_bundle {
 struct lwis_transaction {
 	struct lwis_transaction_info info;
 	struct lwis_transaction_response_header *resp;
+	struct lwis_transaction_response_header inline_resp;
 	struct list_head event_list_node;
 	struct list_head process_queue_node;
 	struct hlist_node pending_map_node;
@@ -82,11 +83,16 @@ struct lwis_transaction {
 };
 
 /*
- * For debugging purposes, keeps track of the transaction information, as
- * well as the time it executes and the time it took to execute.
+ * For debugging purposes, keeps track of the transaction metadata fields
+ * printed by list_transactions(), as well as execution timestamps.
  */
 struct lwis_transaction_history {
-	struct lwis_transaction_info info;
+	int64_t id;
+	int64_t trigger_event_id;
+	int64_t trigger_event_counter;
+	int64_t emit_success_event_id;
+	int64_t emit_error_event_id;
+	size_t num_io_entries;
 	int64_t process_timestamp;
 	int64_t process_duration_ns;
 };

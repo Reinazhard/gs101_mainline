@@ -15,6 +15,7 @@
 #include <linux/dma-buf.h>
 #include <linux/irq_work.h>
 #include <linux/llist.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/preempt.h>
@@ -40,6 +41,9 @@
 
 /* Allow 20us range in usleep */
 #define USLEEP_RANGE_DELTA 20
+
+/* Maximum recursion depth when cancelling nested transactions */
+#define MAX_NESTED_CANCEL_DEPTH 8
 
 bool lwis_transaction_debug;
 module_param(lwis_transaction_debug, bool, 0644);
@@ -106,13 +110,18 @@ static void save_transaction_to_history(struct lwis_client *client,
 					struct lwis_transaction_info *trans_info,
 					int64_t process_timestamp, int64_t process_duration_ns)
 {
+	struct lwis_transaction_history *hist =
+		&client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx];
+
 	lwis_perf_inc(LWIS_PERF_CNT_TX_HIST_COPY);
-	client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx].info =
-		*trans_info;
-	client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx]
-		.process_timestamp = process_timestamp;
-	client->debug_info.transaction_hist[client->debug_info.cur_transaction_hist_idx]
-		.process_duration_ns = process_duration_ns;
+	hist->id = trans_info->id;
+	hist->trigger_event_id = trans_info->trigger_event_id;
+	hist->trigger_event_counter = trans_info->trigger_event_counter;
+	hist->emit_success_event_id = trans_info->emit_success_event_id;
+	hist->emit_error_event_id = trans_info->emit_error_event_id;
+	hist->num_io_entries = trans_info->num_io_entries;
+	hist->process_timestamp = process_timestamp;
+	hist->process_duration_ns = process_duration_ns;
 	client->debug_info.cur_transaction_hist_idx++;
 	if (client->debug_info.cur_transaction_hist_idx >= TRANSACTION_DEBUG_HISTORY_SIZE)
 		client->debug_info.cur_transaction_hist_idx = 0;
@@ -183,7 +192,8 @@ static void transaction_free_resources_unlocked(struct lwis_device *lwis_dev,
 	transaction->bundle = NULL;
 	transaction->info.io_entries = NULL;
 	transaction->starting_read_buf = NULL;
-	kfree(transaction->resp);
+	if (transaction->resp != &transaction->inline_resp)
+		kfree(transaction->resp);
 	lwis_transaction_free_obj(transaction);
 }
 
@@ -304,7 +314,8 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
 		transaction->bundle = NULL;
 		transaction->info.io_entries = NULL;
 		transaction->starting_read_buf = NULL;
-		kfree(transaction->resp);
+		if (transaction->resp != &transaction->inline_resp)
+			kfree(transaction->resp);
 		lwis_transaction_free_obj(transaction);
 		return;
 	}
@@ -337,9 +348,10 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 	int64_t process_duration_ns = -1;
 	int64_t process_timestamp = -1;
 	int64_t triggered_duration_ns = -1;
-	int64_t delayed_execution_remaining_us = -1;
+	int64_t delayed_execution_remaining_us;
 	int64_t output_event = LWIS_EVENT_ID_NONE;
 	unsigned long flags;
+	bool has_read = false;
 
 	const int total_entries = info->num_io_entries;
 	int max_limit = lwis_dev->transaction_process_limit;
@@ -368,35 +380,49 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 	start_idx = total_entries - remaining_entries;
 	end_idx = start_idx + current_run_entries;
 	remaining_entries = remaining_entries - current_run_entries;
-	delayed_execution_remaining_us =
-		(transaction->delayed_execution_timestamp - ktime_to_ns(lwis_get_time())) / 1000;
 
 	/*
 	 * If there is still time remaining before this transaction can be executed, sleep for the
 	 * remaining duration.
 	 */
-	if (delayed_execution_remaining_us > 0) {
-		if (WARN_ON_ONCE(run_in_irq_context || in_interrupt() || in_atomic() || irqs_disabled())) {
-			if (delayed_execution_remaining_us <= 1000)
-				udelay(delayed_execution_remaining_us);
-		} else {
-			usleep_range(delayed_execution_remaining_us,
-				     delayed_execution_remaining_us + USLEEP_RANGE_DELTA);
+	if (unlikely(transaction->delayed_execution_timestamp > 0)) {
+		int64_t rem_ns =
+			transaction->delayed_execution_timestamp - ktime_to_ns(lwis_get_time());
+
+		if (rem_ns > 0) {
+			delayed_execution_remaining_us = div_s64(rem_ns, NSEC_PER_USEC);
+			if (delayed_execution_remaining_us > 0) {
+				if (WARN_ON_ONCE(run_in_irq_context || in_interrupt() ||
+						 !preemptible() || irqs_disabled())) {
+					if (delayed_execution_remaining_us <= 1000)
+						udelay(delayed_execution_remaining_us);
+				} else {
+					usleep_range(delayed_execution_remaining_us,
+						     delayed_execution_remaining_us +
+							     USLEEP_RANGE_DELTA);
+				}
+			}
 		}
 	}
 
-	if (lwis_transaction_debug)
-		process_timestamp = ktime_to_ns(lwis_get_time());
+	if (unlikely(lwis_transaction_debug) ||
+	    (transaction->info.trigger_event_id != LWIS_EVENT_ID_NONE &&
+	     transaction->triggered_event_timestamp != 0)) {
+		int64_t now_ns = ktime_to_ns(lwis_get_time());
 
-	if (transaction->info.trigger_event_id != LWIS_EVENT_ID_NONE &&
-	    transaction->triggered_event_timestamp != 0) {
-		triggered_duration_ns =
-			ktime_to_ns(lwis_get_time()) - transaction->triggered_event_timestamp;
-		if (ktime_to_ms(triggered_duration_ns) >= TRIGGRED_EVENT_EXECUTION_THRESHOLD_MS)
-			dev_warn(client->lwis_dev->dev,
-				 "Triggered event id %lld transaction id %llu, %lldms",
-				 transaction->info.trigger_event_id, transaction->info.id,
-				 ktime_to_ms(triggered_duration_ns));
+		if (unlikely(lwis_transaction_debug))
+			process_timestamp = now_ns;
+
+		if (transaction->info.trigger_event_id != LWIS_EVENT_ID_NONE &&
+		    transaction->triggered_event_timestamp != 0) {
+			triggered_duration_ns = now_ns - transaction->triggered_event_timestamp;
+			if (unlikely(triggered_duration_ns >=
+				     TRIGGRED_EVENT_EXECUTION_THRESHOLD_MS * NSEC_PER_MSEC))
+				dev_warn(client->lwis_dev->dev,
+					 "Triggered event id %lld transaction id %llu, %lldms",
+					 transaction->info.trigger_event_id, transaction->info.id,
+					 div_s64(triggered_duration_ns, NSEC_PER_MSEC));
+		}
 	}
 
 	resp_size = sizeof(struct lwis_transaction_response_header) + resp->results_size_bytes;
@@ -443,6 +469,8 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 		    entry->type == LWIS_IO_ENTRY_WRITE_BATCH ||
 		    entry->type == LWIS_IO_ENTRY_WRITE_BATCH_V2 ||
 		    entry->type == LWIS_IO_ENTRY_MODIFY) {
+			if (entry->type == LWIS_IO_ENTRY_MODIFY)
+				has_read = true;
 			ret = lwis_dev->vops.register_io(lwis_dev, entry,
 							 lwis_dev->native_value_bitwidth);
 			if (ret) {
@@ -458,11 +486,18 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 			}
 		} else if (entry->type == LWIS_IO_ENTRY_READ ||
 			   entry->type == LWIS_IO_ENTRY_READ_V2) {
+			/*
+			 * Use a stack copy so concurrent EVERY_TIME iterations sharing
+			 * transaction->bundle do not race on entry->rw.val.
+			 */
+			struct lwis_io_entry local_entry = *entry;
+
+			has_read = true;
 			io_result = (struct lwis_io_result *)read_buf;
-			io_result->bid = entry->rw.bid;
-			io_result->offset = entry->rw.offset;
+			io_result->bid = local_entry.rw.bid;
+			io_result->offset = local_entry.rw.offset;
 			io_result->num_value_bytes = reg_value_bytewidth;
-			ret = lwis_dev->vops.register_io(lwis_dev, entry,
+			ret = lwis_dev->vops.register_io(lwis_dev, &local_entry,
 							 lwis_dev->native_value_bitwidth);
 			if (ret) {
 				resp->error_code = ret;
@@ -475,16 +510,23 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 				}
 				break;
 			}
-			memcpy(io_result->values, &entry->rw.val, reg_value_bytewidth);
+			memcpy(io_result->values, &local_entry.rw.val, reg_value_bytewidth);
 			read_buf += sizeof(struct lwis_io_result) + io_result->num_value_bytes;
 		} else if (entry->type == LWIS_IO_ENTRY_READ_BATCH ||
 			   entry->type == LWIS_IO_ENTRY_READ_BATCH_V2) {
+			/*
+			 * Use a stack copy so concurrent EVERY_TIME iterations sharing
+			 * transaction->bundle do not race on entry->rw_batch.buf.
+			 */
+			struct lwis_io_entry local_entry = *entry;
+
+			has_read = true;
 			io_result = (struct lwis_io_result *)read_buf;
-			io_result->bid = entry->rw_batch.bid;
-			io_result->offset = entry->rw_batch.offset;
-			io_result->num_value_bytes = entry->rw_batch.size_in_bytes;
-			entry->rw_batch.buf = io_result->values;
-			ret = lwis_dev->vops.register_io(lwis_dev, entry,
+			io_result->bid = local_entry.rw_batch.bid;
+			io_result->offset = local_entry.rw_batch.offset;
+			io_result->num_value_bytes = local_entry.rw_batch.size_in_bytes;
+			local_entry.rw_batch.buf = io_result->values;
+			ret = lwis_dev->vops.register_io(lwis_dev, &local_entry,
 							 lwis_dev->native_value_bitwidth);
 			if (ret) {
 				resp->error_code = ret;
@@ -499,6 +541,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 			}
 			read_buf += sizeof(struct lwis_io_result) + io_result->num_value_bytes;
 		} else if (entry->type == LWIS_IO_ENTRY_POLL) {
+			has_read = true;
 			ret = lwis_io_entry_poll(lwis_dev, entry, /*is_short=*/false);
 			if (ret) {
 				resp->error_code = ret;
@@ -512,6 +555,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 				break;
 			}
 		} else if (entry->type == LWIS_IO_ENTRY_POLL_SHORT) {
+			has_read = true;
 			ret = lwis_io_entry_poll(lwis_dev, entry, /*is_short=*/true);
 			if (ret) {
 				resp->error_code = ret;
@@ -538,6 +582,7 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 				break;
 			}
 		} else if (entry->type == LWIS_IO_ENTRY_READ_ASSERT) {
+			has_read = true;
 			ret = lwis_io_entry_read_assert(lwis_dev, entry);
 			if (ret) {
 				resp->error_code = ret;
@@ -588,9 +633,9 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 
 	/*
 	 * Use read memory barrier at the end of I/O entries if the access protocol
-	 * allows it.
+	 * allows it and at least one register read occurred.
 	 */
-	if (lwis_dev->vops.register_io_barrier != NULL) {
+	if (has_read && lwis_dev->vops.register_io_barrier != NULL) {
 		lwis_dev->vops.register_io_barrier(lwis_dev, /*use_read_barrier=*/true,
 						   /*use_write_barrier=*/false);
 	}
@@ -730,7 +775,10 @@ static bool process_broken_transaction(struct lwis_client *client, struct list_h
 				dev_info(dev, "Client: FLUSHING, abort remaining transaction");
 
 			list_del(&transaction->process_queue_node);
-			cancel_transaction(client, &transaction, transaction->resp->error_code,
+			cancel_transaction(client, &transaction,
+					   transaction->resp->error_code ?
+						   transaction->resp->error_code :
+						   -ECANCELED,
 					   pending_events, pending_fences, false);
 		}
 		spin_unlock_irqrestore(&client->flush_lock, flush_flags);
@@ -806,6 +854,8 @@ void lwis_process_transactions_in_queue(struct lwis_client *client,
 			}
 
 			lwis_pending_events_emit(client->lwis_dev, &pending_events);
+			if (!list_empty(&pending_fences))
+				lwis_fences_pending_signal_emit(client->lwis_dev, &pending_fences);
 			spin_lock_irqsave(&client->transaction_lock, flags);
 
 			/*
@@ -1140,12 +1190,14 @@ static int prepare_response(struct lwis_client *client, struct lwis_transaction 
 			       &resp_size))
 		return -EOVERFLOW;
 
-	if (results_size == 0)
+	if (results_size == 0) {
 		lwis_perf_inc(LWIS_PERF_CNT_TX_WRITE_ONLY);
-
-	transaction->resp = kmalloc(resp_size, GFP_KERNEL);
-	if (!transaction->resp)
-		return -ENOMEM;
+		transaction->resp = &transaction->inline_resp;
+	} else {
+		transaction->resp = kmalloc(resp_size, GFP_KERNEL);
+		if (!transaction->resp)
+			return -ENOMEM;
+	}
 
 	transaction->resp->id = info->id;
 	transaction->resp->error_code = 0;
@@ -1315,7 +1367,8 @@ int lwis_transaction_submit(struct lwis_client *client, struct lwis_transaction 
 			if (!info->is_level_triggered) {
 				if (!submit_err)
 					submit_err = -EINVAL;
-			} else if (lwis_fence_triggered_condition_ready(transaction, status)) {
+			} else if (!transaction->queue_immediately &&
+				   lwis_fence_triggered_condition_ready(transaction, status)) {
 				if (status != LWIS_FENCE_STATUS_SUCCESSFULLY_SIGNALED)
 					transaction->resp->error_code = -ECANCELED;
 				transaction->queue_immediately = true;
@@ -1373,17 +1426,23 @@ new_repeating_transaction_iteration(struct lwis_client *client,
 	if (new_instance->bundle)
 		atomic_inc(&new_instance->bundle->refcount);
 
-	resp_buf = kzalloc(sizeof(struct lwis_transaction_response_header) +
-				   transaction->resp->results_size_bytes,
-			   GFP_ATOMIC);
-	if (!resp_buf) {
-		if (new_instance->bundle)
-			atomic_dec(&new_instance->bundle->refcount);
-		lwis_transaction_free_obj(new_instance);
-		return NULL;
+	if (transaction->resp->results_size_bytes == 0) {
+		new_instance->inline_resp = *transaction->resp;
+		new_instance->resp = &new_instance->inline_resp;
+	} else {
+		resp_buf = kzalloc(sizeof(struct lwis_transaction_response_header) +
+					   transaction->resp->results_size_bytes,
+				   GFP_ATOMIC);
+		if (!resp_buf) {
+			if (new_instance->bundle)
+				atomic_dec(&new_instance->bundle->refcount);
+			lwis_transaction_free_obj(new_instance);
+			return NULL;
+		}
+		memcpy(resp_buf, transaction->resp,
+		       sizeof(struct lwis_transaction_response_header));
+		new_instance->resp = (struct lwis_transaction_response_header *)resp_buf;
 	}
-	memcpy(resp_buf, transaction->resp, sizeof(struct lwis_transaction_response_header));
-	new_instance->resp = (struct lwis_transaction_response_header *)resp_buf;
 
 	new_instance->is_weak_transaction = transaction->is_weak_transaction;
 	new_instance->remaining_entries_to_process = transaction->info.num_io_entries;
@@ -1406,23 +1465,24 @@ static bool should_process_in_event_context(struct lwis_client *client,
 	if (!transaction->info.run_in_event_context)
 		return false;
 
-	if (in_interrupt()) {
-		/* I2C read/write cannot be executed in IRQ context */
-		if (client->lwis_dev->type == DEVICE_TYPE_I2C)
-			return false;
+	/*
+	 * Callers invoke event triggers under rcu_read_lock() (and often from
+	 * hardirq), so sleeping transports, delays, or blocking I/O entries
+	 * must always defer to the transaction worker.
+	 */
+	if (client->lwis_dev->type == DEVICE_TYPE_I2C ||
+	    client->lwis_dev->type == DEVICE_TYPE_SPI)
+		return false;
 
-		/* The trigger delay cannot be executed in IRQ context */
-		if (info->minimum_trigger_delay_ns > 0)
-			return false;
+	if (info->minimum_trigger_delay_ns > 0)
+		return false;
 
-		/* IO entry poll/wait/buffer write cannot be executed in IRQ context */
-		for (i = 0; i < info->num_io_entries; ++i) {
-			if (info->io_entries[i].type == LWIS_IO_ENTRY_POLL ||
-			    info->io_entries[i].type == LWIS_IO_ENTRY_POLL_SHORT ||
-			    info->io_entries[i].type == LWIS_IO_ENTRY_WAIT ||
-			    info->io_entries[i].type == LWIS_IO_ENTRY_WRITE_TO_BUFFER)
-				return false;
-		}
+	for (i = 0; i < info->num_io_entries; ++i) {
+		if (info->io_entries[i].type == LWIS_IO_ENTRY_POLL ||
+		    info->io_entries[i].type == LWIS_IO_ENTRY_POLL_SHORT ||
+		    info->io_entries[i].type == LWIS_IO_ENTRY_WAIT ||
+		    info->io_entries[i].type == LWIS_IO_ENTRY_WRITE_TO_BUFFER)
+			return false;
 	}
 
 	return true;
@@ -1660,7 +1720,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
 /*
  * Calling this function requires holding the client's transaction_lock.
  */
-static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t id)
+static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t id, int depth)
 {
 	int i;
 	struct hlist_node *tmp;
@@ -1668,7 +1728,32 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
 	struct lwis_transaction_event_list *it_evt_list;
 	struct lwis_transaction *transaction;
 
-	/* Search transactions triggered by events. */
+	if (depth >= MAX_NESTED_CANCEL_DEPTH)
+		return -ELOOP;
+
+	/* Search O(1) pending_transactions table first. */
+	hash_for_each_possible_safe(client->pending_transactions, transaction, tmp,
+				    pending_map_node, id) {
+		if (transaction->info.id == id) {
+			if (transaction->resp->error_code == -ECANCELED)
+				return 0;
+			transaction->resp->error_code = -ECANCELED;
+			for (i = 0; i < transaction->info.num_nested_transactions &&
+				    i < LWIS_NESTED_TRANSACTION_MAX;
+			     ++i) {
+				if (cancel_waiting_transaction_locked(
+					    client, transaction->info.nested_transaction_ids[i],
+					    depth + 1)) {
+					dev_err(client->lwis_dev->dev,
+						"Nested transaction with id %llu not found",
+						transaction->info.nested_transaction_ids[i]);
+				}
+			}
+			return 0;
+		}
+	}
+
+	/* Fall back to scanning transactions triggered by events. */
 	hash_for_each_safe(client->transaction_list, i, tmp, it_evt_list, node) {
 		list_for_each_safe(it_tran, it_tran_tmp, &it_evt_list->list) {
 			transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
@@ -1681,27 +1766,6 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
 		}
 	}
 
-	/* Search transactions triggered by trigger_condition. */
-	hash_for_each_possible_safe(client->pending_transactions, transaction, tmp,
-				    pending_map_node, id) {
-		if (transaction->info.id == id) {
-			if (transaction->resp->error_code == -ECANCELED)
-				return 0;
-			transaction->resp->error_code = -ECANCELED;
-			for (i = 0; i < transaction->info.num_nested_transactions &&
-				    i < LWIS_NESTED_TRANSACTION_MAX;
-			     ++i) {
-				if (cancel_waiting_transaction_locked(
-					    client, transaction->info.nested_transaction_ids[i])) {
-					dev_err(client->lwis_dev->dev,
-						"Nested transaction with id %llu not found",
-						transaction->info.nested_transaction_ids[i]);
-				}
-			}
-			return 0;
-		}
-	}
-
 	return -ENOENT;
 }
 
@@ -1711,7 +1775,7 @@ int lwis_transaction_cancel(struct lwis_client *client, int64_t id)
 	unsigned long flags;
 
 	spin_lock_irqsave(&client->transaction_lock, flags);
-	ret = cancel_waiting_transaction_locked(client, id);
+	ret = cancel_waiting_transaction_locked(client, id, 0);
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 
 	return ret;

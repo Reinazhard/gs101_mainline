@@ -63,27 +63,28 @@ static int list_transactions(struct lwis_client *client, char *buffer, size_t bu
 	spin_lock_irqsave(&client->transaction_lock, flags);
 	if (hash_empty(client->transaction_list)) {
 		count = scnprintf(buffer, buffer_size, "No transactions pending\n");
-		goto exit;
-	}
-	count = scnprintf(buffer, buffer_size, "Pending Transactions:\n");
-	hash_for_each(client->transaction_list, i, transaction_list, node) {
-		if (list_empty(&transaction_list->list)) {
-			count += scnprintf(buffer + count, buffer_size - count,
-					   "No pending transaction for event %#llx\n",
-					   transaction_list->event_id);
-			continue;
-		}
-		list_for_each(it_tran, &transaction_list->list) {
-			transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
-			count += scnprintf(
-				buffer + count, buffer_size - count,
-				"ID: %#llx Trigger Event: %#llx Count: %#llx Submitted: %lld\n"
-				"  Emit Success: %#llx Error: %llx\n",
-				transaction->info.id, transaction->info.trigger_event_id,
-				transaction->info.trigger_event_counter,
-				transaction->info.submission_timestamp_ns,
-				transaction->info.emit_success_event_id,
-				transaction->info.emit_error_event_id);
+	} else {
+		count = scnprintf(buffer, buffer_size, "Pending Transactions:\n");
+		hash_for_each(client->transaction_list, i, transaction_list, node) {
+			if (list_empty(&transaction_list->list)) {
+				count += scnprintf(buffer + count, buffer_size - count,
+						   "No pending transaction for event %#llx\n",
+						   transaction_list->event_id);
+				continue;
+			}
+			list_for_each(it_tran, &transaction_list->list) {
+				transaction = list_entry(it_tran, struct lwis_transaction,
+							 event_list_node);
+				count += scnprintf(
+					buffer + count, buffer_size - count,
+					"ID: %#llx Trigger Event: %#llx Count: %#llx Submitted: %lld\n"
+					"  Emit Success: %#llx Error: %llx\n",
+					transaction->info.id, transaction->info.trigger_event_id,
+					transaction->info.trigger_event_counter,
+					transaction->info.submission_timestamp_ns,
+					transaction->info.emit_success_event_id,
+					transaction->info.emit_error_event_id);
+			}
 		}
 	}
 
@@ -93,25 +94,23 @@ static int list_transactions(struct lwis_client *client, char *buffer, size_t bu
 		trans_hist = &client->debug_info.transaction_hist[hist_idx];
 		/* Skip uninitialized entries */
 		if (trans_hist->process_timestamp != 0) {
-			count +=
-				scnprintf(buffer + count, buffer_size - count,
-					  "[%2d] ID: %#llx Trigger Event: %#llx Count: %#llx\n"
-					  "     Emit Success: %#llx Error: %llx\n",
-					  i, trans_hist->info.id, trans_hist->info.trigger_event_id,
-					  trans_hist->info.trigger_event_counter,
-					  trans_hist->info.emit_success_event_id,
-					  trans_hist->info.emit_error_event_id);
+			count += scnprintf(buffer + count, buffer_size - count,
+					   "[%2d] ID: %#llx Trigger Event: %#llx Count: %#llx\n"
+					   "     Emit Success: %#llx Error: %llx\n",
+					   i, trans_hist->id, trans_hist->trigger_event_id,
+					   trans_hist->trigger_event_counter,
+					   trans_hist->emit_success_event_id,
+					   trans_hist->emit_error_event_id);
 			/* Process timestamp not recorded */
 			if (trans_hist->process_timestamp == -1) {
 				count += scnprintf(buffer + count, buffer_size - count,
 						   "     Num Entries: %zu\n",
-						   trans_hist->info.num_io_entries);
+						   trans_hist->num_io_entries);
 			} else {
 				count += scnprintf(
 					buffer + count, buffer_size - count,
 					"     Num Entries: %zu Processed @ %lld for %lldns\n",
-					trans_hist->info.num_io_entries,
-					trans_hist->process_timestamp,
+					trans_hist->num_io_entries, trans_hist->process_timestamp,
 					trans_hist->process_duration_ns);
 			}
 		}
@@ -119,7 +118,6 @@ static int list_transactions(struct lwis_client *client, char *buffer, size_t bu
 		if (hist_idx >= TRANSACTION_DEBUG_HISTORY_SIZE)
 			hist_idx = 0;
 	}
-exit:
 	spin_unlock_irqrestore(&client->transaction_lock, flags);
 	return count;
 }
