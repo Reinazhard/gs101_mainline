@@ -60,9 +60,7 @@ static unsigned long get_voltage(struct kbase_device *kbdev, unsigned long freq)
 		dev_err(kbdev->dev, "Failed to get opp (%d)\n", PTR_ERR_OR_ZERO(opp));
 	else {
 		voltage = dev_pm_opp_get_voltage(opp);
-#if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
 		dev_pm_opp_put(opp);
-#endif
 	}
 
 #if KERNEL_VERSION(4, 11, 0) > LINUX_VERSION_CODE
@@ -113,9 +111,7 @@ static int kbase_devfreq_target(struct device *dev, unsigned long *target_freq, 
 	struct dev_pm_opp *opp;
 	unsigned long nominal_freq;
 	unsigned long freqs[BASE_MAX_NR_CLOCKS_REGULATORS] = { 0 };
-#if IS_ENABLED(CONFIG_REGULATOR)
 	unsigned long original_freqs[BASE_MAX_NR_CLOCKS_REGULATORS] = { 0 };
-#endif
 	unsigned long volts[BASE_MAX_NR_CLOCKS_REGULATORS] = { 0 };
 	unsigned int i;
 	int err;
@@ -181,13 +177,17 @@ static int kbase_devfreq_target(struct device *dev, unsigned long *target_freq, 
 		if (kbdev->clocks[i]) {
 			err = clk_set_rate(kbdev->clocks[i], freqs[i]);
 			if (!err) {
-#if IS_ENABLED(CONFIG_REGULATOR)
 				original_freqs[i] = kbdev->current_freqs[i];
-#endif
 				kbdev->current_freqs[i] = freqs[i];
 			} else {
 				dev_err(dev, "Failed to set clock %lu (target %lu)\n", freqs[i],
 					*target_freq);
+				while (i--) {
+					if (kbdev->clocks[i]) {
+						clk_set_rate(kbdev->clocks[i], original_freqs[i]);
+						kbdev->current_freqs[i] = original_freqs[i];
+					}
+				}
 				return err;
 			}
 		}
@@ -283,9 +283,7 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev, struct devf
 		opp = dev_pm_opp_find_freq_floor(kbdev->dev, &freq);
 		if (IS_ERR(opp))
 			break;
-#if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
-		dev_pm_opp_put(opp);
-#endif /* KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE */
+		dev_pm_opp_put(opp); /* KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE */
 
 		dp->freq_table[i] = freq;
 	}
@@ -309,6 +307,7 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev, struct devf
 			dev_err(kbdev->dev, "failed to find slowest clock");
 			return 0;
 		}
+		dev_pm_opp_put(opp);
 		dev_info(kbdev->dev, "suspend clock %lu from slowest", freq);
 		kbdev->pm.backend.gpu_clock_suspend_freq = freq;
 	}
@@ -655,6 +654,13 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 	if (err)
 		goto init_core_mask_table_failed;
 
+	/* Initialize devfreq suspend/resume workqueue before registering device */
+	err = kbase_devfreq_work_init(kbdev);
+	if (err) {
+		dev_err(kbdev->dev, "Fail to init devfreq workqueue");
+		goto devfreq_work_init_failed;
+	}
+
 	kbdev->devfreq = devfreq_add_device(kbdev->dev, dp, "simple_ondemand", NULL);
 	if (IS_ERR(kbdev->devfreq)) {
 		err = PTR_ERR(kbdev->devfreq);
@@ -665,13 +671,6 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 
 	/* Explicit free of freq table isn't needed after devfreq_add_device() */
 	free_devfreq_freq_table = false;
-
-	/* Initialize devfreq suspend/resume workqueue */
-	err = kbase_devfreq_work_init(kbdev);
-	if (err) {
-		dev_err(kbdev->dev, "Fail to init devfreq workqueue");
-		goto devfreq_work_init_failed;
-	}
 
 	/* devfreq_add_device only copies a few of kbdev->dev's fields, so
 	 * set drvdata explicitly so IPA models can access kbdev.
@@ -703,15 +702,15 @@ cooling_reg_failed:
 #endif /* CONFIG_DEVFREQ_THERMAL */
 
 opp_notifier_failed:
-	kbase_devfreq_work_term(kbdev);
-
-devfreq_work_init_failed:
 	if (devfreq_remove_device(kbdev->devfreq))
 		dev_err(kbdev->dev, "Failed to terminate devfreq (%d)", err);
 
 	kbdev->devfreq = NULL;
 
 devfreq_add_dev_failed:
+	kbase_devfreq_work_term(kbdev);
+
+devfreq_work_init_failed:
 	kbase_devfreq_term_core_mask_table(kbdev);
 
 init_core_mask_table_failed:
@@ -743,8 +742,7 @@ void kbase_devfreq_term(struct kbase_device *kbdev)
 	err = devfreq_remove_device(kbdev->devfreq);
 	if (err)
 		dev_err(kbdev->dev, "Failed to terminate devfreq (%d)\n", err);
-	else
-		kbdev->devfreq = NULL;
+	kbdev->devfreq = NULL;
 
 	kbase_devfreq_term_core_mask_table(kbdev);
 
