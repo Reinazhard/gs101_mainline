@@ -194,6 +194,8 @@ static int timedwait_cycle_count_active(struct kbase_device *kbdev)
 		if ((kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(GPU_STATUS)) &
 		     GPU_STATUS_CYCLE_COUNT_ACTIVE))
 			return 0;
+
+		cpu_relax();
 	}
 
 	return -ETIMEDOUT;
@@ -244,7 +246,6 @@ void kbase_device_set_timeout_ms(struct kbase_device *kbdev, enum kbase_timeout_
 
 	if (unlikely(selector >= KBASE_TIMEOUT_SELECTOR_COUNT)) {
 		selector = KBASE_DEFAULT_TIMEOUT;
-		selector_str = timeout_info[selector].selector_str;
 		dev_warn(kbdev->dev,
 			 "Unknown timeout selector passed, falling back to default: %s\n",
 			 timeout_info[selector].selector_str);
