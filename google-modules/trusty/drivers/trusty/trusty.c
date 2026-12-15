@@ -940,10 +940,23 @@ static bool dequeue_nop(struct trusty_state *s, u32 *args)
 	bool nop_dequeued = false;
 	bool queue_emptied = false;
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_NOP_LOCK_DEQUEUE);
-	spin_lock_irqsave(&s->nop_lock, flags);
+	local_irq_save(flags);
 	tw = this_cpu_ptr(s->nop_works);
 	signaled = tw->signaled;
+	if (list_empty_careful(&s->nop_queue)) {
+		args[0] = 0;
+		args[1] = 0;
+		args[2] = 0;
+		ret = signaled;
+		tw->signaled = false;
+		local_irq_restore(flags);
+		if (ret)
+			trace_trusty_dequeue_nop(signaled, false, false);
+		return ret;
+	}
+
+	trusty_perf_cnt_inc(TRUSTY_CNT_NOP_LOCK_DEQUEUE);
+	spin_lock(&s->nop_lock);
 	if (!list_empty(&s->nop_queue)) {
 		nop = list_first_entry(&s->nop_queue,
 				       struct trusty_nop, node);
@@ -962,7 +975,7 @@ static bool dequeue_nop(struct trusty_state *s, u32 *args)
 		args[1] = 0;
 		args[2] = 0;
 
-		ret = tw->signaled;
+		ret = signaled;
 	}
 	tw->signaled = false;
 	spin_unlock_irqrestore(&s->nop_lock, flags);
