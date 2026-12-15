@@ -312,9 +312,9 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 	long ret = 0;
 	int rc = 0;
 	u32 status = 0;
+	u32 start_stat;
 	u32 timeout_ms;
 	bool trigger_ssr;
-	unsigned long flags;
 	struct bigo_inst *inst;
 
 	inst = container_of(job, struct bigo_inst, job);
@@ -330,17 +330,18 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 	 * Arm frame_done before pushing registers and clear any stale enable or
 	 * IRQ bits in the user register image so HW cannot race ahead.
 	 */
-	spin_lock_irqsave(&core->status_lock, flags);
-	core->stat_with_irq = 0;
-	spin_unlock_irqrestore(&core->status_lock, flags);
+	WRITE_ONCE(core->stat_with_irq, 0);
 	reinit_completion(&core->frame_done);
-	*(u32 *)(job->regs + BIGO_REG_STAT) &=
-		~(BIGO_STAT_ENABLE | BIGO_STAT_IRQMASK);
+	start_stat = (*(u32 *)(job->regs + BIGO_REG_STAT)) &
+		     ~(BIGO_STAT_ENABLE | BIGO_STAT_IRQMASK);
+	*(u32 *)(job->regs + BIGO_REG_STAT) = start_stat;
 	bigo_push_regs(core, job->regs);
-	bigo_core_enable(core);
+	bigo_core_enable(core, start_stat);
 	ret = wait_for_completion_timeout(&core->frame_done,
 					  msecs_to_jiffies(timeout_ms));
 	if (!ret) {
+		unsigned long flags;
+
 		pr_err("timed out waiting for HW for %u ms\n", timeout_ms);
 		pr_err("last rd addr: 0x%x, last_wr_addr: 0x%x\n",
 			bigo_core_readl(core, BIGO_REG_LAST_RD_AXI_ADDR),
@@ -358,8 +359,11 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 		rc = 0;
 	}
 
-	status = bigo_check_status(core);
-	ret = bigo_wait_disabled(core, BIGO_DISABLE_TIMEOUT_MS);
+	status = bigo_check_status(core, rc != 0);
+	if (likely(!rc && !(status & BIGO_STAT_ENABLE)))
+		ret = 0;
+	else
+		ret = bigo_wait_disabled(core, BIGO_DISABLE_TIMEOUT_MS);
 	if (rc || ret || trigger_ssr) {
 		if (trigger_ssr)
 			rc = -EFAULT;
@@ -378,19 +382,30 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 
 inline void bigo_config_frmrate(struct bigo_inst *inst, __u32 frmrate)
 {
+	if (READ_ONCE(inst->fps) == frmrate)
+		return;
+
 	mutex_lock(&inst->core->lock);
-	inst->fps = frmrate;
-	bigo_mark_qos_dirty(inst->core);
+	if (inst->fps != frmrate) {
+		inst->fps = frmrate;
+		bigo_mark_qos_dirty(inst->core);
+	}
 	mutex_unlock(&inst->core->lock);
 }
 
 inline void bigo_config_frmsize(struct bigo_inst *inst,
 				struct bigo_ioc_frmsize *frmsize)
 {
+	if (READ_ONCE(inst->height) == frmsize->height &&
+	    READ_ONCE(inst->width) == frmsize->width)
+		return;
+
 	mutex_lock(&inst->core->lock);
-	inst->height = frmsize->height;
-	inst->width = frmsize->width;
-	bigo_mark_qos_dirty(inst->core);
+	if (inst->height != frmsize->height || inst->width != frmsize->width) {
+		inst->height = frmsize->height;
+		inst->width = frmsize->width;
+		bigo_mark_qos_dirty(inst->core);
+	}
 	mutex_unlock(&inst->core->lock);
 }
 
@@ -408,9 +423,14 @@ inline void bigo_config_priority(struct bigo_inst *inst, __s32 priority)
 
 inline void bigo_config_afbc(struct bigo_inst *inst)
 {
+	if (READ_ONCE(inst->afbc))
+		return;
+
 	mutex_lock(&inst->core->lock);
-	inst->afbc = true;
-	bigo_mark_qos_dirty(inst->core);
+	if (!inst->afbc) {
+		inst->afbc = true;
+		bigo_mark_qos_dirty(inst->core);
+	}
 	mutex_unlock(&inst->core->lock);
 }
 
@@ -714,12 +734,11 @@ static irqreturn_t bigo_isr(int irq, void *arg)
 {
 	struct bigo_core *core = (struct bigo_core *)arg;
 	u32 bigo_stat;
-	unsigned long flags;
 
-	spin_lock_irqsave(&core->status_lock, flags);
+	spin_lock(&core->status_lock);
 	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
 	if (!(bigo_stat & BIGO_STAT_IRQ)) {
-		spin_unlock_irqrestore(&core->status_lock, flags);
+		spin_unlock(&core->status_lock);
 		return IRQ_NONE;
 	}
 
@@ -730,7 +749,7 @@ static irqreturn_t bigo_isr(int irq, void *arg)
 #endif
 	bigo_stat &= ~BIGO_STAT_IRQMASK;
 	bigo_core_writel(core, BIGO_REG_STAT, bigo_stat);
-	spin_unlock_irqrestore(&core->status_lock, flags);
+	spin_unlock(&core->status_lock);
 
 	complete(&core->frame_done);
 	return IRQ_HANDLED;

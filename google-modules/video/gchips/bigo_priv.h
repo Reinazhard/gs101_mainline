@@ -16,6 +16,7 @@
 #include <linux/kref.h>
 #include <linux/platform_device.h>
 #include <linux/wait.h>
+#include <soc/google/bts.h>
 #include <soc/google/exynos_pm_qos.h>
 
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
@@ -66,6 +67,10 @@ struct power_manager {
 	struct list_head opps;
 	struct list_head bw;
 	u32 max_load;
+	struct bts_bw cur_bw;
+	u32 cur_freq;
+	bool cur_mif_active;
+	bool pm_applied;
 };
 
 struct slc_manager {

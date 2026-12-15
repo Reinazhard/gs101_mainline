@@ -179,37 +179,83 @@ static inline void bigo_set_freq(struct bigo_core *core, u32 freq)
 	if (override_freq)
 		freq = override_freq;
 
+	if (core->pm.pm_applied && core->pm.cur_freq == freq)
+		return;
+
 	if (!exynos_pm_qos_request_active(&core->pm.qos_bigo))
 		exynos_pm_qos_add_request(&core->pm.qos_bigo, PM_QOS_BW_THROUGHPUT, freq);
 	else
 		exynos_pm_qos_update_request(&core->pm.qos_bigo, freq);
+
+	core->pm.cur_freq = freq;
 }
 
-static void bigo_scale_freq(struct bigo_core *core)
+static void bigo_update_qos_locked(struct bigo_core *core)
 {
-	u32 load = bigo_get_total_load(core, false);
-	u32 freq = bigo_get_target_freq(core, load);
+	struct bigo_inst *inst;
+	struct bts_bw bw = { 0 };
+	u64 raw_load = 0;
+	u64 bpp_load = 0;
+	u32 clamped_load = 0;
+	u32 freq;
+	bool need_mif;
+	int rc;
 
-	bigo_set_freq(core, freq);
-}
+	if (!list_empty(&core->instances) && core->pm.max_load) {
+		list_for_each_entry(inst, &core->instances, list) {
+			u64 curr_load;
 
-static void bigo_get_bw(struct bigo_core *core, struct bts_bw *bw)
-{
-	u32 load = bigo_get_total_load(core, false);
-
-	if (load) {
-		struct bigo_bw *bandwidth = bigo_get_target_bw(core, load);
-
-		if (!bandwidth)
-			return;
-		bw->read = bandwidth->rd_bw;
-		bw->write = bandwidth->wr_bw;
-		bw->peak = bandwidth->pk_bw;
+			if (inst->idle)
+				continue;
+			curr_load = (u64)inst->width * inst->height * inst->fps / 1024;
+			raw_load += curr_load;
+			bpp_load += curr_load * inst->bpp;
+		}
+		if (raw_load > 0)
+			clamped_load = clamp_t(u64, raw_load, 1, core->pm.max_load);
 	}
-	pr_debug("BW: load: %u, rd: %u, wr: %u, pk: %u", load, bw->read, bw->write, bw->peak);
+
+	if (clamped_load) {
+		struct bigo_bw *bandwidth = bigo_get_target_bw(core, clamped_load);
+
+		if (bandwidth) {
+			bw.read = bandwidth->rd_bw;
+			bw.write = bandwidth->wr_bw;
+			bw.peak = bandwidth->pk_bw;
+		}
+	}
+
+	if (!core->pm.pm_applied ||
+	    memcmp(&core->pm.cur_bw, &bw, sizeof(bw)) != 0) {
+		rc = bts_update_bw(core->pm.bwindex, bw);
+		if (rc)
+			pr_warn("%s: failed to scale bandwidth: %d\n", __func__, rc);
+		else
+			core->pm.cur_bw = bw;
+	}
+
+	need_mif = bpp_load > core->pm.max_load;
+	if (need_mif) {
+		if (!exynos_pm_qos_request_active(&core->pm.qos_req_mif))
+			exynos_pm_qos_add_request(&core->pm.qos_req_mif,
+						  PM_QOS_BUS_THROUGHPUT,
+						  LARGE_LOAD_MIF_FLOOR);
+		else if (!core->pm.cur_mif_active)
+			exynos_pm_qos_update_request(&core->pm.qos_req_mif,
+						     LARGE_LOAD_MIF_FLOOR);
+		core->pm.cur_mif_active = true;
+	} else if (exynos_pm_qos_request_active(&core->pm.qos_req_mif)) {
+		exynos_pm_qos_remove_request(&core->pm.qos_req_mif);
+		core->pm.cur_mif_active = false;
+	}
+
+	freq = bigo_get_target_freq(core, clamped_load);
+	bigo_set_freq(core, freq);
+	core->pm.pm_applied = true;
 }
 #endif
 
+#if IS_ENABLED(CONFIG_SOC_ZUMA)
 static int bigo_scale_bw(struct bigo_core *core)
 {
 	struct bts_bw bw = { 0 };
@@ -217,23 +263,24 @@ static int bigo_scale_bw(struct bigo_core *core)
 	bigo_get_bw(core, &bw);
 	return bts_update_bw(core->pm.bwindex, bw);
 }
+#endif
 
 void bigo_update_qos(struct bigo_core *core)
 {
-	int rc;
-
 	if (!atomic_read(&core->qos_dirty))
 		return;
 
 	mutex_lock(&core->lock);
 	if (atomic_xchg(&core->qos_dirty, 0)) {
-		rc = bigo_scale_bw(core);
+#if IS_ENABLED(CONFIG_SOC_ZUMA)
+		int rc = bigo_scale_bw(core);
+
 		if (rc)
 			pr_warn("%s: failed to scale bandwidth: %d\n", __func__, rc);
-#if !IS_ENABLED(CONFIG_SOC_ZUMA)
-		update_mif_floor(core);
-#endif
 		bigo_scale_freq(core);
+#else
+		bigo_update_qos_locked(core);
+#endif
 	}
 	mutex_unlock(&core->lock);
 }
@@ -244,10 +291,13 @@ void bigo_clocks_off(struct bigo_core *core)
 
 	mutex_lock(&core->lock);
 	bts_update_bw(core->pm.bwindex, bw);
+	core->pm.cur_bw = bw;
 #if !IS_ENABLED(CONFIG_SOC_ZUMA)
 	if (exynos_pm_qos_request_active(&core->pm.qos_req_mif))
 		exynos_pm_qos_remove_request(&core->pm.qos_req_mif);
+	core->pm.cur_mif_active = false;
 #endif
+	core->pm.pm_applied = false;
 	bigo_set_freq(core, bigo_get_target_freq(core, 0));
 	atomic_set(&core->qos_dirty, 1);
 	mutex_unlock(&core->lock);
