@@ -1405,6 +1405,18 @@ void mfc_rm_qos_control(struct mfc_ctx *ctx, enum mfc_qos_control qos_control)
 	struct mfc_core *core;
 	bool update_idle = 0;
 
+	if (qos_control == MFC_QOS_TRIGGER &&
+	    !READ_ONCE(ctx->update_bitrate) &&
+	    !READ_ONCE(ctx->update_framerate) &&
+	    IS_SINGLE_MODE(ctx)) {
+		int core_num = READ_ONCE(ctx->op_core_num[MFC_CORE_MAIN]);
+
+		if (core_num >= 0 && core_num < dev->num_core &&
+		    dev->core[core_num] &&
+		    READ_ONCE(dev->core[core_num]->idle_mode) == MFC_IDLE_MODE_NONE)
+			return;
+	}
+
 	mfc_get_corelock_ctx(ctx);
 
 	core = mfc_get_main_core(dev, ctx);
