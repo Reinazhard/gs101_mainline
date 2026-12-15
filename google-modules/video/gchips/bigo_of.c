@@ -9,47 +9,81 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/list_sort.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <soc/google/bts.h>
 
+#include "bigo_io.h"
 #include "bigo_of.h"
+
+static int bigo_opp_cmp(void *priv, const struct list_head *a,
+			const struct list_head *b)
+{
+	const struct bigo_opp *oa = list_entry(a, struct bigo_opp, list);
+	const struct bigo_opp *ob = list_entry(b, struct bigo_opp, list);
+
+	if (oa->load_pps < ob->load_pps)
+		return -1;
+	if (oa->load_pps > ob->load_pps)
+		return 1;
+	return 0;
+}
+
+static int bigo_bw_cmp(void *priv, const struct list_head *a,
+		       const struct list_head *b)
+{
+	const struct bigo_bw *ba = list_entry(a, struct bigo_bw, list);
+	const struct bigo_bw *bb = list_entry(b, struct bigo_bw, list);
+
+	if (ba->load_pps < bb->load_pps)
+		return -1;
+	if (ba->load_pps > bb->load_pps)
+		return 1;
+	return 0;
+}
 
 static int bigo_of_get_resource(struct bigo_core *core)
 {
 	struct platform_device *pdev = to_platform_device(core->dev);
 	struct resource *res;
+	resource_size_t reg_size;
 	int rc = 0;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "regs");
-	if (IS_ERR_OR_NULL(res)) {
-		rc = PTR_ERR(res);
+	if (!res) {
+		rc = -ENOENT;
 		pr_err("Failed to find bw register base: %d\n", rc);
 		goto err;
 	}
+	reg_size = resource_size(res);
+	if (reg_size < BIGO_REG_LAST_WR_AXI_ADDR + sizeof(u32) ||
+	    reg_size > UINT_MAX || !IS_ALIGNED(reg_size, sizeof(u32))) {
+		rc = -EINVAL;
+		pr_err("Invalid register window size: %pa\n", &reg_size);
+		goto err;
+	}
 	core->base = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR_OR_NULL(core->base)) {
+	if (IS_ERR(core->base)) {
 		rc = PTR_ERR(core->base);
-		if (rc == 0)
-			rc = -EIO;
 		pr_err("Failed to map bw register base: %d\n", rc);
 		core->base = NULL;
 		goto err;
 	}
-	core->regs_size = res->end - res->start + 1;
+	core->regs_size = reg_size;
 	core->paddr = (phys_addr_t)res->start;
 
 #if IS_ENABLED(ENABLE_SLC)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ssmt_pid");
-	if (IS_ERR_OR_NULL(res)) {
-		rc = PTR_ERR(res);
+	if (!res) {
+		rc = -ENOENT;
 		pr_err("Failed to find ssmt register base: %d\n", rc);
 		goto err;
 	}
 	core->slc.ssmt_pid_base = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR_OR_NULL(core->slc.ssmt_pid_base)) {
+	if (IS_ERR(core->slc.ssmt_pid_base)) {
 		pr_warn("Failed to map ssmt register base: %ld\n",
 			PTR_ERR(core->slc.ssmt_pid_base));
 		core->slc.ssmt_pid_base = NULL;
@@ -101,10 +135,10 @@ static int bigo_of_parse_opp_table(struct bigo_core *core)
 
 	struct device_node *opp_np =
 		of_parse_phandle(core->dev->of_node, "vpu-opp-table", 0);
-	if (!opp_np) {
+	if (!opp_np)
 		return -ENOENT;
-		goto err_add_table;
-	}
+
+	core->pm.max_load = 0;
 	for_each_available_child_of_node(opp_np, np) {
 		opp = kmalloc(sizeof(*opp), GFP_KERNEL);
 		if (!opp) {
@@ -116,7 +150,7 @@ static int bigo_of_parse_opp_table(struct bigo_core *core)
 			kfree(opp);
 			goto err_entry;
 		}
-		core->pm.max_load = opp->load_pps;
+		core->pm.max_load = max(core->pm.max_load, opp->load_pps);
 		rc = of_property_read_u32(np, "freq-khz", &opp->freq_khz);
 		if (rc < 0) {
 			kfree(opp);
@@ -126,12 +160,15 @@ static int bigo_of_parse_opp_table(struct bigo_core *core)
 		list_add_tail(&opp->list, &core->pm.opps);
 	}
 	of_node_put(opp_np);
+	if (list_empty(&core->pm.opps))
+		return -EINVAL;
+
+	list_sort(NULL, &core->pm.opps, bigo_opp_cmp);
 	return rc;
 err_entry:
 	of_node_put(np);
 	of_node_put(opp_np);
 	bigo_of_remove_opp_table(core);
-err_add_table:
 	return rc;
 }
 
@@ -143,10 +180,9 @@ static int bigo_of_parse_bw_table(struct bigo_core *core)
 
 	struct device_node *bw_np =
 		of_parse_phandle(core->dev->of_node, "vpu-bw-table", 0);
-	if (!bw_np) {
+	if (!bw_np)
 		return -ENOENT;
-		goto err_add_table;
-	}
+
 	for_each_available_child_of_node(bw_np, np) {
 		bw = kmalloc(sizeof(*bw), GFP_KERNEL);
 		if (!bw) {
@@ -196,12 +232,15 @@ static int bigo_of_parse_bw_table(struct bigo_core *core)
 		list_add_tail(&bw->list, &core->pm.bw);
 	}
 	of_node_put(bw_np);
+	if (list_empty(&core->pm.bw))
+		return -EINVAL;
+
+	list_sort(NULL, &core->pm.bw, bigo_bw_cmp);
 	return rc;
 err_entry:
 	of_node_put(np);
 	of_node_put(bw_np);
 	bigo_of_remove_bw_table(core);
-err_add_table:
 	return rc;
 }
 
