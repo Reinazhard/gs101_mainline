@@ -1056,8 +1056,6 @@ static struct video_device *__mfc_video_device_register(struct mfc_dev *dev,
 			| V4L2_CAP_VIDEO_OUTPUT_MPLANE
 			| V4L2_CAP_STREAMING;
 
-	snprintf(vfd->name, sizeof(vfd->name), "%s", vfd->name);
-
 	ret = video_register_device(vfd, VFL_TYPE_VIDEO, node_num);
 	if (ret) {
 		v4l2_err(&dev->v4l2_dev, "Failed to register video device /dev/video%d\n", node_num);
