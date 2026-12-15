@@ -1510,10 +1510,25 @@ int mfc_rm_query_state(struct mfc_ctx *ctx, enum mfc_inst_state_query query,
 	enum mfc_inst_state sub_state = MFCINST_FREE;
 	int main_condition = 0, sub_condition = 0;
 	int ret = 0;
+	bool locked = false;
 	u64 perf_ts = mfc_perf_ts();
+
+	if (dev->num_core == 1 && READ_ONCE(ctx->op_mode) == MFC_OP_SINGLE) {
+		int core_num = READ_ONCE(ctx->op_core_num[MFC_CORE_MAIN]);
+
+		if (core_num >= 0 && core_num < dev->num_core) {
+			core = dev->core[core_num];
+			core_ctx = core ? READ_ONCE(core->core_ctx[ctx->num]) : NULL;
+			if (core_ctx) {
+				main_state = READ_ONCE(core_ctx->state);
+				goto eval_state;
+			}
+		}
+	}
 
 	mfc_perf_cnt_inc(MFC_CNT_CORELOCK_QSTATE);
 	mfc_get_corelock_ctx(ctx);
+	locked = true;
 
 	core = mfc_get_main_core(dev, ctx);
 	if (!core) {
@@ -1539,6 +1554,7 @@ int mfc_rm_query_state(struct mfc_ctx *ctx, enum mfc_inst_state_query query,
 		sub_state = core_ctx->state;
 	}
 
+eval_state:
 	switch (query) {
 	case EQUAL:
 		if (main_state == state)
@@ -1596,7 +1612,8 @@ int mfc_rm_query_state(struct mfc_ctx *ctx, enum mfc_inst_state_query query,
 	}
 
 err_query_state:
-	mfc_release_corelock_ctx(ctx);
+	if (locked)
+		mfc_release_corelock_ctx(ctx);
 	mfc_perf_lat_add(MFC_LAT_RM_QSTATE, perf_ts);
 
 	return ret;
