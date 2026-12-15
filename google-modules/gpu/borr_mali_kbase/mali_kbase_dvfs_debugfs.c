@@ -36,17 +36,30 @@
 static int kbasep_dvfs_utilization_debugfs_show(struct seq_file *file, void *data)
 {
 	struct kbase_device *kbdev = file->private;
+	unsigned long flags;
+	u64 busy_time;
+	u64 idle_time;
+#if MALI_USE_CSF
+	u64 protm_time;
+#endif
 
 	CSTD_UNUSED(data);
+
+	spin_lock_irqsave(&kbdev->pm.backend.metrics.lock, flags);
+	busy_time = kbdev->pm.backend.metrics.values.time_busy;
+	idle_time = kbdev->pm.backend.metrics.values.time_idle;
+#if MALI_USE_CSF
+	protm_time = kbdev->pm.backend.metrics.values.time_in_protm;
+#endif
+	spin_unlock_irqrestore(&kbdev->pm.backend.metrics.lock, flags);
+
 #if MALI_USE_CSF
 	seq_printf(file, "busy_time: %llu idle_time: %llu protm_time: %llu\n",
-		   (unsigned long long)kbdev->pm.backend.metrics.values.time_busy,
-		   (unsigned long long)kbdev->pm.backend.metrics.values.time_idle,
-		   (unsigned long long)kbdev->pm.backend.metrics.values.time_in_protm);
+		   (unsigned long long)busy_time, (unsigned long long)idle_time,
+		   (unsigned long long)protm_time);
 #else
 	seq_printf(file, "busy_time: %llu idle_time: %llu\n",
-		   (unsigned long long)kbdev->pm.backend.metrics.values.time_busy,
-		   (unsigned long long)kbdev->pm.backend.metrics.values.time_idle);
+		   (unsigned long long)busy_time, (unsigned long long)idle_time);
 #endif
 
 	return 0;

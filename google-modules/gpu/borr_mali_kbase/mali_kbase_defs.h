@@ -1300,7 +1300,7 @@ struct kbase_device {
 	struct dentry *debugfs_instr_directory;
 
 #ifdef CONFIG_MALI_DEBUG
-	u64 debugfs_as_read_bitmap;
+	unsigned long debugfs_as_read_bitmap;
 #endif /* CONFIG_MALI_DEBUG */
 
 #if !MALI_USE_CSF

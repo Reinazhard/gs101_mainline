@@ -57,11 +57,16 @@ static void debug_zone_mem_allocs_show(struct kbase_reg_zone *zone, struct seq_f
 	seq_printf(sfile, MEM_ALLOCS_HEADER);
 	for (p = rb_first(rbtree); p; p = rb_next(p)) {
 		reg = rb_entry(p, struct kbase_va_region, rblink);
-		if (!(reg->flags & KBASE_REG_FREE)) {
+		if (!(reg->flags & KBASE_REG_FREE) && reg->gpu_alloc) {
+			const char *type_name =
+				reg->gpu_alloc->type < ARRAY_SIZE(type_names) ?
+					      type_names[reg->gpu_alloc->type] :
+					      "Unknown";
+
 			seq_printf(sfile, "%16llx, %16zx, %16zx, %8lx, %s\n",
 				   reg->start_pfn << PAGE_SHIFT, reg->nr_pages << PAGE_SHIFT,
 				   kbase_reg_current_backed_size(reg) << PAGE_SHIFT, reg->flags,
-				   type_names[reg->gpu_alloc->type]);
+				   type_name);
 		}
 	}
 }
