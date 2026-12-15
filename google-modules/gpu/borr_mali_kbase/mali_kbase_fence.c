@@ -21,11 +21,30 @@
 
 #include <linux/atomic.h>
 #include <linux/list.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <mali_kbase_fence.h>
 #include <mali_kbase.h>
 
 #include <linux/version_compat_defs.h>
+
+static struct kmem_cache *kbase_fence_cache;
+
+int __init kbase_fence_cache_init(void)
+{
+	kbase_fence_cache = kmem_cache_create("kbase_dma_fence",
+					      sizeof(struct dma_fence), 0,
+					      SLAB_HWCACHE_ALIGN, NULL);
+	return kbase_fence_cache ? 0 : -ENOMEM;
+}
+
+void kbase_fence_cache_exit(void)
+{
+	rcu_barrier();
+	kmem_cache_destroy(kbase_fence_cache);
+	kbase_fence_cache = NULL;
+}
 
 struct dma_fence *kbase_fence_out_new(struct kbase_jd_atom *katom)
 {
@@ -33,7 +52,7 @@ struct dma_fence *kbase_fence_out_new(struct kbase_jd_atom *katom)
 
 	WARN_ON(katom->dma_fence.fence);
 
-	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+	fence = kmem_cache_zalloc(kbase_fence_cache, GFP_KERNEL);
 	if (!fence)
 		return NULL;
 

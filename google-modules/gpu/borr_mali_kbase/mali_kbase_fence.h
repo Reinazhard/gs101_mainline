@@ -107,6 +107,8 @@ extern const struct dma_fence_ops kbase_fence_ops;
  * Return: A new fence object on success, NULL on failure.
  */
 struct dma_fence *kbase_fence_out_new(struct kbase_jd_atom *katom);
+int kbase_fence_cache_init(void);
+void kbase_fence_cache_exit(void);
 
 #if IS_ENABLED(CONFIG_SYNC_FILE)
 /**

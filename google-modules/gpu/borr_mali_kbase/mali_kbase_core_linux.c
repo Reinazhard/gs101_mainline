@@ -67,6 +67,7 @@
 #endif
 
 #include "mali_kbase_cs_experimental.h"
+#include <mali_kbase_fence.h>
 
 #ifdef CONFIG_MALI_CINSTR_GWT
 #include "mali_kbase_gwt.h"
@@ -6484,18 +6485,25 @@ static int __init kbase_driver_init(void)
 	mutex_init(&kbase_probe_mutex);
 #endif
 
-#ifndef CONFIG_OF
-	ret = kbase_platform_register();
+	ret = kbase_fence_cache_init();
 	if (ret)
 		return ret;
-#endif
-	ret = platform_driver_register(&kbase_platform_driver);
+
 #ifndef CONFIG_OF
+	ret = kbase_platform_register();
 	if (ret) {
-		kbase_platform_unregister();
+		kbase_fence_cache_exit();
 		return ret;
 	}
 #endif
+	ret = platform_driver_register(&kbase_platform_driver);
+	if (ret) {
+#ifndef CONFIG_OF
+		kbase_platform_unregister();
+#endif
+		kbase_fence_cache_exit();
+		return ret;
+	}
 
 	return ret;
 }
@@ -6506,6 +6514,7 @@ static void __exit kbase_driver_exit(void)
 #ifndef CONFIG_OF
 	kbase_platform_unregister();
 #endif
+	kbase_fence_cache_exit();
 }
 
 module_init(kbase_driver_init);
