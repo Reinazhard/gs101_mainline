@@ -164,8 +164,12 @@ static bool is_valid_hardlockup_magic(int val)
 
 static void vh_bug_on_wdt_fiq_pending(void *data, int state, struct cpuidle_device *dev)
 {
-	int cpu = raw_smp_processor_id();
+	int cpu;
 
+	if (state <= 0)
+		return;
+
+	cpu = raw_smp_processor_id();
 	if (get_pending_fiq_cpu_id() == cpu ||
 			is_valid_hardlockup_magic(dbg_snapshot_get_hardlockup_magic(cpu)))
 		hardlockup_debug_bug_func();
