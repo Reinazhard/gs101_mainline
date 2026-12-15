@@ -1493,8 +1493,8 @@ struct mfc_core {
 	struct mfc_debug *logging_data;
 	int last_cmd;
 	int last_int;
-	struct timespec64 last_cmd_time;
-	struct timespec64 last_int_time;
+	ktime_t last_cmd_time;
+	ktime_t last_int_time;
 	/* debug info dump */
 	struct dump_info dbg_info;
 	struct platform_device *sscd_dev;

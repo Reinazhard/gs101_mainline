@@ -326,13 +326,18 @@ static void __mfc_save_logging_sfr(struct mfc_core *core)
 	}
 
 	/* last information */
-	core->logging_data->curr_ctx = curr_ctx;
-	core->logging_data->last_cmd = core->last_cmd;
-	core->logging_data->last_cmd_sec = (u32)(core->last_cmd_time.tv_sec);
-	core->logging_data->last_cmd_nsec = (u32)(core->last_cmd_time.tv_nsec);
-	core->logging_data->last_int = core->last_int;
-	core->logging_data->last_int_sec = (u32)(core->last_int_time.tv_sec);
-	core->logging_data->last_int_nsec = (u32)(core->last_int_time.tv_nsec);
+	{
+		struct timespec64 cmd_ts = ktime_to_timespec64(core->last_cmd_time);
+		struct timespec64 int_ts = ktime_to_timespec64(core->last_int_time);
+
+		core->logging_data->curr_ctx = curr_ctx;
+		core->logging_data->last_cmd = core->last_cmd;
+		core->logging_data->last_cmd_sec = (u32)cmd_ts.tv_sec;
+		core->logging_data->last_cmd_nsec = (u32)cmd_ts.tv_nsec;
+		core->logging_data->last_int = core->last_int;
+		core->logging_data->last_int_sec = (u32)int_ts.tv_sec;
+		core->logging_data->last_int_nsec = (u32)int_ts.tv_nsec;
+	}
 	core->logging_data->hwlock_dev = core->hwlock.dev;
 	core->logging_data->hwlock_ctx = (u32)(core->hwlock.bits);
 	core->logging_data->num_inst = core->num_inst;
