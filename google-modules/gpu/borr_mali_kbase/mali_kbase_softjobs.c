@@ -1568,6 +1568,29 @@ int kbase_process_soft_job(struct kbase_jd_atom *katom)
 	return ret;
 }
 
+static void kbasep_dump_cpu_gpu_time_cancel_job(struct kbase_jd_atom *katom)
+{
+	struct kbase_device *kbdev = katom->kctx->kbdev;
+	struct kbasep_js_device_data *js_devdata = &kbdev->js_data;
+
+	mutex_lock(&js_devdata->runpool_mutex);
+	if (list_empty(&katom->dep_item[1])) {
+		/* Already popped by kbase_resume_suspended_soft_jobs(). */
+		mutex_unlock(&js_devdata->runpool_mutex);
+		return;
+	}
+	list_del_init(&katom->dep_item[1]);
+	mutex_unlock(&js_devdata->runpool_mutex);
+
+	kbasep_remove_waiting_soft_job(katom);
+#ifdef CONFIG_MALI_ARBITER_SUPPORT
+	atomic_dec(&kbdev->pm.gpu_users_waiting);
+#endif /* CONFIG_MALI_ARBITER_SUPPORT */
+	katom->event_code = BASE_JD_EVENT_JOB_CANCELLED;
+	if (kbase_jd_done_nolock(katom, true))
+		kbase_js_sched_all(kbdev);
+}
+
 void kbase_cancel_soft_job(struct kbase_jd_atom *katom)
 {
 	switch (katom->core_req & BASE_JD_REQ_SOFT_JOB_TYPE) {
@@ -1578,6 +1601,9 @@ void kbase_cancel_soft_job(struct kbase_jd_atom *katom)
 #endif
 	case BASE_JD_REQ_SOFT_EVENT_WAIT:
 		kbasep_soft_event_cancel_job(katom);
+		break;
+	case BASE_JD_REQ_SOFT_DUMP_CPU_GPU_TIME:
+		kbasep_dump_cpu_gpu_time_cancel_job(katom);
 		break;
 	default:
 		/* This soft-job doesn't support cancellation! */
@@ -1693,36 +1719,50 @@ void kbase_finish_soft_job(struct kbase_jd_atom *katom)
 
 void kbase_resume_suspended_soft_jobs(struct kbase_device *kbdev)
 {
-	LIST_HEAD(local_suspended_soft_jobs);
-	struct kbase_jd_atom *tmp_iter;
-	struct kbase_jd_atom *katom_iter;
 	struct kbasep_js_device_data *js_devdata;
+	struct list_head *pos;
+	size_t pending = 0;
 	bool resched = false;
 
 	KBASE_DEBUG_ASSERT(kbdev);
 
 	js_devdata = &kbdev->js_data;
 
-	/* Move out the entire list */
+	/*
+	 * Bound iterations to current entries so re-suspended atoms do not
+	 * loop forever, while keeping list manipulation under runpool_mutex.
+	 */
 	mutex_lock(&js_devdata->runpool_mutex);
-	list_splice_init(&js_devdata->suspended_soft_jobs_list, &local_suspended_soft_jobs);
+	list_for_each(pos, &js_devdata->suspended_soft_jobs_list)
+		pending++;
 	mutex_unlock(&js_devdata->runpool_mutex);
 
-	/*
-	 * Each atom must be detached from the list and ran separately -
-	 * it could be re-added to the old list, but this is unlikely
-	 */
-	list_for_each_entry_safe(katom_iter, tmp_iter, &local_suspended_soft_jobs, dep_item[1]) {
-		struct kbase_context *kctx = katom_iter->kctx;
+	while (pending--) {
+		struct kbase_jd_atom *katom_iter;
+		struct kbase_context *kctx;
 
+		mutex_lock(&js_devdata->runpool_mutex);
+		katom_iter = list_first_entry_or_null(
+			&js_devdata->suspended_soft_jobs_list,
+			struct kbase_jd_atom, dep_item[1]);
+		if (!katom_iter) {
+			mutex_unlock(&js_devdata->runpool_mutex);
+			break;
+		}
+		list_del_init(&katom_iter->dep_item[1]);
+		mutex_unlock(&js_devdata->runpool_mutex);
+
+		kctx = katom_iter->kctx;
 		rt_mutex_lock(&kctx->jctx.lock);
-
-		/* Remove from the global list */
-		list_del(&katom_iter->dep_item[1]);
-		/* Remove from the context's list of waiting soft jobs */
 		kbasep_remove_waiting_soft_job(katom_iter);
 
-		if (kbase_process_soft_job(katom_iter) == 0) {
+		if (kbase_ctx_flag(kctx, KCTX_DYING)) {
+			katom_iter->event_code = BASE_JD_EVENT_JOB_CANCELLED;
+			resched |= kbase_jd_done_nolock(katom_iter, true);
+#ifdef CONFIG_MALI_ARBITER_SUPPORT
+			atomic_dec(&kbdev->pm.gpu_users_waiting);
+#endif /* CONFIG_MALI_ARBITER_SUPPORT */
+		} else if (kbase_process_soft_job(katom_iter) == 0) {
 			kbase_finish_soft_job(katom_iter);
 			resched |= kbase_jd_done_nolock(katom_iter, true);
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
