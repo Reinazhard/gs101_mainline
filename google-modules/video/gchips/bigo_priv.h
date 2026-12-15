@@ -90,9 +90,9 @@ struct bigo_job {
 	void *regs;
 	size_t regs_size;
 	int status;
-	/* sequence number assigned by the submitting BIGO_IOCX_PROCESS */
-	u32 seq;
 	u8 prio;
+	bool hw_granted;
+	bool aborted;
 #if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
 	u64 submit_ns;
 	u64 done_ns;
@@ -133,24 +133,15 @@ struct bigo_core {
 	phys_addr_t paddr;
 	struct bigo_debugfs debugfs;
 	spinlock_t status_lock;
-	struct task_struct *worker_thread;
 	bool powered_on;
 	bool removing;
+	bool hw_busy;
+	unsigned long last_job_jiffies;
+	struct delayed_work idle_work;
+	wait_queue_head_t hw_idle_wq;
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 	bool itmon_registered;
 #endif
-	/*
-	 * Set while worker_thread is being stopped: the pointer stays valid
-	 * until kthread_stop() returns, so bigo_open() must consult this flag
-	 * rather than the pointer alone.
-	 */
-	bool worker_stopping;
-	/*
-	 * Signalled when worker_stopping is cleared.  bigo_remove() waits on
-	 * it so that it cannot free core underneath an in-flight stop.
-	 */
-	wait_queue_head_t worker_stop_wq;
-	wait_queue_head_t worker;
 	struct bigo_prio_array prioq;
 	atomic_t qos_dirty;
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
@@ -171,14 +162,9 @@ struct bigo_inst {
 	u32 fps;
 	u32 is_secure;
 	int priority;
-	/* BIGO_IOCX_PROCESS handshake. job_seq is bumped by the submitting
-	 * ioctl and job_done_seq is set by the worker to the sequence of the
-	 * job it finished, so the two are equal when nothing is outstanding.
-	 */
+	/* Serialize BIGO_IOCX_PROCESS per instance and wait on prioq handoff */
 	struct mutex job_lock;
 	wait_queue_head_t job_wait;
-	u32 job_seq;
-	u32 job_done_seq;
 	struct bigo_job job;
 	/* bytes per pixel */
 	u32 bpp;

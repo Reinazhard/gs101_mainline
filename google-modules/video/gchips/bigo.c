@@ -17,10 +17,9 @@
 #include <linux/uaccess.h>
 #include <linux/platform_data/sscoredump.h>
 #include <linux/soc/samsung/exynos-smc.h>
-#include <linux/kthread.h>
 #include <linux/arm-smccc.h>
 #include <linux/compat.h>
-#include <uapi/linux/sched/types.h>
+#include <linux/workqueue.h>
 
 #include "bigo_io.h"
 #include "bigo_iommu.h"
@@ -57,7 +56,7 @@ enum misc_command {
      BIGO_CONFIG_AFBC,
 };
 
-static int bigo_worker_thread(void *data);
+static void bigo_idle_work_fn(struct work_struct *work);
 
 static struct sscd_platform_data bigo_sscd_platdata;
 
@@ -92,25 +91,9 @@ static inline int on_first_instance_open(struct bigo_core *core)
 {
 	int rc;
 
-	core->worker_thread = kthread_run(bigo_worker_thread, (void*)core,
-					"bigo_worker_thread");
-	if (IS_ERR(core->worker_thread)) {
-		rc = PTR_ERR(core->worker_thread);
-		core->worker_thread = NULL;
-		pr_err("failed to create worker thread rc = %d\n", rc);
-		goto exit;
-	}
-
-	sched_set_fifo_low(core->worker_thread);
-
 	rc = bigo_pt_client_enable(core);
 	if (rc) {
 		pr_info("failed to enable SLC");
-		/*
-		 * Leave core->worker_thread set; bigo_open() stops it after
-		 * dropping core->lock, since stopping it here would deadlock
-		 * against mark_instances_idle().
-		 */
 		goto exit;
 	}
 #if IS_ENABLED(CONFIG_PM)
@@ -155,7 +138,6 @@ static int bigo_open(struct inode *inode, struct file *file)
 	int rc = 0;
 	struct bigo_core *core = container_of(inode->i_cdev, struct bigo_core, cdev);
 	struct bigo_inst *inst;
-	struct task_struct *worker_to_stop = NULL;
 
 	inst = kzalloc(sizeof(*inst), GFP_KERNEL);
 	if (!inst) {
@@ -197,37 +179,10 @@ static int bigo_open(struct inode *inode, struct file *file)
 		goto err_inst_open;
 	}
 	if (list_empty(&core->instances)) {
-		if (core->worker_stopping) {
-			/*
-			 * The previous worker is still exiting; do not start a
-			 * second thread driving the same hardware.
-			 */
-			rc = -EAGAIN;
-			pr_info("worker thread still stopping, retry open\n");
-			mutex_unlock(&core->lock);
-			goto err_inst_open;
-		}
 		rc = on_first_instance_open(core);
 		if (rc) {
-			/*
-			 * on_first_instance_open() cannot stop the worker under
-			 * core->lock.  worker_stopping covers the gap until the
-			 * stop returns, so a concurrent bigo_open() does not start
-			 * a second worker.
-			 */
-			worker_to_stop = core->worker_thread;
-			core->worker_thread = NULL;
-			if (worker_to_stop)
-				core->worker_stopping = true;
 			pr_err("failed to setup first instance");
 			mutex_unlock(&core->lock);
-			if (worker_to_stop) {
-				kthread_stop(worker_to_stop);
-				mutex_lock(&core->lock);
-				core->worker_stopping = false;
-				wake_up_all(&core->worker_stop_wq);
-				mutex_unlock(&core->lock);
-			}
 			goto err_inst_open;
 		}
 	}
@@ -268,39 +223,23 @@ static int bigo_release(struct inode *inode, struct file *file)
 {
 	struct bigo_inst *inst = file->private_data;
 	struct bigo_core *core;
-	struct task_struct *worker_to_stop = NULL;
+	bool last_inst;
 
 	if (!inst || !inst->core)
 		return -EINVAL;
 	core = inst->core;
 
 	mutex_lock(&core->lock);
-	if (clear_job_from_prioq(core, inst))
-		kref_put(&inst->refcount, bigo_close);
+	clear_job_from_prioq(core, inst);
 	list_del(&inst->list);
-	if (list_empty(&core->instances)) {
-		if (core->worker_thread) {
-			/*
-			 * Mark worker_stopping and keep worker_thread valid until
-			 * the stop returns; the stop itself must run after the lock
-			 * is dropped, or it deadlocks against mark_instances_idle().
-			 */
-			worker_to_stop = core->worker_thread;
-			core->worker_stopping = true;
-		} else if (!core->worker_stopping) {
-			on_last_inst_close(core);
-		}
-	}
+	last_inst = list_empty(&core->instances);
 	mutex_unlock(&core->lock);
 
-	if (worker_to_stop) {
-		kthread_stop(worker_to_stop);
+	if (last_inst) {
+		cancel_delayed_work_sync(&core->idle_work);
 		mutex_lock(&core->lock);
 		if (list_empty(&core->instances))
 			on_last_inst_close(core);
-		core->worker_thread = NULL;
-		core->worker_stopping = false;
-		wake_up_all(&core->worker_stop_wq);
 		mutex_unlock(&core->lock);
 	}
 
@@ -478,33 +417,18 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	struct bigo_ioc_regs desc;
 	struct bigo_job *job = &inst->job;
 	bool dec_usage = true;
-	long ret;
+	bool is_secure;
 	u32 hbd;
 	u32 bpp;
 	int rc = 0;
 	u64 perf_ts = bigo_perf_ts();
+	u64 hw_ts;
 
 	/*
-	 * inst->job and inst->job.regs are a single per-instance slot shared
-	 * with the worker, so only one request may be in flight at a time.
+	 * inst->job and inst->job.regs are a single per-instance slot, so
+	 * only one request per instance may be in flight at a time.
 	 */
 	mutex_lock(&inst->job_lock);
-
-	/*
-	 * A request that timed out earlier may have left the worker still
-	 * running this slot. Its completion has to arrive before the slot can
-	 * be written again.
-	 */
-	if (smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
-	    != inst->job_seq &&
-	    !wait_event_timeout(inst->job_wait,
-				smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
-				== inst->job_seq,
-				msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16))) {
-		pr_err("previous job is still running\n");
-		rc = -EBUSY;
-		goto process_out;
-	}
 
 	if (copy_regs_from_user(core, &desc, user_desc, job)) {
 		pr_err("Failed to copy regs from user\n");
@@ -525,49 +449,67 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 		bigo_mark_qos_dirty(core);
 		mutex_unlock(&core->lock);
 	}
-	/*
-	 * The worker reports completion by sequence number, so a completion
-	 * left behind by an earlier job cannot satisfy this request's wait.
-	 */
-	job->seq = ++inst->job_seq;
+
 #if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
 	job->submit_ns = bigo_perf_ts();
 #endif
 
-	bigo_perf_cnt_inc(BIGO_CNT_KREF_OP);
-	kref_get(&inst->refcount);
-	if (enqueue_prioq(core, inst)) {
-		pr_err("Failed enqueue frame\n");
-		kref_put(&inst->refcount, bigo_close);
-		/* Order any slot updates before publishing job_done_seq */
-		smp_store_release(&inst->job_done_seq, job->seq);
-		rc = -EFAULT;
+	rc = bigo_acquire_hw(core, inst);
+	if (unlikely(rc)) {
+		pr_err("Failed to acquire HW: %d\n", rc);
 		goto process_out;
 	}
 
-	ret = wait_event_timeout(inst->job_wait,
-				 smp_load_acquire(&inst->job_done_seq) /* pairs w/ store_release */
-				 == job->seq,
-				 msecs_to_jiffies(JOB_COMPLETE_TIMEOUT_MS * 16));
-	if (!ret) {
-		pr_err("timed out waiting for HW: %d\n", rc);
-		if (clear_job_from_prioq(core, inst)) {
-			/*
-			 * The worker never took the job, so it will never
-			 * report it; account for it here.
-			 */
-			smp_store_release(&inst->job_done_seq, job->seq); /* pairs w/ load_acquire */
-			kref_put(&inst->refcount, bigo_close);
+	is_secure = READ_ONCE(inst->is_secure);
+	if (READ_ONCE(inst->idle)) {
+		mutex_lock(&core->lock);
+		if (inst->idle) {
+			inst->idle = false;
+			bigo_mark_qos_dirty(core);
 		}
-		rc = -ETIMEDOUT;
-		goto process_out;
+		mutex_unlock(&core->lock);
 	}
 
-	rc = job->status;
+	bigo_update_qos(core);
+	if (is_secure) {
+		bigo_ssmt_invalidate(core);
+		rc = exynos_smc(SMC_PROTECTION_SET, 0, BIGO_SMC_ID,
+				SMC_PROTECTION_ENABLE);
+		if (rc) {
+			pr_err("failed to enable SMC_PROTECTION_SET: %d\n", rc);
+			goto release_hw;
+		}
+	}
+
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	if (job->submit_ns)
+		bigo_perf_lat_add(BIGO_LAT_DISPATCH, job->submit_ns);
+#endif
+	hw_ts = bigo_perf_ts();
+	rc = bigo_run_job(core, job);
+	bigo_perf_lat_add(BIGO_LAT_HW_RUN, hw_ts);
+
+	if (is_secure) {
+		int smc_rc;
+
+		bigo_ssmt_invalidate(core);
+		smc_rc = exynos_smc(SMC_PROTECTION_SET, 0, BIGO_SMC_ID,
+				    SMC_PROTECTION_DISABLE);
+		if (smc_rc)
+			pr_err("failed to disable SMC_PROTECTION_SET: %d\n",
+			       smc_rc);
+	}
+
+release_hw:
+#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
+	job->done_ns = bigo_perf_ts();
+#endif
+	bigo_release_hw(core);
 #if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
 	if (job->done_ns)
 		bigo_perf_lat_add(BIGO_LAT_RETURN, job->done_ns);
 #endif
+
 	if (copy_regs_to_user(&desc, job)) {
 		pr_err("Failed to copy regs to user\n");
 		rc = -EFAULT;
@@ -842,91 +784,25 @@ static inline void mark_instances_idle(struct bigo_core *core)
 	mutex_unlock(&core->lock);
 }
 
-static int bigo_worker_thread(void *data)
+static void bigo_idle_work_fn(struct work_struct *work)
 {
-	struct bigo_core *core = (struct bigo_core *)data;
-	struct bigo_inst *inst;
-	struct bigo_job *job = NULL;
-	bool should_stop;
-	int rc;
+	struct bigo_core *core =
+		container_of(to_delayed_work(work), struct bigo_core, idle_work);
+	unsigned long idle_jiffies = msecs_to_jiffies(BIGO_IDLE_TIMEOUT_MS);
+	unsigned long elapsed;
 
-	if (!core)
-		return -ENOMEM;
+	if (READ_ONCE(core->hw_busy) || READ_ONCE(core->removing))
+		return;
 
-	while(1) {
-		rc = wait_event_timeout(core->worker,
-			dequeue_prioq(core, &job, &should_stop),
-			msecs_to_jiffies(BIGO_IDLE_TIMEOUT_MS));
-		if (!rc && !should_stop) {
-			/* Mark all instances as IDLE since none of these
-			 * instances queued a job for BIGO_IDLE_TIMEOUT_MS
-			 */
-			mark_instances_idle(core);
-			bigo_clocks_off(core);
-			pr_debug("bigocean entered idle state\n");
-			wait_event(core->worker,
-				dequeue_prioq(core, &job, &should_stop));
-			pr_debug("bigocean resumed to work\n");
-		}
-		if (should_stop) {
-			pr_debug("worker thread received stop signal, exit\n");
-			return 0;
-		}
-		if (!job)
-			continue;
-
-		inst = container_of(job, struct bigo_inst, job);
-		bool is_secure = READ_ONCE(inst->is_secure);
-
-		if (READ_ONCE(inst->idle)) {
-			mutex_lock(&core->lock);
-			if (inst->idle) {
-				inst->idle = false;
-				bigo_mark_qos_dirty(core);
-			}
-			mutex_unlock(&core->lock);
-		}
-
-		bigo_update_qos(core);
-		if (is_secure) {
-			bigo_ssmt_invalidate(core);
-			rc = exynos_smc(SMC_PROTECTION_SET, 0, BIGO_SMC_ID,
-					SMC_PROTECTION_ENABLE);
-			if (rc) {
-				pr_err("failed to enable SMC_PROTECTION_SET: %d\n", rc);
-				goto done;
-			}
-		}
-
-		u64 hw_ts;
-
-#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
-		if (job->submit_ns)
-			bigo_perf_lat_add(BIGO_LAT_DISPATCH, job->submit_ns);
-#endif
-		hw_ts = bigo_perf_ts();
-		rc = bigo_run_job(core, job);
-		bigo_perf_lat_add(BIGO_LAT_HW_RUN, hw_ts);
-
-		if (is_secure) {
-			bigo_ssmt_invalidate(core);
-			if (exynos_smc(SMC_PROTECTION_SET, 0, BIGO_SMC_ID,
-					SMC_PROTECTION_DISABLE))
-				pr_err("failed to disable SMC_PROTECTION_SET: %d\n", rc);
-		}
-
-	done:
-		job->status = rc;
-#if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
-		job->done_ns = bigo_perf_ts();
-#endif
-		/* Order job->status and job->regs stores before job_done_seq */
-		smp_store_release(&inst->job_done_seq, job->seq);
-		wake_up(&inst->job_wait);
-		bigo_perf_cnt_inc(BIGO_CNT_KREF_OP);
-		kref_put(&inst->refcount, bigo_close);
+	elapsed = jiffies - READ_ONCE(core->last_job_jiffies);
+	if (elapsed < idle_jiffies) {
+		schedule_delayed_work(&core->idle_work, idle_jiffies - elapsed);
+		return;
 	}
-	return 0;
+
+	mark_instances_idle(core);
+	bigo_clocks_off(core);
+	pr_debug("bigocean entered idle state\n");
 }
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 static int bigo_itmon_notifier(struct notifier_block *nb, unsigned long action,
@@ -981,8 +857,8 @@ static int bigo_probe(struct platform_device *pdev)
 		INIT_LIST_HEAD(&core->prioq.queue[i]);
 	spin_lock_init(&core->status_lock);
 	init_completion(&core->frame_done);
-	init_waitqueue_head(&core->worker);
-	init_waitqueue_head(&core->worker_stop_wq);
+	init_waitqueue_head(&core->hw_idle_wq);
+	INIT_DELAYED_WORK(&core->idle_work, bigo_idle_work_fn);
 	core->dev = get_device(&pdev->dev);
 	platform_set_drvdata(pdev, core);
 
@@ -1064,13 +940,7 @@ err_dt_parse:
 static void bigo_remove(struct platform_device *pdev)
 {
 	struct bigo_core *core = (struct bigo_core *)platform_get_drvdata(pdev);
-	struct task_struct *worker_to_stop = NULL;
 
-	/*
-	 * Unpublish first: bigo_open() starts a worker when the instance list
-	 * is empty, and a worker created after the stop below would outlive
-	 * the active driver lifetime.
-	 */
 	deinit_chardev(core);
 #if IS_ENABLED(CONFIG_GCHIPS_PERF_STAT)
 	device_remove_file(&pdev->dev, &bigo_dev_attr_perf_stat);
@@ -1081,30 +951,12 @@ static void bigo_remove(struct platform_device *pdev)
 		itmon_notifier_chain_unregister(&core->itmon_nb);
 #endif
 
-	/*
-	 * worker_thread is kept set while a stop is in flight, and
-	 * kthread_stop() is not idempotent, so wait for that stop before
-	 * touching the pointer.
-	 */
 	mutex_lock(&core->lock);
-	WRITE_ONCE(core->removing, true);
-	while (READ_ONCE(core->worker_stopping)) {
-		mutex_unlock(&core->lock);
-		wait_event(core->worker_stop_wq,
-			   !READ_ONCE(core->worker_stopping));
-		mutex_lock(&core->lock);
-	}
-	worker_to_stop = core->worker_thread;
-	core->worker_thread = NULL;
-	/*
-	 * Keep the spawn path shut: an open already past the cdev lookup can
-	 * still reach on_first_instance_open() after deinit_chardev().
-	 */
-	core->worker_stopping = true;
+	bigo_abort_prioq(core);
 	mutex_unlock(&core->lock);
 
-	if (worker_to_stop)
-		kthread_stop(worker_to_stop);
+	cancel_delayed_work_sync(&core->idle_work);
+	wait_event(core->hw_idle_wq, !READ_ONCE(core->hw_busy));
 
 	mutex_lock(&core->lock);
 	on_last_inst_close(core);

@@ -10,10 +10,9 @@
 
 #include "bigo_priv.h"
 
-bool dequeue_prioq(struct bigo_core *core, struct bigo_job **job,
-                        bool *should_stop);
-int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst);
-
+int bigo_acquire_hw(struct bigo_core *core, struct bigo_inst *inst);
+void bigo_release_hw(struct bigo_core *core);
+void bigo_abort_prioq(struct bigo_core *core);
 bool clear_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst);
 
-#endif //_BIGO_PRIOQ_H_
+#endif /* _BIGO_PRIOQ_H_ */
