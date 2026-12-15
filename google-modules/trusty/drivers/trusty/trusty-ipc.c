@@ -1421,8 +1421,10 @@ static long filp_send_ioctl(struct file *filp,
 	struct iovec fast_iovs[UIO_FASTIOV];
 	struct iovec *iov = fast_iovs;
 	struct iov_iter iter;
-	struct trusty_shm *shm = NULL;
-	struct tipc_shared_handle **shm_handles = NULL;
+	struct trusty_shm fast_shm[4];
+	struct trusty_shm *shm = fast_shm;
+	struct tipc_shared_handle *fast_shm_handles[4];
+	struct tipc_shared_handle **shm_handles = fast_shm_handles;
 	int shm_idx = 0;
 	int release_idx;
 	struct tipc_dn_chan *dn = filp->private_data;
@@ -1443,20 +1445,22 @@ static long filp_send_ioctl(struct file *filp,
 	if (req.iov_cnt > UIO_MAXIOV)
 		return -EINVAL;
 
-	if (req.shm_cnt)
+	if (req.shm_cnt > ARRAY_SIZE(fast_shm)) {
 		trusty_perf_cnt_inc(TRUSTY_CNT_SHM_HEAP_ALLOC);
-	shm = kmalloc_array(req.shm_cnt, sizeof(*shm), GFP_KERNEL);
-	if (!shm)
-		return -ENOMEM;
+		shm = kmalloc_array(req.shm_cnt, sizeof(*shm), GFP_KERNEL);
+		if (!shm)
+			return -ENOMEM;
 
-	shm_handles = kmalloc_array(req.shm_cnt, sizeof(*shm_handles),
-				    GFP_KERNEL);
-	if (!shm_handles) {
-		ret = -ENOMEM;
-		goto shm_handles_alloc_failed;
+		shm_handles = kmalloc_array(req.shm_cnt, sizeof(*shm_handles),
+					    GFP_KERNEL);
+		if (!shm_handles) {
+			ret = -ENOMEM;
+			goto shm_handles_alloc_failed;
+		}
 	}
 
-	if (copy_from_user(shm, u64_to_user_ptr(req.shm),
+	if (req.shm_cnt &&
+	    copy_from_user(shm, u64_to_user_ptr(req.shm),
 			   req.shm_cnt * sizeof(struct trusty_shm))) {
 		ret = -EFAULT;
 		goto load_shm_args_failed;
@@ -1536,9 +1540,11 @@ common_cleanup:
 	kfree(iov);
 iov_import_failed:
 load_shm_args_failed:
-	kfree(shm_handles);
+	if (shm_handles != fast_shm_handles)
+		kfree(shm_handles);
 shm_handles_alloc_failed:
-	kfree(shm);
+	if (shm != fast_shm)
+		kfree(shm);
 
 	return ret;
 
