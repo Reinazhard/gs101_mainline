@@ -144,6 +144,9 @@ struct tipc_virtio_dev {
 	/* protects shared_handles, dev lock never acquired while held */
 	struct mutex shared_handles_lock;
 	struct rb_root shared_handles;
+	spinlock_t release_lock;
+	struct list_head release_list;
+	struct work_struct release_work;
 	char   cdev_name[MAX_DEV_NAME_LEN];
 };
 
@@ -170,6 +173,7 @@ struct tipc_chan {
 
 struct tipc_shared_handle {
 	struct rb_node node;
+	struct list_head release_node;
 	struct tipc_shm tipc;
 	struct tipc_virtio_dev *vds;
 	struct dma_buf *dma_buf;
@@ -2005,12 +2009,43 @@ static void _handle_disc_req(struct tipc_virtio_dev *vds,
 	}
 }
 
+static void tipc_release_shm_work(struct work_struct *work)
+{
+	struct tipc_virtio_dev *vds = container_of(work,
+						   struct tipc_virtio_dev,
+						   release_work);
+	struct tipc_shared_handle *handle, *tmp;
+	LIST_HEAD(local_list);
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&vds->release_lock, flags);
+	list_splice_init(&vds->release_list, &local_list);
+	spin_unlock_irqrestore(&vds->release_lock, flags);
+
+	list_for_each_entry_safe(handle, tmp, &local_list, release_node) {
+		list_del(&handle->release_node);
+		ret = tipc_shared_handle_drop(handle);
+		if (ret) {
+			dev_err(&vds->vdev->dev,
+				"Failed to release handle 0x%llx upon request: (%d)\n",
+				handle->tipc.obj_id, ret);
+			/*
+			 * Put the handle back in case we got a spurious release now
+			 * and get a real one later.
+			 */
+			tipc_shared_handle_register(handle);
+		}
+	}
+}
+
 static void _handle_release(struct tipc_virtio_dev *vds,
 			    struct tipc_release_body *req, size_t len)
 {
 	struct tipc_shared_handle *handle = NULL;
 	struct device *dev = &vds->vdev->dev;
-	int ret = 0;
+	unsigned long flags;
+	u64 perf_ts = trusty_perf_ts();
 
 	if (len < sizeof(*req)) {
 		dev_err(dev, "Received undersized release control message\n");
@@ -2025,24 +2060,11 @@ static void _handle_release(struct tipc_virtio_dev *vds,
 		return;
 	}
 
-	{
-		u64 perf_ts = trusty_perf_ts();
-
-		ret = tipc_shared_handle_drop(handle);
-		trusty_perf_lat_add(TRUSTY_LAT_SHM_RELEASE, perf_ts);
-	}
-
-	if (ret) {
-		dev_err(dev,
-			"Failed to release handle 0x%llx upon request: (%d)\n",
-			req->id, ret);
-		/*
-		 * Put the handle back in case we got a spurious release now and
-		 * get a real one later. This path should not happen, we're
-		 * just trying to be robust.
-		 */
-		tipc_shared_handle_register(handle);
-	}
+	spin_lock_irqsave(&vds->release_lock, flags);
+	list_add_tail(&handle->release_node, &vds->release_list);
+	spin_unlock_irqrestore(&vds->release_lock, flags);
+	schedule_work(&vds->release_work);
+	trusty_perf_lat_add(TRUSTY_LAT_SHM_RELEASE, perf_ts);
 }
 
 static void _handle_ctrl_msg(struct tipc_virtio_dev *vds,
@@ -2263,6 +2285,9 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 
 	mutex_init(&vds->lock);
 	mutex_init(&vds->shared_handles_lock);
+	spin_lock_init(&vds->release_lock);
+	INIT_LIST_HEAD(&vds->release_list);
+	INIT_WORK(&vds->release_work, tipc_release_shm_work);
 	kref_init(&vds->refcount);
 	init_waitqueue_head(&vds->sendq);
 	INIT_LIST_HEAD(&vds->free_buf_list);
@@ -2358,6 +2383,7 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
 	}
 
 	vdev->config->del_vqs(vds->vdev);
+	flush_work(&vds->release_work);
 
 	mutex_lock(&vds->lock);
 	vds->vdev = NULL;
