@@ -1968,7 +1968,7 @@ static inline int __mfc_nal_q_irq(struct mfc_core *core,
 		break;
 	}
 
-	if (ret == 0) {
+	if (ret == 0 && mfc_core_is_work_to_do(core)) {
 		mfc_perf_cnt_inc(MFC_CNT_BUTLER_WAKE);
 		queue_work(core->butler_wq, &core->butler_work);
 	}

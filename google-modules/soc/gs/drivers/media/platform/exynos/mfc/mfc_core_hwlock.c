@@ -1073,7 +1073,8 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
 
 			mfc_wake_up_core_ctx(core_ctx, reason, err);
 			mfc_core_release_hwlock_ctx(core_ctx);
-			queue_work(core->butler_wq, &core->butler_work);
+			if (mfc_core_is_work_to_do(core))
+				queue_work(core->butler_wq, &core->butler_work);
 		} else {
 			mfc_debug(2, "No preempt_ctx and no waiting module\n");
 			new_ctx_index = mfc_core_get_new_ctx(core);
@@ -1087,7 +1088,8 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
 
 				mfc_wake_up_core_ctx(core_ctx, reason, err);
 				mfc_core_release_hwlock_ctx(core_ctx);
-				queue_work(core->butler_wq, &core->butler_work);
+				if (mfc_core_is_work_to_do(core))
+					queue_work(core->butler_wq, &core->butler_work);
 			} else {
 				mfc_debug(2, "There is a ctx to run\n");
 				core->continue_clock_on = true;
