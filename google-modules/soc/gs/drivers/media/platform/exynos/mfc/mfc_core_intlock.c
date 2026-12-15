@@ -44,7 +44,7 @@ int mfc_get_core_intlock(struct mfc_core_ctx *core_ctx)
 		return -1;
 	}
 
-	ctx->intlock.lock = 1;
+	WRITE_ONCE(ctx->intlock.lock, 1);
 	ctx->intlock.bits = 0;
 	set_bit(core->id, &ctx->intlock.bits);
 	mfc_debug(3, "[2CORE] get core int lock: %#08lx\n", ctx->intlock.bits);
@@ -62,6 +62,9 @@ void mfc_release_core_intlock(struct mfc_core_ctx *core_ctx)
 	struct mfc_core *pending_core = NULL;
 	int i;
 
+	if (!READ_ONCE(ctx->intlock.lock))
+		return;
+
 	mutex_lock(&ctx->intlock.core_mutex);
 	mfc_perf_cnt_inc(MFC_CNT_INTLOCK_REL_MUTEX);
 
@@ -71,7 +74,7 @@ void mfc_release_core_intlock(struct mfc_core_ctx *core_ctx)
 		return;
 	}
 
-	ctx->intlock.lock = 0;
+	WRITE_ONCE(ctx->intlock.lock, 0);
 	mfc_debug(3, "[2CORE] release core int lock\n");
 
 	for (i = 0; i < dev->num_core; i++) {
