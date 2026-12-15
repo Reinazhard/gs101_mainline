@@ -42,7 +42,7 @@ static const char *gpu_dvfs_level_lock_names[GPU_DVFS_LEVEL_LOCK_COUNT] = {
  *
  * Return: The level corresponding to @clock, -1 on failure.
  */
-static int get_level_from_clock(struct kbase_device *kbdev, int clock)
+static int get_level_from_clock(struct kbase_device *kbdev, unsigned int clock)
 {
 	struct pixel_context *pc = kbdev->platform_context;
 	int i;
@@ -78,6 +78,8 @@ static ssize_t clock_info_show(struct device *dev, struct device_attribute *attr
 		return -ENODEV;
 
 	/* Basic status */
+
+	mutex_lock(&pc->dvfs.lock);
 
 	ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 		"BASIC STATUS\n"
@@ -154,6 +156,8 @@ static ssize_t clock_info_show(struct device *dev, struct device_attribute *attr
 
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 
+	mutex_unlock(&pc->dvfs.lock);
+
 	return ret;
 }
 
@@ -215,7 +219,6 @@ static ssize_t power_stats_show(struct device *dev, struct device_attribute *att
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_metrics_update(kbdev, pc->dvfs.level, pc->dvfs.level,
 		gpu_pm_get_power_state(kbdev));
-	mutex_unlock(&pc->dvfs.lock);
 
 	ret = scnprintf(buf + ret, PAGE_SIZE - ret, "DVFS stats: (times in ms)\n");
 
@@ -243,6 +246,8 @@ static ssize_t power_stats_show(struct device *dev, struct device_attribute *att
 		pc->pm.power_off_metrics.time_total / NSEC_PER_MSEC,
 		pc->pm.power_off_metrics.entry_count,
 		pc->pm.power_off_metrics.time_last_entry / NSEC_PER_MSEC);
+
+	mutex_unlock(&pc->dvfs.lock);
 
 	return ret;
 }
@@ -272,8 +277,9 @@ static ssize_t gpu_top_show(struct device *dev, struct device_attribute *attr, c
 #endif
 		const u64 max_cycles_since_last_read = (max_cycles_per_ms * delta_ns) / 1000;
 		const u64 dec_precision = 100;
-		const u64 val_cycles_pct =
-                    (entry->gpu_cycles_last * 100 * dec_precision) / max_cycles_since_last_read;
+		const u64 val_cycles_pct = max_cycles_since_last_read ?
+			div64_u64(entry->gpu_cycles_last * 100 * dec_precision,
+				  max_cycles_since_last_read) : 0;
 		const u64 val_cycles_pct_int = val_cycles_pct / dec_precision;
 		const u64 val_cycles_pct_dec = val_cycles_pct - val_cycles_pct_int * dec_precision;
 
@@ -481,7 +487,7 @@ static ssize_t hint_max_freq_store(struct device *dev, struct device_attribute *
 	if (!pc)
 		return -ENODEV;
 
-	ret = kstrtoint(buf, 0, &clock);
+	ret = kstrtouint(buf, 0, &clock);
 	if (ret)
 		return -EINVAL;
 
@@ -527,7 +533,7 @@ static ssize_t hint_min_freq_store(struct device *dev, struct device_attribute *
 	if (!pc)
 		return -ENODEV;
 
-	ret = kstrtoint(buf, 0, &clock);
+	ret = kstrtouint(buf, 0, &clock);
 	if (ret)
 		return -EINVAL;
 
@@ -573,7 +579,7 @@ static ssize_t scaling_max_freq_store(struct device *dev, struct device_attribut
 	if (!pc)
 		return -ENODEV;
 
-	ret = kstrtoint(buf, 0, &clock);
+	ret = kstrtouint(buf, 0, &clock);
 	if (ret)
 		return -EINVAL;
 
@@ -617,7 +623,7 @@ static ssize_t scaling_min_freq_store(struct device *dev, struct device_attribut
 	if (!pc)
 		return -ENODEV;
 
-	ret = kstrtoint(buf, 0, &clock);
+	ret = kstrtouint(buf, 0, &clock);
 	if (ret)
 		return -EINVAL;
 
@@ -647,12 +653,13 @@ static ssize_t time_in_state_show(struct device *dev, struct device_attribute *a
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_metrics_update(kbdev, pc->dvfs.level, pc->dvfs.level,
 		gpu_pm_get_power_state(kbdev));
-	mutex_unlock(&pc->dvfs.lock);
 
 	for (i = pc->dvfs.level_max; i <= pc->dvfs.level_min; i++)
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%8d %9d\n",
 			pc->dvfs.table[i].clk[GPU_DVFS_CLK_SHADERS],
 			(u32)(pc->dvfs.table[i].metrics.time_total / NSEC_PER_MSEC));
+
+	mutex_unlock(&pc->dvfs.lock);
 
 	return ret;
 }
@@ -671,7 +678,6 @@ static ssize_t trans_stat_show(struct device *dev, struct device_attribute *attr
 	mutex_lock(&pc->dvfs.lock);
 	gpu_dvfs_metrics_update(kbdev, pc->dvfs.level, pc->dvfs.level,
 		gpu_pm_get_power_state(kbdev));
-	mutex_unlock(&pc->dvfs.lock);
 
 	ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%9s  :   %s\n", "From", "To");
 
@@ -693,6 +699,8 @@ static ssize_t trans_stat_show(struct device *dev, struct device_attribute *attr
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%10d\n",
 			(u32)(pc->dvfs.table[i].metrics.time_total / NSEC_PER_MSEC));
 	}
+
+	mutex_unlock(&pc->dvfs.lock);
 
 	ret += scnprintf(buf + ret, PAGE_SIZE - ret, "Total transition : %d\n", total);
 
@@ -778,12 +786,12 @@ static ssize_t capacity_headroom_store(struct device *dev, struct device_attribu
 {
 	struct kbase_device *kbdev = dev->driver_data;
 	struct pixel_context *pc = kbdev->platform_context;
-	int capacity_headroom = 0;
+	u32 capacity_headroom = 0;
 
 	if (!pc)
 		return -ENODEV;
 
-	if (kstrtoint(buf, 0, &capacity_headroom))
+	if (kstrtouint(buf, 0, &capacity_headroom))
 		return -EINVAL;
 
 	mutex_lock(&pc->dvfs.lock);
@@ -908,6 +916,8 @@ int gpu_sysfs_init(struct kbase_device *kbdev)
 		if (device_create_file(dev, attribs[i].attr)) {
 			dev_err(kbdev->dev, "failed to create sysfs file %s\n",
 				attribs[i].name);
+			while (--i >= 0)
+				device_remove_file(dev, attribs[i].attr);
 			return -ENOENT;
 		}
 	}
@@ -969,8 +979,9 @@ static int gpu_top_h_show(struct seq_file *file, void *data)
 #endif
 		const u64 max_cycles_since_last_read = (max_cycles_per_ms * delta_ns) / 1000;
 		const u64 dec_precision = 100;
-		const u64 val_cycles_pct =
-                    (entry->gpu_cycles_last * 100 * dec_precision) / max_cycles_since_last_read;
+		const u64 val_cycles_pct = max_cycles_since_last_read ?
+			div64_u64(entry->gpu_cycles_last * 100 * dec_precision,
+				  max_cycles_since_last_read) : 0;
 		const u64 val_cycles_pct_int = val_cycles_pct / dec_precision;
 		const u64 val_cycles_pct_dec = val_cycles_pct - val_cycles_pct_int * dec_precision;
 		const u64 val_nss_pct =
@@ -1016,7 +1027,9 @@ static int uid_time_in_state_h_show(struct seq_file *file, void *data)
 	if (!pc)
 		return -ENODEV;
 
-	totals = kzalloc(sizeof(u64) * pc->dvfs.table_size, GFP_KERNEL);
+	totals = kzalloc_array(pc->dvfs.table_size, sizeof(u64), GFP_KERNEL);
+	if (!totals)
+		return -ENOMEM;
 
 	seq_printf(file, "            | ");
 	for (i=0; i < pc->dvfs.table_size; i++)
