@@ -185,9 +185,17 @@ static int get_level_from_tmu_data(void *gpu_drv_data, int data)
 static int gpu_tmu_notifier(struct notifier_block *notifier, unsigned long event, void *v)
 {
 	struct gpu_tmu_notification_data *nd = v;
-	struct kbase_device *kbdev = nd->gpu_drv_data;
-	struct pixel_context *pc = kbdev->platform_context;
+	struct kbase_device *kbdev;
+	struct pixel_context *pc;
 	int level;
+
+	if (!nd || !nd->gpu_drv_data)
+		return NOTIFY_BAD;
+
+	kbdev = nd->gpu_drv_data;
+	pc = kbdev->platform_context;
+	if (!pc)
+		return NOTIFY_BAD;
 
 	switch (event) {
 	case GPU_COLD:
