@@ -15,6 +15,7 @@
 #include <linux/trusty/trusty.h>
 #include <linux/vmalloc.h>
 #include "trusty-sched-share.h"
+#include "trusty-perf-stat.h"
 #include "trusty-sched-share-api.h"
 
 /**
@@ -292,5 +293,6 @@ void trusty_set_actual_nice(unsigned int cpu_num,
 	else
 		new_prio = TRUSTY_SHADOW_PRIORITY_NORMAL;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_SCHED_SHARE_WRITES);
 	trusty_get_trusty_percpu_data(tsh, cpu_num)->cur_shadow_priority = new_prio;
 }

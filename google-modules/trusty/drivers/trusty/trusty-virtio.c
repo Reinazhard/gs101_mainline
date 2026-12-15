@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/trusty/smcall.h>
 #include <linux/trusty/trusty.h>
+#include "trusty-perf-stat.h"
 #include <linux/trusty/trusty_ipc.h>
 
 #include <linux/virtio.h>
@@ -84,14 +85,21 @@ static void check_all_vqs(struct work_struct *work)
 	struct trusty_ctx *tctx = container_of(work, struct trusty_ctx,
 					       check_vqs);
 	struct trusty_vdev *tvdev;
+	u64 perf_ts = trusty_perf_ts();
+	bool handled = false;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_CHECK_VQS_RUNS);
 	mutex_lock(&tctx->mlock);
 	list_for_each_entry(tvdev, &tctx->vdev_list, node) {
 		for (i = 0; i < tvdev->vring_num; i++)
-			if (tvdev->vrings[i].vq)
-				vring_interrupt(0, tvdev->vrings[i].vq);
+			if (tvdev->vrings[i].vq &&
+			    vring_interrupt(0, tvdev->vrings[i].vq) == IRQ_HANDLED)
+				handled = true;
 	}
 	mutex_unlock(&tctx->mlock);
+	if (!handled)
+		trusty_perf_cnt_inc(TRUSTY_CNT_CHECK_VQS_EMPTY);
+	trusty_perf_lat_add(TRUSTY_LAT_CHECK_VQS, perf_ts);
 }
 
 static int trusty_call_notify(struct notifier_block *nb,
@@ -103,6 +111,7 @@ static int trusty_call_notify(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	tctx = container_of(nb, struct trusty_ctx, call_notifier);
+	trusty_perf_cnt_inc(TRUSTY_CNT_CALL_NOTIFY_QUEUED);
 	queue_work(tctx->check_wq, &tctx->check_vqs);
 
 	return NOTIFY_OK;

@@ -121,8 +121,16 @@ config TRUSTY_CRASH_IS_PANIC
 	 your system cannot recover from Trusty panic/halt and you require
 	 the system to reboot to recover.
 
-	 If N, it will contine to run the kernel, but trusty operations will
-	 return errors.
+	  If N, it will contine to run the kernel, but trusty operations will
+	  return errors.
+
+config TRUSTY_PERF_STAT
+	bool "Trusty sysfs performance statistics"
+	default n
+	help
+	  Expose lockless latency and event counters at
+	  /sys/devices/platform/trusty/perf_stat for benchmarking Trusty
+	  core, IRQ, virtio, and IPC paths. Say N for production builds.
 
 endif # TRUSTY
 

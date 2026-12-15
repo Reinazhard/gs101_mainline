@@ -25,6 +25,7 @@
 
 #include <linux/trusty/trusty.h>
 #include <linux/trusty/trusty_ipc.h>
+#include "trusty-perf-stat.h"
 
 #include <uapi/linux/trusty/ipc.h>
 
@@ -377,6 +378,7 @@ static struct tipc_msg_buf *_vds_get_txbuf(struct tipc_virtio_dev *vds)
 {
 	struct tipc_msg_buf *mb;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	mb = _get_txbuf_locked(vds);
 	mutex_unlock(&vds->lock);
@@ -452,6 +454,7 @@ static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
 	int err;
 	struct scatterlist sg;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	if (vds->state == VDS_ONLINE) {
 		sg_init_one(&sg, mb, mb->wpos);
@@ -473,6 +476,7 @@ static int vds_add_channel(struct tipc_virtio_dev *vds,
 {
 	int ret;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	if (vds->state == VDS_ONLINE) {
 		ret = idr_alloc(&vds->addr_idr, chan,
@@ -780,6 +784,7 @@ struct tipc_msg_buf *tipc_chan_get_rxbuf(struct tipc_chan *chan)
 	struct tipc_virtio_dev *vds = chan->vds;
 	struct tipc_msg_buf *mb = NULL;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	if (vds->free_rx_buf_cnt) {
 		mb = list_first_entry(&vds->free_rx_buf_list,
@@ -805,6 +810,7 @@ void tipc_chan_put_rxbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 	size_t rx_sz = ALIGN(vds->msg_buf_max_sz, PAGE_SIZE);
 	bool pooled = false;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	if (vds->state != VDS_DEAD &&
 	    vds->free_rx_buf_cnt < vds->max_rx_pool &&
@@ -836,6 +842,7 @@ EXPORT_SYMBOL(tipc_chan_put_txbuf);
 int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
 	int err;
+	u64 perf_ts = trusty_perf_ts();
 
 	mutex_lock(&chan->lock);
 	switch (chan->state) {
@@ -863,6 +870,7 @@ int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 			__func__, chan->state);
 	}
 	mutex_unlock(&chan->lock);
+	trusty_perf_lat_add(TRUSTY_LAT_TX_QUEUE, perf_ts);
 	return err;
 }
 EXPORT_SYMBOL(tipc_chan_queue_msg);
@@ -1420,6 +1428,8 @@ static long filp_send_ioctl(struct file *filp,
 	if (req.iov_cnt > UIO_MAXIOV)
 		return -EINVAL;
 
+	if (req.shm_cnt)
+		trusty_perf_cnt_inc(TRUSTY_CNT_SHM_HEAP_ALLOC);
 	shm = kmalloc_array(req.shm_cnt, sizeof(*shm), GFP_KERNEL);
 	if (!shm)
 		return -ENOMEM;
@@ -1586,6 +1596,7 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	trusty_shared_mem_id_t buf_id = ~0ULL;
 	size_t shm_cnt = 0;
 	bool put_mb = false;
+	u64 perf_ts = 0;
 	struct tipc_msg_buf *mb = NULL;
 	struct file *filp = iocb->ki_filp;
 	struct tipc_dn_chan *dn = filp->private_data;
@@ -1618,6 +1629,7 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 		mutex_lock(&dn->lock);
 	}
 
+	perf_ts = trusty_perf_ts();
 	mb = list_first_entry(&dn->rx_msg_queue, struct tipc_msg_buf, node);
 
 	buf_id = mb->buf_id;
@@ -1628,6 +1640,7 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 		goto out;
 	}
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_DN_LOCK_COPY);
 	if (copy_to_iter((u8 *)mb->buf_va + mb->rpos, len, iter) != len) {
 		ret = -EFAULT;
 		goto out;
@@ -1643,6 +1656,8 @@ out:
 	mutex_unlock(&dn->lock);
 	if (put_mb)
 		tipc_chan_put_rxbuf(dn->chan, mb);
+	if (perf_ts)
+		trusty_perf_lat_add(TRUSTY_LAT_RX_READ, perf_ts);
 	return ret;
 }
 
@@ -1991,7 +2006,12 @@ static void _handle_release(struct tipc_virtio_dev *vds,
 		return;
 	}
 
-	ret = tipc_shared_handle_drop(handle);
+	{
+		u64 perf_ts = trusty_perf_ts();
+
+		ret = tipc_shared_handle_drop(handle);
+		trusty_perf_lat_add(TRUSTY_LAT_SHM_RELEASE, perf_ts);
+	}
 
 	if (ret) {
 		dev_err(dev,

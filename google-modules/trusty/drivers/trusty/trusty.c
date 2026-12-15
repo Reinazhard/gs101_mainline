@@ -25,6 +25,7 @@
 #endif
 
 #include "trusty-irq.h"
+#include "trusty-perf-stat.h"
 #include "trusty-smc.h"
 #include "trusty-trace.h"
 #include "trusty-sched-share-api.h"
@@ -225,50 +226,56 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 
 	while (true) {
 		trusty_local_irq_disable_before_smc();
+		{
+			u64 daif_ts = trusty_perf_ts();
 
-		/* tell Trusty scheduler what the current priority is */
-		WARN_ON_ONCE(current->policy != SCHED_NORMAL);
-		trusty_set_actual_nice(smp_processor_id(),
-				s->trusty_sched_share_state, task_nice(current));
+			/* tell Trusty scheduler what the current priority is */
+			WARN_ON_ONCE(current->policy != SCHED_NORMAL);
+			trusty_set_actual_nice(smp_processor_id(),
+					       s->trusty_sched_share_state,
+					       task_nice(current));
 
-		atomic_notifier_call_chain(&s->notifier, TRUSTY_CALL_PREPARE,
-					   NULL);
+			atomic_notifier_call_chain(&s->notifier,
+						   TRUSTY_CALL_PREPARE, NULL);
 
-		ret = trusty_std_call_inner(dev, smcnr, a0, a1, a2);
-		if ((s32)ret == SM_ERR_PANIC) {
-			char *panic_msg;
+			ret = trusty_std_call_inner(dev, smcnr, a0, a1, a2);
+			if ((s32)ret == SM_ERR_PANIC) {
+				char *panic_msg;
 
-			s->trusty_panicked = true;
+				s->trusty_panicked = true;
 
-			/* Check if we can get a crash reason from Trusty */
-			panic_msg = trusty_get_string(dev, GFP_ATOMIC, SMC_FC_GET_PANIC_STR);
-			if (!IS_ERR(panic_msg) && strlen(panic_msg) > 0) {
-				if (IS_ENABLED(CONFIG_TRUSTY_CRASH_IS_PANIC))
-					panic("trusty crashed: %s", panic_msg);
-				else
-					WARN_ONCE(1, "trusty crashed: %s", panic_msg);
-			} else {
-				/* Maintain compatible panic string */
-				if (IS_ENABLED(CONFIG_TRUSTY_CRASH_IS_PANIC))
-					panic("trusty crashed");
-				else
-					WARN_ONCE(1, "trusty crashed");
+				/* Check if we can get a crash reason from Trusty */
+				panic_msg = trusty_get_string(dev, GFP_ATOMIC,
+							      SMC_FC_GET_PANIC_STR);
+				if (!IS_ERR(panic_msg) && strlen(panic_msg) > 0) {
+					if (IS_ENABLED(CONFIG_TRUSTY_CRASH_IS_PANIC))
+						panic("trusty crashed: %s", panic_msg);
+					else
+						WARN_ONCE(1, "trusty crashed: %s", panic_msg);
+				} else {
+					/* Maintain compatible panic string */
+					if (IS_ENABLED(CONFIG_TRUSTY_CRASH_IS_PANIC))
+						panic("trusty crashed");
+					else
+						WARN_ONCE(1, "trusty crashed");
+				}
+
+				if (!IS_ERR(panic_msg))
+					kfree(panic_msg);
 			}
 
-			if (!IS_ERR(panic_msg))
-				kfree(panic_msg);
+			atomic_notifier_call_chain(&s->notifier,
+						   TRUSTY_CALL_RETURNED, NULL);
+			if ((s32)ret == SM_ERR_INTERRUPTED) {
+				/*
+				 * Make sure this cpu will eventually re-enter trusty
+				 * even if the std_call resumes on another cpu.
+				 */
+				trusty_enqueue_nop(dev, NULL);
+			}
+			trusty_perf_lat_add(TRUSTY_LAT_DAIF_MASKED, daif_ts);
+			trusty_local_irq_enable_after_smc();
 		}
-
-		atomic_notifier_call_chain(&s->notifier, TRUSTY_CALL_RETURNED,
-					   NULL);
-		if ((s32)ret == SM_ERR_INTERRUPTED) {
-			/*
-			 * Make sure this cpu will eventually re-enter trusty
-			 * even if the std_call resumes on another cpu.
-			 */
-			trusty_enqueue_nop(dev, NULL);
-		}
-		trusty_local_irq_enable_after_smc();
 
 		if ((int)ret != SM_ERR_BUSY)
 			break;
@@ -309,6 +316,7 @@ static void trusty_std_call_cpu_idle(struct trusty_state *s)
 s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 {
 	int ret;
+	u64 perf_ts = trusty_perf_ts();
 	struct trusty_state *s = platform_get_drvdata(to_platform_device(dev));
 
 	if (WARN_ON(SMC_IS_FASTCALL(smcnr)))
@@ -346,10 +354,14 @@ s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 	dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) returned 0x%x\n",
 		__func__, smcnr, a0, a1, a2, ret);
 
-	if (smcnr == SMC_SC_NOP)
+	if (smcnr == SMC_SC_NOP) {
+		trusty_perf_cnt_inc(TRUSTY_CNT_CPU_IDLE_COMPLETE);
 		complete(&s->cpu_idle_completion);
-	else
+		trusty_perf_lat_add(TRUSTY_LAT_NOP_SMC, perf_ts);
+	} else {
 		mutex_unlock(&s->smc_lock);
+		trusty_perf_lat_add(TRUSTY_LAT_STD_CALL, perf_ts);
+	}
 
 	trace_trusty_std_call32_done(ret);
 
@@ -388,6 +400,8 @@ int trusty_transfer_memory(struct device *dev, u64 *id,
 	size_t mtd_size;
 	struct ffa_cons_mrd *cons_mrd;
 	size_t cons_mrd_offset;
+
+	u64 perf_ts = trusty_perf_ts();
 
 	if (WARN_ON(dev->driver != &trusty_driver.driver))
 		return -EINVAL;
@@ -591,6 +605,7 @@ int trusty_transfer_memory(struct device *dev, u64 *id,
 err_encode_page_info:
 	dma_unmap_sg(dev, sglist, nents, DMA_BIDIRECTIONAL);
 done:
+	trusty_perf_lat_add(TRUSTY_LAT_MEM_SHARE, perf_ts);
 	trace_trusty_share_memory_done(len, nents, lend, ffa_handle, ret);
 	return ret;
 }
@@ -644,26 +659,31 @@ int trusty_reclaim_memory(struct device *dev, u64 id,
 	}
 
 	trace_trusty_reclaim_memory(id);
-	mutex_lock(&s->share_memory_msg_lock);
+	{
+		u64 perf_ts = trusty_perf_ts();
 
-	smc_ret = trusty_smc8(SMC_FC_FFA_MEM_RECLAIM, (u32)id, id >> 32, 0, 0,
-			      0, 0, 0);
-	if (smc_ret.r0 != SMC_FC_FFA_SUCCESS) {
-		dev_err(s->dev, "%s: SMC_FC_FFA_MEM_RECLAIM failed 0x%lx 0x%lx 0x%lx",
-			__func__, smc_ret.r0, smc_ret.r1, smc_ret.r2);
-		if (smc_ret.r0 == SMC_FC_FFA_ERROR &&
-		    smc_ret.r2 == FFA_ERROR_DENIED)
-			ret = -EBUSY;
-		else
-			ret = -EIO;
+		mutex_lock(&s->share_memory_msg_lock);
+
+		smc_ret = trusty_smc8(SMC_FC_FFA_MEM_RECLAIM, (u32)id, id >> 32,
+				      0, 0, 0, 0, 0);
+		if (smc_ret.r0 != SMC_FC_FFA_SUCCESS) {
+			dev_err(s->dev, "%s: SMC_FC_FFA_MEM_RECLAIM failed 0x%lx 0x%lx 0x%lx",
+				__func__, smc_ret.r0, smc_ret.r1, smc_ret.r2);
+			if (smc_ret.r0 == SMC_FC_FFA_ERROR &&
+			    smc_ret.r2 == FFA_ERROR_DENIED)
+				ret = -EBUSY;
+			else
+				ret = -EIO;
+		}
+
+		mutex_unlock(&s->share_memory_msg_lock);
+
+		if (ret != 0)
+			goto err_ffa_mem_reclaim;
+
+		dma_unmap_sg(dev, sglist, nents, DMA_BIDIRECTIONAL);
+		trusty_perf_lat_add(TRUSTY_LAT_MEM_RECLAIM, perf_ts);
 	}
-
-	mutex_unlock(&s->share_memory_msg_lock);
-
-	if (ret != 0)
-		goto err_ffa_mem_reclaim;
-
-	dma_unmap_sg(dev, sglist, nents, DMA_BIDIRECTIONAL);
 
 	dev_dbg(s->dev, "%s: done\n", __func__);
 
@@ -708,6 +728,9 @@ static DEVICE_ATTR(trusty_version, 0400, trusty_version_show, NULL);
 
 static struct attribute *trusty_attrs[] = {
 	&dev_attr_trusty_version.attr,
+#if IS_ENABLED(CONFIG_TRUSTY_PERF_STAT)
+	&dev_attr_perf_stat.attr,
+#endif
 	NULL,
 };
 ATTRIBUTE_GROUPS(trusty);
@@ -867,6 +890,7 @@ EXPORT_SYMBOL(trusty_get_api_version);
 bool trusty_get_panic_status(struct device *dev)
 {
 	struct trusty_state *s = platform_get_drvdata(to_platform_device(dev));
+
 	if (WARN_ON(dev->driver != &trusty_driver.driver))
 		return false;
 	return s->trusty_panicked;
@@ -905,6 +929,7 @@ static bool dequeue_nop(struct trusty_state *s, u32 *args)
 	bool nop_dequeued = false;
 	bool queue_emptied = false;
 
+	trusty_perf_cnt_inc(TRUSTY_CNT_NOP_LOCK_DEQUEUE);
 	spin_lock_irqsave(&s->nop_lock, flags);
 	tw = this_cpu_ptr(s->nop_works);
 	signaled = tw->signaled;
@@ -996,6 +1021,7 @@ static void trusty_adjust_nice_nopreempt(struct trusty_state *s, bool do_nop)
 	/* trace entry only if changing */
 	if (req_nice != cur_nice) {
 		trace_trusty_change_cpu_nice(cur_nice, req_nice, cause_id);
+		trusty_perf_cnt_inc(TRUSTY_CNT_NICE_CHANGES);
 		/* tell Linux the desired priority */
 		set_user_nice(current, req_nice);
 	}
@@ -1083,6 +1109,7 @@ void trusty_enqueue_nop(struct device *dev, struct trusty_nop *nop)
 	if (nop_nice_value < cur_nice) {
 		trace_trusty_change_cpu_nice(cur_nice, nop_nice_value,
 				CPUNICE_CAUSE_ENQUEUE_BOOST);
+		trusty_perf_cnt_inc(TRUSTY_CNT_NICE_CHANGES);
 		set_user_nice(tw->nop_thread, nop_nice_value);
 	}
 
