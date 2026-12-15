@@ -252,19 +252,35 @@ static void gpu_pm_rail_state_log_term(struct pixel_rail_state_log *log)
 static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 {
 	int ret;
+	int err;
 	struct pixel_context *pc = kbdev->platform_context;
 
 	ATRACE_BEGIN(__func__);
 	ATRACE_BEGIN("pm_runtime_get_sync: top");
-	pm_runtime_get_sync(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
+	err = pm_runtime_resume_and_get(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
 	ATRACE_END();
+	if (err < 0) {
+		dev_err(kbdev->dev, "failed to power on TOP domain: %d\n", err);
+		ret = err;
+		goto out_err;
+	}
 	ATRACE_BEGIN("pm_runtime_get_sync: cores");
-	pm_runtime_get_sync(pc->pm.domain_devs[GPU_PM_DOMAIN_CORES]);
+	err = pm_runtime_resume_and_get(pc->pm.domain_devs[GPU_PM_DOMAIN_CORES]);
 	ATRACE_END();
+	if (err < 0) {
+		dev_err(kbdev->dev, "failed to power on CORES domain: %d\n", err);
+		ret = err;
+		goto err_put_top;
+	}
 #ifdef CONFIG_MALI_PM_RUNTIME_S2MPU_CONTROL
 	ATRACE_BEGIN("pm_runtime_get_sync: s2mpu");
-	pm_runtime_get_sync(kbdev->s2mpu_dev);
+	err = pm_runtime_resume_and_get(kbdev->s2mpu_dev);
 	ATRACE_END();
+	if (err < 0) {
+		dev_err(kbdev->dev, "failed to power on S2MPU domain: %d\n", err);
+		ret = err;
+		goto err_put_cores;
+	}
 #endif /* CONFIG_MALI_PM_RUNTIME_S2MPU_CONTROL */
 	/*
 	 * We determine whether GPU state was lost by detecting whether the GPU state reached
@@ -302,9 +318,18 @@ static int gpu_pm_power_on_top_nolock(struct kbase_device *kbdev)
 
 	pc->pm.state = GPU_POWER_LEVEL_STACKS;
 
+out_err:
 	ATRACE_END();
 
 	return ret;
+
+#ifdef CONFIG_MALI_PM_RUNTIME_S2MPU_CONTROL
+err_put_cores:
+	pm_runtime_put_sync(pc->pm.domain_devs[GPU_PM_DOMAIN_CORES]);
+#endif /* CONFIG_MALI_PM_RUNTIME_S2MPU_CONTROL */
+err_put_top:
+	pm_runtime_put_sync(pc->pm.domain_devs[GPU_PM_DOMAIN_TOP]);
+	goto out_err;
 }
 
 /**
@@ -522,6 +547,9 @@ static int gpu_pm_callback_power_runtime_init(struct kbase_device *kbdev)
 #endif /* CONFIG_MALI_PIXEL_GPU_SLEEP */
 			) {
 		dev_warn(kbdev->dev, "pm_runtime not enabled\n");
+#ifdef CONFIG_MALI_PIXEL_GPU_SLEEP
+		pm_runtime_disable(kbdev->dev);
+#endif /* CONFIG_MALI_PIXEL_GPU_SLEEP */
 		return -ENOSYS;
 	}
 
@@ -847,10 +875,15 @@ int gpu_pm_init(struct kbase_device *kbdev)
 	if (pc->pm.domain == NULL) {
 		dev_err(kbdev->dev, "Failed to find GPU power domain '%s'\n",
 			g3d_power_domain_name);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto error;
 	}
 
 	pc->pm.rail_state_log = gpu_pm_rail_state_log_init(kbdev);
+	if (!pc->pm.rail_state_log) {
+		ret = -ENOMEM;
+		goto error;
+	}
 
 	return 0;
 
