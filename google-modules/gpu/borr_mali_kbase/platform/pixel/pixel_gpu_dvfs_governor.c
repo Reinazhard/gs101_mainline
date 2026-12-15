@@ -50,7 +50,7 @@ static int gpu_dvfs_governor_basic(struct kbase_device *kbdev,
 		pc->dvfs.governor.delay--;
 
 		/* Check if we've resisted downclocking long enough */
-		if (pc->dvfs.governor.delay == 0) {
+		if (pc->dvfs.governor.delay <= 0) {
 			/* Time to clock down */
 			level++;
 
@@ -152,7 +152,7 @@ gpu_dvfs_governor_quickstep_use_mcu_util(struct kbase_device *kbdev,
 	if ((level > level_max) && (util > tbl[level].util_max ||
 				    mcu_util > tbl[level].mcu_util_max)) {
 		/* We need to clock up. */
-		if (level >= step_up &&
+		if (step_up > 0 && level >= step_up &&
 		    ((util > (100 + tbl[level].util_max) / 2) ||
 		     mcu_util > (mcu_scale_num *
 				 (tbl[level].mcu_util_max / mcu_scale_den)))) {
@@ -248,10 +248,13 @@ gpu_dvfs_governor_capacity_use_mcu_util(struct kbase_device *kbdev,
 	u64 total_util = util + mcu_util;
 
 	{
+		size_t depth = clamp_t(u32, pc->dvfs.capacity_history_depth,
+				       1, ARRAY_SIZE(pc->dvfs.capacity_history));
 		u64 capacity_used = (u64)tbl[level].clk[1] * total_util / 100ul;
+
 		pc->dvfs.capacity_history[pc->dvfs.capacity_history_index] = (u32)capacity_used;
 		pc->dvfs.capacity_history_index++;
-		pc->dvfs.capacity_history_index %= ARRAY_SIZE(pc->dvfs.capacity_history);
+		pc->dvfs.capacity_history_index %= depth;
 	}
 
 	lockdep_assert_held(&pc->dvfs.lock);
@@ -265,9 +268,10 @@ gpu_dvfs_governor_capacity_use_mcu_util(struct kbase_device *kbdev,
 	}
 
 	{
-		int h;
+		size_t h, depth = clamp_t(u32, pc->dvfs.capacity_history_depth,
+					  1, ARRAY_SIZE(pc->dvfs.capacity_history));
 
-		for (h = 0; h < ARRAY_SIZE(pc->dvfs.capacity_history); ++h) {
+		for (h = 0; h < depth; ++h) {
 			if (capacity_target < pc->dvfs.capacity_history[h]) {
 				capacity_target = pc->dvfs.capacity_history[h];
 			}
@@ -320,7 +324,8 @@ static int gpu_dvfs_governor_quickstep(struct kbase_device *kbdev,
 
 	if ((level > level_max) && (util > tbl[level].util_max)) {
 		/* We need to clock up. */
-		if (level >= step_up && (util > (100 + tbl[level].util_max) / 2)) {
+		if (step_up > 0 && level >= step_up &&
+		    (util > (100 + tbl[level].util_max) / 2)) {
 			dev_dbg(kbdev->dev, "DVFS +%d: %d -> %d (u: %d / %d)\n",
 				step_up, level, level - step_up, util, tbl[level].util_max);
 			level -= step_up;
