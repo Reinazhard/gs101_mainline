@@ -21,18 +21,18 @@
 
 int lwis_io_entry_poll(struct lwis_device *lwis_dev, struct lwis_io_entry *entry, bool is_short)
 {
-	ktime_t start;
+	ktime_t start, deadline, now;
 	uint64_t timeout_ms = entry->read_assert.timeout_ms;
 	bool atomic_ctx = in_interrupt() || irqs_disabled() || !preemptible();
-	int ret = 0;
-	int64_t process_time_ms = 0;
+	int ret;
+
+	/* Fast path: check once before reading clocks or sleeping. */
+	ret = lwis_io_entry_read_assert(lwis_dev, entry);
+	if (ret == 0)
+		return 0;
 
 	/* Only read and check once if in atomic context or with zero timeout */
 	if (atomic_ctx || timeout_ms == 0) {
-		ret = lwis_io_entry_read_assert(lwis_dev, entry);
-		if (ret == 0)
-			return 0;
-
 		dev_err(lwis_dev->dev, "Polling timed out: block %d offset 0x%llx\n",
 			entry->read_assert.bid, entry->read_assert.offset);
 		return -ETIMEDOUT;
@@ -40,15 +40,22 @@ int lwis_io_entry_poll(struct lwis_device *lwis_dev, struct lwis_io_entry *entry
 
 	/* Read until getting the expected value or timeout */
 	start = lwis_get_time();
+	deadline = ktime_add_ms(start, timeout_ms);
 	for (;;) {
-		int64_t elapsed_ms;
+		if (is_short) {
+			/* Sleep for 10us */
+			usleep_range(10, 10 + USLEEP_RANGE_DELTA_SHORT);
+		} else {
+			/* Sleep for 1ms */
+			usleep_range(1000, 1000 + USLEEP_RANGE_DELTA);
+		}
 
 		ret = lwis_io_entry_read_assert(lwis_dev, entry);
 		if (ret == 0)
 			break;
 
-		elapsed_ms = ktime_ms_delta(lwis_get_time(), start);
-		if (elapsed_ms > 0 && (uint64_t)elapsed_ms >= timeout_ms) {
+		now = lwis_get_time();
+		if (!ktime_before(now, deadline)) {
 			ret = lwis_io_entry_read_assert(lwis_dev, entry);
 			if (ret == 0)
 				break;
@@ -57,20 +64,12 @@ int lwis_io_entry_poll(struct lwis_device *lwis_dev, struct lwis_io_entry *entry
 				entry->read_assert.bid, entry->read_assert.offset);
 			return -ETIMEDOUT;
 		}
-
-		if (is_short) {
-			/* Sleep for 10us */
-			usleep_range(10, 10 + USLEEP_RANGE_DELTA_SHORT);
-		} else {
-			/* Sleep for 1ms */
-			usleep_range(1000, 1000 + USLEEP_RANGE_DELTA);
-		}
 	}
 
-	process_time_ms = ktime_ms_delta(lwis_get_time(), start);
-
-	if (process_time_ms > DEFAULT_POLLING_TIMEOUT_MS)
-		dev_info(lwis_dev->dev, "IO entry polling processed %lld ms", process_time_ms);
+	now = lwis_get_time();
+	if (ktime_after(now, ktime_add_ms(start, DEFAULT_POLLING_TIMEOUT_MS)))
+		dev_info(lwis_dev->dev, "IO entry polling processed %lld ms",
+			 ktime_ms_delta(now, start));
 
 	return ret;
 }
