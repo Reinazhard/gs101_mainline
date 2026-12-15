@@ -143,36 +143,6 @@ static void bigo_get_bw(struct bigo_core *core, struct bts_bw *bw)
 
 #define LARGE_LOAD_MIF_FLOOR 1539000
 
-static inline void update_mif_floor(struct bigo_core *core)
-{
-	struct bigo_inst *inst;
-	u64 load = 0;
-
-	if (!list_empty(&core->instances)) {
-		list_for_each_entry(inst, &core->instances, list) {
-			u64 curr_load;
-
-			if (inst->idle)
-				continue;
-			curr_load = (u64)inst->width * inst->height * inst->fps * inst->bpp / 1024;
-			if (curr_load > core->pm.max_load - load) {
-				load = (u64)core->pm.max_load + 1;
-				break;
-			}
-			load += curr_load;
-		}
-	}
-
-	if (load > core->pm.max_load) {
-		if (!exynos_pm_qos_request_active(&core->pm.qos_req_mif))
-			exynos_pm_qos_add_request(&core->pm.qos_req_mif, PM_QOS_BUS_THROUGHPUT, LARGE_LOAD_MIF_FLOOR);
-		else
-			exynos_pm_qos_update_request(&core->pm.qos_req_mif, LARGE_LOAD_MIF_FLOOR);
-	} else if (exynos_pm_qos_request_active(&core->pm.qos_req_mif)) {
-		exynos_pm_qos_remove_request(&core->pm.qos_req_mif);
-	}
-}
-
 static inline void bigo_set_freq(struct bigo_core *core, u32 freq)
 {
 	u32 override_freq = READ_ONCE(core->debugfs.set_freq);
