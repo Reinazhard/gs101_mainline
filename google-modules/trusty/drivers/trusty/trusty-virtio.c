@@ -299,7 +299,8 @@ static void trusty_virtio_get_config(struct virtio_device *vdev,
 		__func__, len, offset);
 
 	if (tvdev->config) {
-		if (offset + len <= tvdev->config_len)
+		if (offset <= tvdev->config_len &&
+		    len <= tvdev->config_len - offset)
 			memcpy(buf, tvdev->config + offset, len);
 	}
 }
