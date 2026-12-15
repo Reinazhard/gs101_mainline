@@ -31,7 +31,10 @@ void mfc_core_pm_init(struct mfc_core *core)
 	atomic_set(&core->clk_ref, 0);
 
 	core->pm.device = core->device;
-	core->pm.clock = ERR_PTR(-ENODEV);
+	core->pm.clock = devm_clk_get(core->device, "aclk_mfc");
+	if (IS_ERR(core->pm.clock))
+		mfc_core_err("failed to get parent clock: ret(%ld)\n",
+			     PTR_ERR(core->pm.clock));
 	core->pm.clock_on_steps = 0;
 	core->pm.clock_off_steps = 0;
 	pm_runtime_enable(core->pm.device);
@@ -237,17 +240,16 @@ int mfc_core_pm_power_on(struct mfc_core *core)
 	}
 #endif
 
-	mfc_perf_cnt_inc(MFC_CNT_CLK_GET);
-	core->pm.clock = clk_get(core->device, "aclk_mfc");
-	if (IS_ERR(core->pm.clock)) {
-		mfc_core_err("failed to get parent clock: ret(%ld)\n",
-			     PTR_ERR(core->pm.clock));
-	} else {
+	if (!IS_ERR_OR_NULL(core->pm.clock)) {
 		ret = clk_prepare(core->pm.clock);
 		if (ret) {
 			mfc_core_err("clk_prepare() failed: ret(%d)\n", ret);
-			clk_put(core->pm.clock);
-			core->pm.clock = ERR_PTR(ret);
+#ifdef CONFIG_MFC_USE_BUS_DEVFREQ
+			if (pdata->idle_clk_ctrl)
+				exynos_pm_qos_remove_request(&core->qos_req_mfc_noidle);
+#endif
+			pm_runtime_put_sync(core->pm.device);
+			goto err_power_on;
 		}
 	}
 
@@ -279,11 +281,8 @@ int mfc_core_pm_power_off(struct mfc_core *core)
 		state = atomic_read(&core->clk_ref);
 	}
 
-	if (!IS_ERR_OR_NULL(core->pm.clock)) {
+	if (!IS_ERR_OR_NULL(core->pm.clock))
 		clk_unprepare(core->pm.clock);
-		clk_put(core->pm.clock);
-		core->pm.clock = ERR_PTR(-ENODEV);
-	}
 
 #ifdef CONFIG_MFC_USE_BUS_DEVFREQ
 	if (pdata->idle_clk_ctrl) {
