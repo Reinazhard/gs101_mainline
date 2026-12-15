@@ -2338,8 +2338,8 @@ struct mfc_ctx {
 	int ts_last_interval;
 
 	/* bitrate control for QoS*/
-	struct mfc_bitrate bitrate_array[MAX_TIME_INDEX];
-	struct list_head bitrate_list;
+	u32 bitrate_ring[MAX_TIME_INDEX];
+	u64 bitrate_sum;
 	int bitrate_index;
 	int bitrate_is_full;
 	int Kbps;

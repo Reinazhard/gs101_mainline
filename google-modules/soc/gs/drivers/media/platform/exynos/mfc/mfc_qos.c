@@ -51,28 +51,20 @@ static inline unsigned long __mfc_qos_timespec64_diff(struct timespec64 *to,
 	return div_s64(interval_nsec, 1000);
 }
 
-static int __mfc_qos_ts_sort(const void *p0, const void *p1)
-{
-	const int *t0 = p0, *t1 = p1;
-
-	/* ascending sort */
-	if (*t0 < *t1)
-		return -1;
-	else if (*t0 > *t1)
-		return 1;
-
-	return 0;
-}
-
 static int __mfc_qos_get_ts_interval(struct mfc_ctx *ctx)
 {
 	int tmp[MAX_TIME_INDEX];
-	int n, i, min;
+	int n, i, j, key, min;
 
 	n = ctx->ts_is_full ? MAX_TIME_INDEX : ctx->ts_count;
 
 	memcpy(&tmp[0], &ctx->ts_interval_array[0], n * sizeof(int));
-	sort(tmp, n, sizeof(int), __mfc_qos_ts_sort, NULL);
+	for (i = 1; i < n; i++) {
+		key = tmp[i];
+		for (j = i - 1; j >= 0 && tmp[j] > key; j--)
+			tmp[j + 1] = tmp[j];
+		tmp[j + 1] = key;
+	}
 
 	/* apply median filter for selecting ts interval */
 	min = (n <= 2) ? tmp[0] : tmp[n / 2];
@@ -273,38 +265,28 @@ static unsigned long __mfc_qos_get_fps_by_timestamp(struct mfc_ctx *ctx, struct 
 static int __mfc_qos_get_bps_section(struct mfc_ctx *ctx, u32 bytesused)
 {
 	struct mfc_dev *dev = ctx->dev;
-	struct list_head *head = &ctx->bitrate_list;
-	struct mfc_bitrate *temp_bitrate;
-	struct mfc_bitrate *new_bitrate = &ctx->bitrate_array[ctx->bitrate_index];
-	unsigned long sum_size = 0, avg_Kbits;
-	int count = 0, bps_section = 0;
+	unsigned long avg_Kbits;
+	int count, bps_section = 0;
 
-	if (ctx->bitrate_is_full) {
-		temp_bitrate = list_entry(head->next, struct mfc_bitrate, list);
-		list_del(&temp_bitrate->list);
+	if (ctx->bitrate_is_full)
+		ctx->bitrate_sum -= ctx->bitrate_ring[ctx->bitrate_index];
+
+	ctx->bitrate_ring[ctx->bitrate_index] = bytesused;
+	ctx->bitrate_sum += bytesused;
+
+	ctx->bitrate_index++;
+	if (ctx->bitrate_index == MAX_TIME_INDEX) {
+		ctx->bitrate_is_full = 1;
+		ctx->bitrate_index = 0;
 	}
 
-	new_bitrate->bytesused = bytesused;
-	list_add_tail(&new_bitrate->list, head);
-
-	list_for_each_entry(temp_bitrate, head, list) {
-		mfc_debug(4, "[QoS][%d] strm_size %d\n", count, temp_bitrate->bytesused);
-		sum_size += temp_bitrate->bytesused;
-		count++;
-	}
-
-	avg_Kbits = ((sum_size * BITS_PER_BYTE) / count) / 1024;
+	count = ctx->bitrate_is_full ? MAX_TIME_INDEX : ctx->bitrate_index;
+	avg_Kbits = ((ctx->bitrate_sum * BITS_PER_BYTE) / count) / 1024;
 	ctx->Kbps = (int)(avg_Kbits * (ctx->last_framerate / 1000));
 	/* Standardization to high bitrate spec */
 	if (!CODEC_HIGH_PERF(ctx))
 		ctx->Kbps = dev->bps_ratio * ctx->Kbps;
 	mfc_debug(3, "[QoS] %d Kbps, average %ld Kbits per frame\n", ctx->Kbps, avg_Kbits);
-
-	ctx->bitrate_index++;
-	if (ctx->bitrate_index == MAX_TIME_INDEX) {
-		ctx->bitrate_is_full = 1;
-		ctx->bitrate_index %= MAX_TIME_INDEX;
-	}
 
 	/*
 	 * When there is a value of ts_is_full,

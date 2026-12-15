@@ -187,7 +187,6 @@ static int __mfc_init_dec_ctx(struct mfc_ctx *ctx)
 	mfc_qos_reset_framerate(ctx);
 
 	ctx->qos_ratio = 100;
-	INIT_LIST_HEAD(&ctx->bitrate_list);
 	INIT_LIST_HEAD(&ctx->ts_list);
 
 	dec->display_delay = -1;
@@ -329,7 +328,6 @@ static int __mfc_init_enc_ctx(struct mfc_ctx *ctx)
 	p = &enc->params;
 	p->ivf_header_disable = 1;
 
-	INIT_LIST_HEAD(&ctx->bitrate_list);
 	INIT_LIST_HEAD(&ctx->ts_list);
 
 	enc->sh_handle_svc.fd = -1;
