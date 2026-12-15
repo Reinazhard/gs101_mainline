@@ -203,14 +203,27 @@ static void bigo_update_qos_locked(struct bigo_core *core)
 	int rc;
 
 	if (!list_empty(&core->instances) && core->pm.max_load) {
+		u64 load_cap = (u64)core->pm.max_load + 1;
+
 		list_for_each_entry(inst, &core->instances, list) {
-			u64 curr_load;
+			u64 px, curr_load, bpp_term;
 
 			if (inst->idle)
 				continue;
-			curr_load = (u64)inst->width * inst->height * inst->fps / 1024;
-			raw_load += curr_load;
-			bpp_load += curr_load * inst->bpp;
+			if (check_mul_overflow((u64)inst->width, (u64)inst->height, &px) ||
+			    check_mul_overflow(px, (u64)inst->fps, &curr_load)) {
+				raw_load = load_cap;
+				bpp_load = load_cap;
+				break;
+			}
+			curr_load /= 1024;
+			raw_load = min_t(u64, load_cap,
+					 raw_load + min_t(u64, curr_load, load_cap));
+			if (check_mul_overflow(curr_load, (u64)inst->bpp, &bpp_term))
+				bpp_load = load_cap;
+			else
+				bpp_load = min_t(u64, load_cap,
+						 bpp_load + min_t(u64, bpp_term, load_cap));
 		}
 		if (raw_load > 0)
 			clamped_load = clamp_t(u64, raw_load, 1, core->pm.max_load);
