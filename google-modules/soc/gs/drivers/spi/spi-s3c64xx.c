@@ -706,11 +706,20 @@ static int wait_for_xfer(struct s3c64xx_spi_driver_data *sdd,
 		val = wait_for_completion_timeout(&sdd->xfer_completion, val);
 	} else {
 		u32 status;
+		unsigned int xfer_us;
+
+		xfer_us = div_u64((u64)xfer->len * 8 * USEC_PER_SEC,
+				  sdd->cur_speed);
+		if (xfer_us >= 30)
+			usleep_range(xfer_us, xfer_us + 15);
 
 		val = msecs_to_loops(ms);
 		do {
 			status = readl(regs + S3C64XX_SPI_STATUS);
-		} while (RX_FIFO_LVL(status, sdd) < xfer->len && --val);
+			if (RX_FIFO_LVL(status, sdd) >= xfer->len)
+				break;
+			cpu_relax();
+		} while (--val);
 	}
 
 	if (!val)
