@@ -2258,12 +2258,14 @@ static void __mfc_core_nal_q_move_released_buf(struct mfc_ctx *ctx, unsigned lon
 	if (!released_flag)
 		return;
 
-	for (i = 0; i < MFC_MAX_DPBS; i++) {
-		if (released_flag & (1UL << i) && dec->dpb[i].queued) {
-			dst_mb = mfc_get_move_buf_index(ctx, &ctx->dst_buf_queue, &ctx->dst_buf_nal_queue, i);
+	for_each_set_bit(i, &released_flag, MFC_MAX_DPBS) {
+		if (dec->dpb[i].queued) {
+			dst_mb = mfc_get_move_buf_index(ctx, &ctx->dst_buf_queue,
+							&ctx->dst_buf_nal_queue, i);
 			if (dst_mb) {
 				mfc_debug(2, "[NALQ][DPB] buf[%d][%d] released will be reused. addr: 0x%08llx\n",
-						dst_mb->vb.vb2_buf.index, dst_mb->dpb_index, dst_mb->addr[0][0]);
+					  dst_mb->vb.vb2_buf.index, dst_mb->dpb_index,
+					  dst_mb->addr[0][0]);
 				dst_mb->used = 0;
 			} else {
 				mfc_debug(2, "[NALQ][DPB] buf[%d] couldn't search in dst_nal\n", i);
