@@ -4879,6 +4879,7 @@ int power_control_init(struct kbase_device *kbdev)
 		if (err) {
 			dev_err(kbdev->dev, "Failed to prepare and enable clock (%d)\n", err);
 			clk_put(kbdev->clocks[i]);
+			kbdev->clocks[i] = NULL;
 			break;
 		}
 	}
@@ -4887,6 +4888,7 @@ int power_control_init(struct kbase_device *kbdev)
 		while (i > 0) {
 			clk_disable_unprepare(kbdev->clocks[--i]);
 			clk_put(kbdev->clocks[i]);
+			kbdev->clocks[i] = NULL;
 		}
 		goto clocks_probe_defer;
 	}
@@ -6090,7 +6092,6 @@ int kbase_sysfs_init(struct kbase_device *kbdev)
 	kbdev->mdev.minor = MISC_DYNAMIC_MINOR;
 	kbdev->mdev.name = kbdev->devname;
 	kbdev->mdev.fops = &kbase_fops;
-	kbdev->mdev.parent = get_device(kbdev->dev);
 	kbdev->mdev.mode = 0666;
 
 	err = sysfs_create_group(&kbdev->dev->kobj, &kbase_attr_group);
@@ -6100,20 +6101,32 @@ int kbase_sysfs_init(struct kbase_device *kbdev)
 	err = sysfs_create_group(&kbdev->dev->kobj, &kbase_scheduling_attr_group);
 	if (err) {
 		dev_err(kbdev->dev, "Creation of %s sysfs group failed", SYSFS_SCHEDULING_GROUP);
-		sysfs_remove_group(&kbdev->dev->kobj, &kbase_attr_group);
-		return err;
+		goto err_rm_base;
 	}
 
 	err = sysfs_create_group(&kbdev->dev->kobj, &kbase_mempool_attr_group);
 	if (err) {
 		dev_err(kbdev->dev, "Creation of %s sysfs group failed", SYSFS_MEMPOOL_GROUP);
-		sysfs_remove_group(&kbdev->dev->kobj, &kbase_scheduling_attr_group);
-		sysfs_remove_group(&kbdev->dev->kobj, &kbase_attr_group);
+		goto err_rm_sched;
 	}
 
 	kbdev->proc_sysfs_node = kobject_create_and_add("kprcs",
 			&kbdev->dev->kobj);
+	if (!kbdev->proc_sysfs_node) {
+		err = -ENOMEM;
+		goto err_rm_mempool;
+	}
 
+	kbdev->mdev.parent = get_device(kbdev->dev);
+
+	return 0;
+
+err_rm_mempool:
+	sysfs_remove_group(&kbdev->dev->kobj, &kbase_mempool_attr_group);
+err_rm_sched:
+	sysfs_remove_group(&kbdev->dev->kobj, &kbase_scheduling_attr_group);
+err_rm_base:
+	sysfs_remove_group(&kbdev->dev->kobj, &kbase_attr_group);
 	return err;
 }
 
