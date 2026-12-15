@@ -25,8 +25,8 @@
 #include <linux/devfreq_cooling.h>
 #endif
 #include <linux/of.h>
-#include <linux/delay.h>
-#include <linux/kthread.h>
+#include <linux/jiffies.h>
+#include <linux/workqueue.h>
 
 #include "mali_kbase.h"
 #include "mali_kbase_defs.h"
@@ -87,7 +87,8 @@ KBASE_EXPORT_TEST_API(kbase_simple_power_model_set_dummy_temp);
  * @ts:                  Thermal scaling coefficients of the model
  * @tz_name:             Thermal zone name
  * @gpu_tz:              thermal zone device
- * @poll_temperature_thread: Handle for temperature polling thread
+ * @temp_poll_work:      Worker to poll temperature on demand
+ * @next_poll_jiffies:   Earliest jiffies timestamp for next temperature poll
  * @current_temperature: Most recent value of polled temperature
  * @temperature_poll_interval_ms: How often temperature should be checked, in ms
  */
@@ -98,7 +99,8 @@ struct kbase_ipa_model_simple_data {
 	s32 ts[4];
 	char tz_name[THERMAL_NAME_LENGTH];
 	struct thermal_zone_device *gpu_tz;
-	struct task_struct *poll_temperature_thread;
+	struct work_struct temp_poll_work;
+	unsigned long next_poll_jiffies;
 	int current_temperature;
 	int temperature_poll_interval_ms;
 };
@@ -141,37 +143,28 @@ static u32 calculate_temp_scaling_factor(s32 ts[4], s64 t)
 }
 
 /* We can't call thermal_zone_get_temp() directly in model_static_coeff(),
- * because we don't know if tz->lock is held in the same thread. So poll it in
- * a separate thread to get around this.
+ * because we don't know if tz->lock is held in the same thread. Poll it from a
+ * workqueue item triggered on demand instead of waking a kthread periodically.
  */
-static int poll_temperature(void *data)
+static void temp_poll_worker(struct work_struct *work)
 {
-	struct kbase_ipa_model_simple_data *model_data = (struct kbase_ipa_model_simple_data *)data;
-	int temp;
+	struct kbase_ipa_model_simple_data *model_data =
+		container_of(work, struct kbase_ipa_model_simple_data, temp_poll_work);
+	struct thermal_zone_device *tz = READ_ONCE(model_data->gpu_tz);
+	int temp = FALLBACK_STATIC_TEMPERATURE;
 
-	while (!kthread_should_stop()) {
-		struct thermal_zone_device *tz = READ_ONCE(model_data->gpu_tz);
+	if (tz) {
+		int ret = thermal_zone_get_temp(tz, &temp);
 
-		if (tz) {
-			int ret;
-
-			ret = thermal_zone_get_temp(tz, &temp);
-			if (ret) {
-				pr_warn_ratelimited(
-					"Error reading temperature for gpu thermal zone: %d\n",
-					ret);
-				temp = FALLBACK_STATIC_TEMPERATURE;
-			}
-		} else {
+		if (ret) {
+			pr_warn_ratelimited(
+				"Error reading temperature for gpu thermal zone: %d\n",
+				ret);
 			temp = FALLBACK_STATIC_TEMPERATURE;
 		}
-
-		WRITE_ONCE(model_data->current_temperature, temp);
-
-		msleep_interruptible(READ_ONCE(model_data->temperature_poll_interval_ms));
 	}
 
-	return 0;
+	WRITE_ONCE(model_data->current_temperature, temp);
 }
 
 static int model_static_coeff(struct kbase_ipa_model *model, u32 *coeffp)
@@ -183,6 +176,17 @@ static int model_static_coeff(struct kbase_ipa_model *model, u32 *coeffp)
 	int temp;
 
 	temp = READ_ONCE(model_data->current_temperature);
+
+	if (READ_ONCE(model_data->gpu_tz)) {
+		unsigned long next = READ_ONCE(model_data->next_poll_jiffies);
+		int interval_ms = max(READ_ONCE(model_data->temperature_poll_interval_ms), 1);
+
+		if (time_after_eq(jiffies, next)) {
+			WRITE_ONCE(model_data->next_poll_jiffies,
+				   jiffies + msecs_to_jiffies(interval_ms));
+			schedule_work(&model_data->temp_poll_work);
+		}
+	}
 
 	/* Range: 0 <= temp_scaling_factor < 2^24 */
 	temp_scaling_factor = calculate_temp_scaling_factor(model_data->ts, temp);
@@ -266,18 +270,14 @@ static int kbase_simple_power_model_init(struct kbase_ipa_model *model)
 	model->model_data = (void *)model_data;
 
 	model_data->current_temperature = FALLBACK_STATIC_TEMPERATURE;
-	model_data->poll_temperature_thread = kthread_run(poll_temperature, (void *)model_data,
-							  "mali-simple-power-model-temp-poll");
-	if (IS_ERR(model_data->poll_temperature_thread)) {
-		err = PTR_ERR(model_data->poll_temperature_thread);
-		kfree(model_data);
-		return err;
-	}
+	model_data->next_poll_jiffies = jiffies;
+	INIT_WORK(&model_data->temp_poll_work, temp_poll_worker);
 
 	err = add_params(model);
 	if (err) {
 		kbase_ipa_model_param_free_all(model);
-		kthread_stop(model_data->poll_temperature_thread);
+		cancel_work_sync(&model_data->temp_poll_work);
+		model->model_data = NULL;
 		kfree(model_data);
 	}
 
@@ -293,7 +293,7 @@ static int kbase_simple_power_model_recalculate(struct kbase_ipa_model *model)
 	lockdep_assert_held(&model->kbdev->ipa.lock);
 
 	if (!strnlen(model_data->tz_name, sizeof(model_data->tz_name))) {
-		model_data->gpu_tz = NULL;
+		WRITE_ONCE(model_data->gpu_tz, NULL);
 		dev_warn(model->kbdev->dev,
 			 "No thermal zone specified, will use the default temperature value of %u",
 			 FALLBACK_STATIC_TEMPERATURE);
@@ -332,8 +332,11 @@ static int kbase_simple_power_model_recalculate(struct kbase_ipa_model *model)
 		 * The below check will succeed only for the thread which last
 		 * updated the name string.
 		 */
-		if (strncmp(tz_name, model_data->tz_name, sizeof(tz_name)) == 0)
-			model_data->gpu_tz = tz;
+		if (strncmp(tz_name, model_data->tz_name, sizeof(tz_name)) == 0) {
+			WRITE_ONCE(model_data->gpu_tz, tz);
+			WRITE_ONCE(model_data->next_poll_jiffies, jiffies);
+			schedule_work(&model_data->temp_poll_work);
+		}
 	}
 
 	return 0;
@@ -344,7 +347,7 @@ static void kbase_simple_power_model_term(struct kbase_ipa_model *model)
 	struct kbase_ipa_model_simple_data *model_data =
 		(struct kbase_ipa_model_simple_data *)model->model_data;
 
-	kthread_stop(model_data->poll_temperature_thread);
+	cancel_work_sync(&model_data->temp_poll_work);
 
 	kfree(model_data);
 }
