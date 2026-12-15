@@ -25,15 +25,16 @@
 #include "mfc_buf.h"
 #include "mfc_mem.h"
 
-static struct mfc_fmt *__mfc_enc_find_format(struct mfc_ctx *ctx,
-		unsigned int pixelformat)
+static struct mfc_fmt *__mfc_enc_find_format_type(struct mfc_ctx *ctx,
+		unsigned int pixelformat, unsigned int type)
 {
 	struct mfc_dev *dev = ctx->dev;
 	struct mfc_fmt *fmt = NULL;
 	unsigned long i;
 
 	for (i = 0; i < NUM_FORMATS; i++) {
-		if (enc_formats[i].fourcc == pixelformat) {
+		if (enc_formats[i].fourcc == pixelformat &&
+		    (enc_formats[i].type & type)) {
 			fmt = (struct mfc_fmt *)&enc_formats[i];
 			break;
 		}
@@ -61,6 +62,12 @@ static struct mfc_fmt *__mfc_enc_find_format(struct mfc_ctx *ctx,
 	}
 
 	return fmt;
+}
+
+static struct mfc_fmt *__mfc_enc_find_format(struct mfc_ctx *ctx,
+		unsigned int pixelformat)
+{
+	return __mfc_enc_find_format_type(ctx, pixelformat, MFC_FMT_FRAME);
 }
 
 static void __mfc_enc_uncomp_format(struct mfc_ctx *ctx)
@@ -119,7 +126,8 @@ static int __mfc_enc_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ct
 
 	if (ctrl->id == V4L2_CID_MPEG_MFC_H264_BASE_PRIORITY) {
 		if (ctrl->value < c->minimum
-				|| (ctrl->value + p->num_hier_max_layer - 1) > c->maximum
+				|| ctrl->value > c->maximum
+				|| (s64)ctrl->value + p->num_hier_max_layer - 1 > c->maximum
 				|| (c->step != 0 && (ctrl->value & ~(1 << 16)) % c->step != 0)) {
 			mfc_ctx_err("[CTRLS][%s] Invalid control id: %#x, value: %d (%#x)\n",
 					c->name, ctrl->id, ctrl->value, ctrl->value);
@@ -260,7 +268,12 @@ static int mfc_enc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		pix_fmt_mp->num_planes = ctx->src_fmt->mem_planes;
 		for (i = 0; i < ctx->src_fmt->mem_planes; i++) {
 			pix_fmt_mp->plane_fmt[i].bytesperline = raw->stride[i];
-			pix_fmt_mp->plane_fmt[i].sizeimage = raw->plane_size[i];
+			if (ctx->src_fmt->mem_planes == 1)
+				pix_fmt_mp->plane_fmt[0].sizeimage =
+					raw->total_plane_size;
+			else
+				pix_fmt_mp->plane_fmt[i].sizeimage =
+					raw->plane_size[i];
 		}
 	} else {
 		mfc_ctx_err("invalid buf type (%d)\n", f->type);
@@ -277,8 +290,17 @@ static int mfc_enc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
 	struct mfc_fmt *fmt;
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
+	unsigned int fmt_type;
 
-	fmt = __mfc_enc_find_format(ctx, pix_fmt_mp->pixelformat);
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		fmt_type = MFC_FMT_FRAME;
+	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		fmt_type = MFC_FMT_STREAM;
+	else
+		return -EINVAL;
+
+	fmt = __mfc_enc_find_format_type(ctx, pix_fmt_mp->pixelformat,
+					 fmt_type);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for %s\n",
 				V4L2_TYPE_IS_OUTPUT(f->type) ? "source" : "destination");
@@ -293,6 +315,7 @@ static void __mfc_enc_check_format(struct mfc_ctx *ctx)
 	ctx->is_422 = 0;
 	ctx->is_10bit = 0;
 	ctx->is_sbwc = 0;
+	ctx->is_sbwc_lossy = 0;
 	ctx->rgb_bpp = 0;
 
 	switch (ctx->src_fmt->fourcc) {
@@ -461,12 +484,13 @@ static int mfc_enc_s_fmt_vid_cap_mplane(struct file *file, void *priv,
 
 	mfc_debug_enter();
 
-	if (ctx->vq_dst.streaming) {
+	if (vb2_is_busy(&ctx->vq_dst)) {
 		mfc_ctx_err("dst queue busy\n");
 		return -EBUSY;
 	}
 
-	fmt = __mfc_enc_find_format(ctx, pix_fmt_mp->pixelformat);
+	fmt = __mfc_enc_find_format_type(ctx, pix_fmt_mp->pixelformat,
+					 MFC_FMT_STREAM);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for destination\n");
 		return -EINVAL;
@@ -527,6 +551,7 @@ static int mfc_enc_s_fmt_vid_cap_mplane(struct file *file, void *priv,
 
 	ret = mfc_rm_instance_open(dev, ctx);
 	if (ret) {
+		atomic_dec(&core->during_idle_resume);
 		mfc_ctx_err("Failed to instance open\n");
 		return ret;
 	}
@@ -582,7 +607,7 @@ static int mfc_enc_s_fmt_vid_out_mplane(struct file *file, void *priv,
 
 	mfc_debug_enter();
 
-	if (ctx->vq_src.streaming) {
+	if (vb2_is_busy(&ctx->vq_src)) {
 		mfc_ctx_err("src queue busy\n");
 		return -EBUSY;
 	}
@@ -594,19 +619,39 @@ static int mfc_enc_s_fmt_vid_out_mplane(struct file *file, void *priv,
 
 	/* Backup previous format */
 	prev_src_fmt = ctx->src_fmt;
-	fmt = __mfc_enc_find_format(ctx, pix_fmt_mp->pixelformat);
+	fmt = __mfc_enc_find_format_type(ctx, pix_fmt_mp->pixelformat,
+					 MFC_FMT_FRAME);
 	if (!fmt) {
 		mfc_ctx_err("Unsupported format for source\n");
 		return -EINVAL;
 	}
-	ctx->src_fmt = fmt;
 
-	if (ctx->src_fmt->mem_planes != pix_fmt_mp->num_planes) {
+	if (fmt->mem_planes != pix_fmt_mp->num_planes ||
+	    fmt->mem_planes > MFC_MAX_PLANES) {
 		mfc_ctx_err("[FRAME] enc src plane number is different (%d != %d)\n",
-				ctx->src_fmt->mem_planes, pix_fmt_mp->num_planes);
+				fmt->mem_planes, pix_fmt_mp->num_planes);
 		return -EINVAL;
 	}
 
+	if (pix_fmt_mp->width < 32 || pix_fmt_mp->height < 32 ||
+	    pix_fmt_mp->width > 65536 || pix_fmt_mp->height > 65536 ||
+	    (u64)pix_fmt_mp->width * pix_fmt_mp->height > 65536ULL * 8192ULL) {
+		mfc_ctx_err("[FRAME] invalid enc src dimensions %ux%u\n",
+				pix_fmt_mp->width, pix_fmt_mp->height);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < fmt->mem_planes; i++) {
+		u32 bpl = pix_fmt_mp->plane_fmt[i].bytesperline;
+
+		if ((u64)bpl * ALIGN((u64)pix_fmt_mp->height, 64) > (1ULL << 30)) {
+			mfc_ctx_err("[FRAME] invalid enc src bytesperline[%d]: %u\n",
+					i, bpl);
+			return -EINVAL;
+		}
+	}
+
+	ctx->src_fmt = fmt;
 	ctx->raw_buf.num_planes = ctx->src_fmt->num_planes;
 	ctx->img_width = pix_fmt_mp->width;
 	ctx->img_height = pix_fmt_mp->height;
@@ -615,8 +660,10 @@ static int mfc_enc_s_fmt_vid_out_mplane(struct file *file, void *priv,
 
 	__mfc_enc_check_format(ctx);
 
-	if (ctx->is_sbwc_lossy && __mfc_enc_check_sbwcl(ctx, pix_fmt_mp->flags))
+	if (ctx->is_sbwc_lossy && __mfc_enc_check_sbwcl(ctx, pix_fmt_mp->flags)) {
+		ctx->src_fmt = prev_src_fmt;
 		return -EINVAL;
+	}
 
 	/* Encoder works only single core */
 	core = mfc_get_main_core_wait(dev, ctx);
@@ -2196,7 +2243,6 @@ static int __mfc_enc_set_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
 				continue;
 
 			if (ctx_ctrl->id == ctrl->id) {
-				ctx_ctrl->set.has_new = 1;
 				ctx_ctrl->set.val = ctrl->value;
 				if ((ctx_ctrl->id == \
 					V4L2_CID_MPEG_VIDEO_H264_HIERARCHICAL_CODING_LAYER_CH) ||
@@ -2209,8 +2255,10 @@ static int __mfc_enc_set_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
 					if (enc->sh_handle_svc.fd == -1) {
 						enc->sh_handle_svc.fd = ctrl->value;
 						if (mfc_mem_get_user_shared_handle(ctx,
-									&enc->sh_handle_svc, "SVC"))
+								&enc->sh_handle_svc, "SVC")) {
+							enc->sh_handle_svc.fd = -1;
 							return -EINVAL;
+						}
 					}
 				}
 				if (ctx_ctrl->id == V4L2_CID_MPEG_MFC51_VIDEO_I_PERIOD_CH &&
@@ -2234,6 +2282,7 @@ static int __mfc_enc_set_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
 						return ret;
 				}
 
+				ctx_ctrl->set.has_new = 1;
 				found = 1;
 				break;
 			}
