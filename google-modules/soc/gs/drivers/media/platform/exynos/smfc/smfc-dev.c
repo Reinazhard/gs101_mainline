@@ -30,21 +30,22 @@
 #define SMFC_QOS_WAIT 2
 #endif
 
-static atomic_t smfc_hwfc_state;
-static wait_queue_head_t smfc_hwfc_sync_wq;
-static wait_queue_head_t smfc_suspend_wq;
-
-static void g2d_pm_qos_update_request(struct smfc_dev *smfc);
-static void g2d_pm_qos_reset_request(struct smfc_dev *smfc);
-static void smfc_dev_release(struct v4l2_device *v4l2_dev);
-static void smfc_vb2_buf_cleanup(struct vb2_buffer *vb);
-static void smfc_deinit_clock(struct smfc_dev *smfc);
-
 enum {
 	SMFC_HWFC_STANDBY = 0,
 	SMFC_HWFC_RUN,
 	SMFC_HWFC_WAIT,
 };
+
+static atomic_t smfc_hwfc_state = ATOMIC_INIT(SMFC_HWFC_STANDBY);
+static DECLARE_WAIT_QUEUE_HEAD(smfc_hwfc_sync_wq);
+
+static void g2d_pm_qos_add_request(struct smfc_dev *smfc);
+static void g2d_pm_qos_remove_request(struct smfc_dev *smfc);
+static void g2d_pm_qos_update_request(struct smfc_dev *smfc);
+static void g2d_pm_qos_reset_request(struct smfc_dev *smfc);
+static void smfc_dev_release(struct v4l2_device *v4l2_dev);
+static void smfc_vb2_buf_cleanup(struct vb2_buffer *vb);
+static void smfc_deinit_clock(struct smfc_dev *smfc);
 
 int exynos_smfc_wait_done(bool enable_hwfc)
 {
@@ -69,38 +70,64 @@ static void __exynos_smfc_wakeup_done_waiters(struct smfc_ctx *ctx)
 	}
 }
 
+static void smfc_finish_work(struct work_struct *work)
+{
+	struct smfc_dev *smfc = container_of(work, struct smfc_dev, finish_work);
+	struct smfc_ctx *ctx;
+	unsigned long flags;
+	bool timedout;
+
+	spin_lock_irqsave(&smfc->flag_lock, flags);
+	timedout = !!(smfc->flags & SMFC_DEV_TIMEDOUT);
+	spin_unlock_irqrestore(&smfc->flag_lock, flags);
+
+	if (timedout) {
+		if (smfc->irq >= 0)
+			synchronize_irq(smfc->irq);
+		spin_lock_irqsave(&smfc->flag_lock, flags);
+		smfc->flags &= ~SMFC_DEV_TIMEDOUT;
+		spin_unlock_irqrestore(&smfc->flag_lock, flags);
+	}
+
+	ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
+	if (ctx)
+		v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
+}
+
 static irqreturn_t exynos_smfc_irq_handler(int irq, void *priv)
 {
 	struct smfc_dev *smfc = priv;
-	struct smfc_ctx *ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
+	struct smfc_ctx *ctx;
 	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
-	u32 streamsize = smfc_get_streamsize(smfc);
-	u32 thumb_streamsize = smfc_get_2nd_streamsize(smfc);
-	bool suspending = false;
+	u32 streamsize;
+	u32 thumb_streamsize;
+	unsigned long flags;
 
-	spin_lock(&smfc->flag_lock);
+	spin_lock_irqsave(&smfc->flag_lock, flags);
 
 	if (!!(smfc->flags & SMFC_DEV_TIMEDOUT)) {
-		/* The tieout handler does the rest */
+		/* The timeout handler does the rest */
 		dev_err(smfc->dev, "Interrupt occurred after timed-out.\n");
-		spin_unlock(&smfc->flag_lock);
+		spin_unlock_irqrestore(&smfc->flag_lock, flags);
 		return IRQ_HANDLED;
 	}
 
 	if (!(smfc->flags & SMFC_DEV_RUNNING)) {
-		smfc_dump_registers(smfc);
-		/* The tieout handler does the rest */
 		dev_err(smfc->dev, "Interrupt occurred but HW state was not running.\n");
-		spin_unlock(&smfc->flag_lock);
+		spin_unlock_irqrestore(&smfc->flag_lock, flags);
 		return IRQ_HANDLED;
 	}
 
-	suspending = !!(smfc->flags & SMFC_DEV_SUSPENDING);
+	streamsize = smfc_get_streamsize(smfc);
+	thumb_streamsize = smfc_get_2nd_streamsize(smfc);
+
 	if (!!(smfc->flags & SMFC_DEV_OTF_EMUMODE))
 		timer_delete(&smfc->timer);
 	smfc->flags &= ~(SMFC_DEV_RUNNING | SMFC_DEV_OTF_EMUMODE);
 
-	spin_unlock(&smfc->flag_lock);
+	spin_unlock_irqrestore(&smfc->flag_lock, flags);
+
+	ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
 
 	if (!smfc_hwstatus_okay(smfc, ctx)) {
 		smfc_dump_registers(smfc);
@@ -138,20 +165,7 @@ static irqreturn_t exynos_smfc_irq_handler(int irq, void *priv)
 
 		__exynos_smfc_wakeup_done_waiters(ctx);
 
-		if (!suspending) {
-			v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
-		} else {
-			/*
-			 * smfc_resume() is in charge of calling
-			 * v4l2_m2m_job_finish() on resuming
-			 * from Suspend To RAM
-			 */
-			spin_lock(&smfc->flag_lock);
-			smfc->flags &= ~SMFC_DEV_SUSPENDING;
-			spin_unlock(&smfc->flag_lock);
-
-			wake_up(&smfc_suspend_wq);
-		}
+		schedule_work(&smfc->finish_work);
 	} else {
 		dev_err(smfc->dev, "Spurious interrupt on H/W JPEG occurred\n");
 	}
@@ -164,18 +178,16 @@ static void smfc_timedout_handler(struct timer_list *arg)
 	struct smfc_dev *smfc = timer_container_of(smfc, arg, timer);
 	struct smfc_ctx *ctx;
 	unsigned long flags;
-	bool suspending;
 
 	spin_lock_irqsave(&smfc->flag_lock, flags);
 	if (!(smfc->flags & SMFC_DEV_RUNNING)) {
-		/* Interrupt is occurred before timer handler is called */
+		/* Interrupt occurred before timer handler was called */
 		spin_unlock_irqrestore(&smfc->flag_lock, flags);
 		return;
 	}
 
 	/* timer is enabled only when HWFC is enabled */
 	WARN_ON(!(smfc->flags & SMFC_DEV_OTF_EMUMODE));
-	suspending = !!(smfc->flags & SMFC_DEV_SUSPENDING);
 	smfc->flags |= SMFC_DEV_TIMEDOUT; /* indicate the timedout is handled */
 	smfc->flags &= ~(SMFC_DEV_RUNNING | SMFC_DEV_OTF_EMUMODE);
 	spin_unlock_irqrestore(&smfc->flag_lock, flags);
@@ -195,26 +207,19 @@ static void smfc_timedout_handler(struct timer_list *arg)
 
 	ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
 	if (ctx) {
-		v4l2_m2m_buf_done(v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
-		v4l2_m2m_buf_done(v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
+		struct vb2_v4l2_buffer *vb;
+
+		vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+		if (vb)
+			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+		vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		if (vb)
+			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 
 		__exynos_smfc_wakeup_done_waiters(ctx);
-
-		if (!suspending) {
-			v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
-		} else {
-			spin_lock(&smfc->flag_lock);
-			smfc->flags &= ~SMFC_DEV_SUSPENDING;
-			spin_unlock(&smfc->flag_lock);
-
-			wake_up(&smfc_suspend_wq);
-		}
 	}
 
-	spin_lock_irqsave(&smfc->flag_lock, flags);
-	/* finished timedout handling */
-	smfc->flags &= ~SMFC_DEV_TIMEDOUT;
-	spin_unlock_irqrestore(&smfc->flag_lock, flags);
+	schedule_work(&smfc->finish_work);
 }
 
 static int smfc_vb2_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
@@ -346,7 +351,6 @@ static int smfc_vb2_buf_prepare(struct vb2_buffer *vb)
 {
 	struct smfc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	unsigned int i;
-	bool full_clean = false;
 
 	/* output buffers should have valid bytes_used */
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
@@ -374,8 +378,6 @@ static int smfc_vb2_buf_prepare(struct vb2_buffer *vb)
 			 * Therefore, the image producer (MCSC) and the read DMA
 			 * of JPEG/SMFC should access the memory with the same
 			 * shareability attributes.
-			if (ctx->enable_hwfc)
-				clean_cache = false;
 			 */
 		} else {
 			/* buffer contains JPEG stream to decompress */
@@ -398,31 +400,10 @@ static int smfc_vb2_buf_prepare(struct vb2_buffer *vb)
 				planebits *= ctx->img_fmt->bpp_buf[i];
 				vb2_set_plane_payload(vb, i, planebits / 8);
 			}
-		} else {
-			/*
-			 * capture buffer of compression should be fully
-			 * invalidated
-			 */
-			full_clean = true;
 		}
 	}
 
-	/*
-	 * FIXME: develop how to maintain a part of buffer
-	if (!(to_vb2_v4l2_buffer(vb)->flags & V4L2_BUF_FLAG_NO_CACHE_CLEAN))
-		return (full_clean) ?
-			vb2_ion_buf_prepare(vb) : vb2_ion_buf_prepare_exact(vb);
-	 */
 	return 0;
-}
-
-static void smfc_vb2_buf_finish(struct vb2_buffer *vb)
-{
-	/*
-	 * FIXME: develop how to maintain a part of buffer
-	if (!(vb->v4l2_buf.flags & V4L2_BUF_FLAG_NO_CACHE_INVALIDATE))
-		vb2_ion_buf_finish_exact(vb);
-	 */
 }
 
 static void smfc_vb2_buf_cleanup(struct vb2_buffer *vb)
@@ -496,7 +477,6 @@ static struct vb2_ops smfc_vb2_ops = {
 	.queue_setup	= smfc_vb2_queue_setup,
 	.buf_init	= smfc_vb2_buf_init,
 	.buf_prepare	= smfc_vb2_buf_prepare,
-	.buf_finish	= smfc_vb2_buf_finish,
 	.buf_cleanup	= smfc_vb2_buf_cleanup,
 	.buf_queue	= smfc_vb2_buf_queue,
 	.stop_streaming	= smfc_vb2_stop_streaming,
@@ -541,7 +521,7 @@ static int exynos_smfc_open(struct file *filp)
 	struct smfc_ctx *ctx;
 	int ret;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
 
@@ -566,13 +546,20 @@ static int exynos_smfc_open(struct file *filp)
 
 	if (!IS_ERR(smfc->clk_gate)) {
 		ret = clk_prepare(smfc->clk_gate);
-		if (!ret && !IS_ERR(smfc->clk_gate2))
-			ret = clk_prepare(smfc->clk_gate2);
 		if (ret) {
-			clk_unprepare(smfc->clk_gate);
 			dev_err(smfc->dev,
-				"Failed(%d) to prepare gate clocks\n", ret);
+				"Failed(%d) to prepare gate clock\n", ret);
 			goto err_clk;
+		}
+		if (!IS_ERR(smfc->clk_gate2)) {
+			ret = clk_prepare(smfc->clk_gate2);
+			if (ret) {
+				clk_unprepare(smfc->clk_gate);
+				dev_err(smfc->dev,
+					"Failed(%d) to prepare gate2 clock\n",
+					ret);
+				goto err_clk;
+			}
 		}
 	}
 
@@ -664,16 +651,17 @@ static bool smfc_check_hwfc_configuration(struct smfc_ctx *ctx, bool hwfc_en)
 static void smfc_m2m_device_run(void *priv)
 {
 	struct smfc_ctx *ctx = priv;
+	struct vb2_v4l2_buffer *vb;
 	unsigned long flags;
 	int ret;
-	unsigned char chroma_hfactor = ctx->chroma_hfactor;
-	unsigned char chroma_vfactor = ctx->chroma_vfactor;
-	unsigned char restart_interval = ctx->restart_interval;
-	unsigned char quality_factor = ctx->quality_factor;
-	unsigned char thumb_quality_factor = ctx->thumb_quality_factor;
-	unsigned char enable_hwfc = ctx->enable_hwfc;
+	unsigned char chroma_hfactor;
+	unsigned char chroma_vfactor;
+	unsigned char restart_interval;
+	unsigned char quality_factor;
+	unsigned char thumb_quality_factor;
+	unsigned char enable_hwfc;
 
-	ret = in_hardirq() ? pm_runtime_get(ctx->smfc->dev) : pm_runtime_get_sync(ctx->smfc->dev);
+	ret = pm_runtime_resume_and_get(ctx->smfc->dev);
 	if (ret < 0) {
 		pr_err("Failed to enable power\n");
 		goto err_pm;
@@ -695,20 +683,32 @@ static void smfc_m2m_device_run(void *priv)
 		goto err_clk;
 	}
 
-	if (!smfc_check_hwfc_configuration(ctx, !!enable_hwfc))
+	v4l2_ctrl_lock(ctx->ctrl_qtbl2);
+	chroma_hfactor = ctx->chroma_hfactor;
+	chroma_vfactor = ctx->chroma_vfactor;
+	restart_interval = ctx->restart_interval;
+	quality_factor = ctx->quality_factor;
+	thumb_quality_factor = ctx->thumb_quality_factor;
+	enable_hwfc = ctx->enable_hwfc;
+
+	if (!smfc_check_hwfc_configuration(ctx, !!enable_hwfc)) {
+		v4l2_ctrl_unlock(ctx->ctrl_qtbl2);
 		goto err_hwfc;
+	}
 
 	smfc_hwconfigure_reset(ctx->smfc);
 
 	if (!!(ctx->flags & SMFC_CTX_COMPRESS)) {
 		smfc_hwconfigure_tables(ctx, quality_factor,
 					ctx->ctrl_qtbl2->p_cur.p_u8);
+		v4l2_ctrl_unlock(ctx->ctrl_qtbl2);
 		smfc_hwconfigure_image(ctx, chroma_hfactor, chroma_vfactor);
 		if (!!(ctx->flags & SMFC_CTX_B2B_COMPRESS)) {
 			smfc_hwconfigure_2nd_tables(ctx, thumb_quality_factor);
 			smfc_hwconfigure_2nd_image(ctx, !!enable_hwfc);
 		}
 	} else {
+		v4l2_ctrl_unlock(ctx->ctrl_qtbl2);
 		if (ctx->stream_width != ctx->width || ctx->stream_height != ctx->height) {
 			dev_err(ctx->smfc->dev,
 				"Downscaling on decompression not allowed\n");
@@ -736,8 +736,6 @@ static void smfc_m2m_device_run(void *priv)
 		atomic_set(&smfc_hwfc_state, SMFC_HWFC_RUN);
 	}
 
-	ctx->ktime_beg = ktime_get();
-
 	smfc_hwconfigure_start(ctx, restart_interval, !!enable_hwfc);
 
 	return;
@@ -752,8 +750,12 @@ err_clk:
 	g2d_pm_qos_reset_request(ctx->smfc);
 	pm_runtime_put(ctx->smfc->dev);
 err_pm:
-	v4l2_m2m_buf_done(v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
-	v4l2_m2m_buf_done(v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx), VB2_BUF_STATE_ERROR);
+	vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	if (vb)
+		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (vb)
+		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 	/*
 	 * It is safe to call v4l2_m2m_job_finish() here because .device_run()
 	 * is called without any lock held
@@ -902,7 +904,7 @@ static int smfc_init_clock(struct device *dev, struct smfc_dev *smfc)
 
 static int smfc_find_hw_version(struct device *dev, struct smfc_dev *smfc)
 {
-	int ret = pm_runtime_get_sync(dev);
+	int ret = pm_runtime_resume_and_get(dev);
 
 	if (ret < 0) {
 		dev_err(dev, "Failed(%d) to get the local power\n", ret);
@@ -913,22 +915,27 @@ static int smfc_find_hw_version(struct device *dev, struct smfc_dev *smfc)
 
 	if (!IS_ERR(smfc->clk_gate)) {
 		ret = clk_prepare_enable(smfc->clk_gate);
-		if (!ret && !IS_ERR(smfc->clk_gate2))
-			ret = clk_prepare_enable(smfc->clk_gate2);
 		if (ret) {
-			clk_disable_unprepare(smfc->clk_gate);
-			dev_err(dev, "Failed(%d) to get gate clocks\n", ret);
+			dev_err(dev, "Failed(%d) to enable gate clock\n", ret);
 			goto err_clk;
+		}
+		if (!IS_ERR(smfc->clk_gate2)) {
+			ret = clk_prepare_enable(smfc->clk_gate2);
+			if (ret) {
+				clk_disable_unprepare(smfc->clk_gate);
+				dev_err(dev, "Failed(%d) to enable gate2 clock\n",
+					ret);
+				goto err_clk;
+			}
 		}
 	}
 
-	if (ret >= 0) {
-		smfc->hwver = readl(smfc->reg + REG_IP_VERSION_NUMBER);
-		if (!IS_ERR(smfc->clk_gate)) {
-			clk_disable_unprepare(smfc->clk_gate);
-			if (!IS_ERR(smfc->clk_gate2))
-				clk_disable_unprepare(smfc->clk_gate2);
-		}
+	smfc->hwver = readl(smfc->reg + REG_IP_VERSION_NUMBER);
+
+	if (!IS_ERR(smfc->clk_gate)) {
+		clk_disable_unprepare(smfc->clk_gate);
+		if (!IS_ERR(smfc->clk_gate2))
+			clk_disable_unprepare(smfc->clk_gate2);
 	}
 
 err_clk:
@@ -939,6 +946,14 @@ err_clk:
 }
 
 #if IS_ENABLED(CONFIG_EXYNOS_PM_QOS) || IS_ENABLED(CONFIG_EXYNOS_PM_QOS_MODULE)
+static void g2d_pm_qos_add_request(struct smfc_dev *smfc)
+{
+	exynos_pm_qos_add_request(&smfc->qosreq_int,
+				  PM_QOS_DEVICE_THROUGHPUT, 0);
+	exynos_pm_qos_add_request(&smfc->qosreq_mif,
+				  PM_QOS_BUS_THROUGHPUT, 0);
+}
+
 static void g2d_pm_qos_remove_request(struct smfc_dev *smfc)
 {
 	exynos_pm_qos_remove_request(&smfc->qosreq_int);
@@ -948,6 +963,9 @@ static void g2d_pm_qos_remove_request(struct smfc_dev *smfc)
 /* Helper function to request PM QoS */
 static void g2d_pm_qos_update_request(struct smfc_dev *smfc)
 {
+	if (smfc->qosreq_int_level <= 0 && smfc->qosreq_mif_level <= 0)
+		return;
+
 	cancel_delayed_work_sync(&smfc->qos_work);
 
 	if (smfc->qosreq_int_level > 0)
@@ -961,22 +979,31 @@ static void smfc_qos_release(struct work_struct *qos_work)
 {
 	struct smfc_dev *smfc = container_of(to_delayed_work(qos_work), struct smfc_dev, qos_work);
 
-	exynos_pm_qos_update_request(&smfc->qosreq_int, 0);
-	exynos_pm_qos_update_request(&smfc->qosreq_mif, 0);
+	if (smfc->qosreq_int_level > 0)
+		exynos_pm_qos_update_request(&smfc->qosreq_int, 0);
+	if (smfc->qosreq_mif_level > 0)
+		exynos_pm_qos_update_request(&smfc->qosreq_mif, 0);
 }
 
 /* Helper function to release PM QoS */
 static void g2d_pm_qos_reset_request(struct smfc_dev *smfc)
 {
+	if (smfc->qosreq_int_level <= 0 && smfc->qosreq_mif_level <= 0)
+		return;
+
 	/* TODO: Optimise delay time or initialise it using DT property */
 	mod_delayed_work(system_percpu_wq, &smfc->qos_work, msecs_to_jiffies(SMFC_QOS_WAIT));
 }
 #else
-static void g2d_pm_qos_add_request(struct device *dev, struct smfc_dev *smfc)
+static void g2d_pm_qos_add_request(struct smfc_dev *smfc)
 {
 }
 
 static void g2d_pm_qos_remove_request(struct smfc_dev *smfc)
+{
+}
+
+static void smfc_qos_release(struct work_struct *qos_work)
 {
 }
 
@@ -989,13 +1016,29 @@ static void g2d_pm_qos_reset_request(struct smfc_dev *smfc)
 }
 #endif
 
+static void smfc_clear_iommu_fault_handler(struct smfc_dev *smfc)
+{
+	struct iommu_domain *domain;
+
+	if (!smfc->iommu_fault_registered)
+		return;
+
+	domain = iommu_get_domain_for_dev(smfc->dev);
+	if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
+		iommu_set_fault_handler(domain, NULL, NULL);
+	smfc->iommu_fault_registered = false;
+}
+
 int smfc_iommu_fault_handler(struct iommu_domain *domain, struct device *dev,
 			     unsigned long iova, int flags, void *token)
 {
 	struct smfc_dev *smfc = token;
+	unsigned long irqflags;
 
+	spin_lock_irqsave(&smfc->flag_lock, irqflags);
 	if (smfc->flags & SMFC_DEV_RUNNING)
 		smfc_dump_registers(smfc);
+	spin_unlock_irqrestore(&smfc->flag_lock, irqflags);
 
 	return 0;
 }
@@ -1060,22 +1103,21 @@ static int exynos_smfc_probe(struct platform_device *pdev)
 	struct iommu_domain *domain;
 	const struct of_device_id *of_id;
 	int ret;
-	int irq;
-
-	atomic_set(&smfc_hwfc_state, SMFC_HWFC_STANDBY);
-	init_waitqueue_head(&smfc_hwfc_sync_wq);
-	init_waitqueue_head(&smfc_suspend_wq);
 
 	/*
 	 * The interrupt handler, the m2m job worker and the file operations all
 	 * reach this object, so its lifetime follows the last user of the video
 	 * device, not the platform device: smfc_dev_release() frees it.
 	 */
-	smfc = kzalloc(sizeof(*smfc), GFP_KERNEL);
+	smfc = kzalloc_obj(*smfc);
 	if (!smfc)
 		return -ENOMEM;
 
 	smfc->dev = &pdev->dev;
+	spin_lock_init(&smfc->flag_lock);
+	INIT_WORK(&smfc->finish_work, smfc_finish_work);
+	INIT_DELAYED_WORK(&smfc->qos_work, smfc_qos_release);
+	timer_setup(&smfc->timer, smfc_timedout_handler, 0);
 
 	dma_set_mask(&pdev->dev, DMA_BIT_MASK(32));
 
@@ -1087,25 +1129,22 @@ static int exynos_smfc_probe(struct platform_device *pdev)
 	}
 
 	of_id = of_match_node(exynos_smfc_match, pdev->dev.of_node);
-	smfc->devdata = of_id->data;
-
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0) {
-		dev_err(&pdev->dev, "Failed to get IRQ");
-		ret = irq;
+	if (!of_id) {
+		ret = -ENODEV;
 		goto err_free;
 	}
+	smfc->devdata = of_id->data;
 
-	ret = devm_request_irq(&pdev->dev, irq, exynos_smfc_irq_handler,
-			       0, pdev->name, smfc);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to install IRQ handler");
+	smfc->irq = platform_get_irq(pdev, 0);
+	if (smfc->irq < 0) {
+		dev_err(&pdev->dev, "Failed to get IRQ");
+		ret = smfc->irq;
 		goto err_free;
 	}
 
 	ret = smfc_init_clock(&pdev->dev, smfc);
 	if (ret)
-		goto err_free_irq;
+		goto err_free;
 
 	smfc->device_id = of_alias_get_id(pdev->dev.of_node, "jpeg");
 	if (smfc->device_id < 0) {
@@ -1113,9 +1152,6 @@ static int exynos_smfc_probe(struct platform_device *pdev)
 			 "device ID is not declared: unique device\n");
 		smfc->device_id = -1;
 	}
-
-	INIT_DELAYED_WORK(&smfc->qos_work, smfc_qos_release);
-	pm_runtime_enable(&pdev->dev);
 
 	if (of_property_read_u32(pdev->dev.of_node, "smfc,int_qos_minlock",
 				 (u32 *)&smfc->qosreq_int_level))
@@ -1127,47 +1163,47 @@ static int exynos_smfc_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, smfc);
 
-	exynos_pm_qos_add_request(&smfc->qosreq_int, PM_QOS_DEVICE_THROUGHPUT, 0);
-	exynos_pm_qos_add_request(&smfc->qosreq_mif, PM_QOS_BUS_THROUGHPUT, 0);
-
-	ret = smfc_init_v4l2(&pdev->dev, smfc);
-	if (ret < 0)
-		goto err_free_irq;
-
-	domain = iommu_get_domain_for_dev(&pdev->dev);
-	if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
-		/* Used just for logging. */
-		iommu_set_fault_handler(domain, smfc_iommu_fault_handler, smfc);
-
-	timer_setup(&smfc->timer, smfc_timedout_handler, 0);
+	g2d_pm_qos_add_request(smfc);
+	pm_runtime_enable(&pdev->dev);
 
 	ret = smfc_find_hw_version(&pdev->dev, smfc);
 	if (ret < 0)
-		goto err_hwver;
+		goto err_pm;
 
-	spin_lock_init(&smfc->flag_lock);
+	domain = iommu_get_domain_for_dev(&pdev->dev);
+	if (domain && domain->cookie_type == IOMMU_COOKIE_NONE) {
+		/* Used just for logging. */
+		iommu_set_fault_handler(domain, smfc_iommu_fault_handler, smfc);
+		smfc->iommu_fault_registered = true;
+	}
 
-	dev_info(
-		&pdev->dev,
-		"Probed H/W Version: %02x.%02x.%04x int_level=%d mif_level=%d \n",
-		(smfc->hwver >> 24) & 0xFF, (smfc->hwver >> 16) & 0xFF, smfc->hwver & 0xFFFF,
-		smfc->qosreq_int_level, smfc->qosreq_mif_level);
+	ret = devm_request_irq(&pdev->dev, smfc->irq, exynos_smfc_irq_handler,
+			       0, pdev->name, smfc);
+	if (ret) {
+		dev_err(&pdev->dev, "Failed to install IRQ handler");
+		goto err_iommu;
+	}
+
+	ret = smfc_init_v4l2(&pdev->dev, smfc);
+	if (ret < 0)
+		goto err_irq;
+
+	dev_info(&pdev->dev,
+		 "Probed H/W Version: %02x.%02x.%04x int_level=%d mif_level=%d\n",
+		 (smfc->hwver >> 24) & 0xFF, (smfc->hwver >> 16) & 0xFF,
+		 smfc->hwver & 0xFFFF,
+		 smfc->qosreq_int_level, smfc->qosreq_mif_level);
 	return 0;
 
-err_hwver:
-	/*
-	 * The handler still reaches smfc, so free the interrupt first.  The
-	 * video device was published, so smfc_deinit_v4l2() holds the last
-	 * reference and frees smfc from the final close.
-	 */
-	devm_free_irq(&pdev->dev, irq, smfc);
-	smfc_deinit_v4l2(&pdev->dev, smfc);
-	return ret;
-
-err_free_irq:
-	/* Not devres-managed, so a failed probe must release them here */
+err_irq:
+	devm_free_irq(&pdev->dev, smfc->irq, smfc);
+err_iommu:
+	smfc_clear_iommu_fault_handler(smfc);
+err_pm:
+	cancel_delayed_work_sync(&smfc->qos_work);
+	g2d_pm_qos_remove_request(smfc);
+	pm_runtime_disable(&pdev->dev);
 	smfc_deinit_clock(smfc);
-	devm_free_irq(&pdev->dev, irq, smfc);
 err_free:
 	kfree(smfc);
 	return ret;
@@ -1198,35 +1234,24 @@ static void smfc_dev_release(struct v4l2_device *v4l2_dev)
 static void exynos_smfc_remove(struct platform_device *pdev)
 {
 	struct smfc_dev *smfc = platform_get_drvdata(pdev);
-	int irq = platform_get_irq(pdev, 0);
 
 	/*
-	 * devres releases the interrupt only after this function returns.
 	 * Pause the job queue and wait for a running job while the interrupt is
-	 * still there to report it, then free it: afterwards neither the
-	 * handler nor a job can touch smfc.
+	 * still active to report it, then drain the timer, interrupt, and
+	 * queued work before dropping driver resources.
 	 */
 	v4l2_m2m_suspend(smfc->m2mdev);
 
 	timer_delete_sync(&smfc->timer);
 
-	/*
-	 * Cancel before g2d_pm_qos_remove_request() removes the requests this
-	 * work writes to, and before smfc_dev_release() frees smfc.
-	 */
+	if (smfc->irq >= 0)
+		devm_free_irq(&pdev->dev, smfc->irq, smfc);
+
+	cancel_work_sync(&smfc->finish_work);
 	cancel_delayed_work_sync(&smfc->qos_work);
-
-	if (irq >= 0)
-		devm_free_irq(&pdev->dev, irq, smfc);
-
+	smfc_clear_iommu_fault_handler(smfc);
 	g2d_pm_qos_remove_request(smfc);
-
 	pm_runtime_disable(&pdev->dev);
-
-	/*
-	 * The clocks are not released here: an open descriptor outlives this
-	 * function, so smfc_dev_release() releases them with the rest.
-	 */
 
 	/*
 	 * smfc_deinit_v4l2() drops our reference; an open descriptor keeps
@@ -1239,24 +1264,9 @@ static void exynos_smfc_remove(struct platform_device *pdev)
 static int smfc_suspend(struct device *dev)
 {
 	struct smfc_dev *smfc = dev_get_drvdata(dev);
-	unsigned long flags;
 
-	spin_lock_irqsave(&smfc->flag_lock, flags);
-	if (!!(smfc->flags & SMFC_DEV_RUNNING))
-		smfc->flags |= SMFC_DEV_SUSPENDING;
-	spin_unlock_irqrestore(&smfc->flag_lock, flags);
-
-	/*
-	 * SMFC_DEV_SUSPENDING is cleared by exynos_smfc_irq_handler()
-	 * It is okay to read flags without a lock because the flag is not
-	 * updated during reading the flag.
-	 */
-	wait_event(smfc_suspend_wq, !(smfc->flags & SMFC_DEV_SUSPENDING));
-
-	/*
-	 * It is guaranteed that the Runtime PM is suspended
-	 * and all relavent clocks are disabled.
-	 */
+	v4l2_m2m_suspend(smfc->m2mdev);
+	flush_work(&smfc->finish_work);
 
 	return 0;
 }
@@ -1264,11 +1274,9 @@ static int smfc_suspend(struct device *dev)
 static int smfc_resume(struct device *dev)
 {
 	struct smfc_dev *smfc = dev_get_drvdata(dev);
-	struct smfc_ctx *ctx = v4l2_m2m_get_curr_priv(smfc->m2mdev);
 
-	/* completing the unfinished job and resuming the next pending jobs */
-	if (ctx)
-		v4l2_m2m_job_finish(smfc->m2mdev, ctx->fh.m2m_ctx);
+	v4l2_m2m_resume(smfc->m2mdev);
+
 	return 0;
 }
 #endif
@@ -1276,13 +1284,13 @@ static int smfc_resume(struct device *dev)
 static void exynos_smfc_shutdown(struct platform_device *pdev)
 {
 	struct smfc_dev *smfc = platform_get_drvdata(pdev);
-	unsigned long flags;
 
-	spin_lock_irqsave(&smfc->flag_lock, flags);
-	if (!!(smfc->flags & SMFC_DEV_RUNNING))
-		smfc->flags |= SMFC_DEV_SUSPENDING;
-	spin_unlock_irqrestore(&smfc->flag_lock, flags);
-	wait_event(smfc_suspend_wq, !(smfc->flags & SMFC_DEV_SUSPENDING));
+	v4l2_m2m_suspend(smfc->m2mdev);
+	timer_delete_sync(&smfc->timer);
+	if (smfc->irq >= 0)
+		disable_irq(smfc->irq);
+	cancel_work_sync(&smfc->finish_work);
+	cancel_delayed_work_sync(&smfc->qos_work);
 }
 
 static const struct dev_pm_ops exynos_smfc_pm_ops = {
