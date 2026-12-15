@@ -1049,11 +1049,13 @@ static int mfc_dec_dqbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
 		/* Memcpy from dec->ref_info to shared memory */
 		if (dec->ref_info) {
 			srcBuf = &dec->ref_info[buf->index];
-			for (ncount = 0; ncount < MFC_MAX_BUFFERS; ncount++) {
-				if (srcBuf->dpb[ncount].fd[0] == MFC_INFO_INIT_FD)
-					break;
-				mfc_debug(2, "[REFINFO] DQ index[%d] Released FD = %d\n",
-						buf->index, srcBuf->dpb[ncount].fd[0]);
+			if (static_branch_unlikely(&mfc_debug_key)) {
+				for (ncount = 0; ncount < MFC_MAX_BUFFERS; ncount++) {
+					if (srcBuf->dpb[ncount].fd[0] == MFC_INFO_INIT_FD)
+						break;
+					mfc_debug(2, "[REFINFO] DQ index[%d] Released FD = %d\n",
+						  buf->index, srcBuf->dpb[ncount].fd[0]);
+				}
 			}
 
 			if (dec->sh_handle_dpb.vaddr != NULL) {

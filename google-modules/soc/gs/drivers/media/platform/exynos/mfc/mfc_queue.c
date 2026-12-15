@@ -649,12 +649,15 @@ struct mfc_buf *mfc_search_for_dpb(struct mfc_core_ctx *core_ctx)
 	if (!(dec->queued_dpb & ~dec->dynamic_used))
 		mfc_debug(2, "[DPB] All enqueued DPBs are referencing\n");
 
-	__mfc_print_dpb_queue(core_ctx, dec);
+	if (static_branch_unlikely(&mfc_debug_key))
+		__mfc_print_dpb_queue(core_ctx, dec);
 	spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 
-	mutex_lock(&dec->dpb_mutex);
-	mfc_print_dpb_table(ctx);
-	mutex_unlock(&dec->dpb_mutex);
+	if (static_branch_unlikely(&mfc_debug_key)) {
+		mutex_lock(&dec->dpb_mutex);
+		mfc_print_dpb_table(ctx);
+		mutex_unlock(&dec->dpb_mutex);
+	}
 
 	return NULL;
 }
@@ -708,10 +711,12 @@ struct mfc_buf *mfc_search_move_dpb_nal_q(struct mfc_core_ctx *core_ctx)
 	if (!(dec->queued_dpb & ~dec->dynamic_used))
 		mfc_debug(2, "[NALQ][DPB] All enqueued DPBs are referencing\n");
 
-	__mfc_print_dpb_queue(core_ctx, dec);
+	if (static_branch_unlikely(&mfc_debug_key))
+		__mfc_print_dpb_queue(core_ctx, dec);
 	spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 
-	mfc_print_dpb_table(ctx);
+	if (static_branch_unlikely(&mfc_debug_key))
+		mfc_print_dpb_table(ctx);
 
 	return NULL;
 }
