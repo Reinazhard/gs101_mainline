@@ -306,7 +306,8 @@ static inline int mfc_enc_get_ts_delta(struct mfc_ctx *ctx)
 	int ts_delta = 0;
 
 	if (!ctx->ts_last_interval) {
-		ts_delta = p->rc_framerate_res / p->rc_framerate;
+		ts_delta = p->rc_framerate ?
+			(p->rc_framerate_res / p->rc_framerate) : 0;
 		mfc_debug(3, "[DFR] default delta: %d\n", ts_delta);
 	} else {
 		/*
@@ -320,8 +321,8 @@ static inline int mfc_enc_get_ts_delta(struct mfc_ctx *ctx)
 		 * (Preventing both overflow and calculation duplication)
 		 */
 		if (IS_H263_ENC(ctx))
-			ts_delta = ctx->ts_last_interval *
-				p->rc_framerate_res / 1000000;
+			ts_delta = div_u64((u64)ctx->ts_last_interval *
+					   p->rc_framerate_res, 1000000);
 		else
 			ts_delta = ctx->ts_last_interval / 100;
 	}

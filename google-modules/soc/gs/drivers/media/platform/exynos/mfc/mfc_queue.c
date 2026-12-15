@@ -431,33 +431,15 @@ void mfc_move_buf_all(struct mfc_ctx *ctx, struct mfc_buf_queue *to_queue,
 		struct mfc_buf_queue *from_queue, enum mfc_queue_top_type top)
 {
 	unsigned long flags;
-	struct mfc_buf *mfc_buf = NULL;
 
 	spin_lock_irqsave(&ctx->buf_queue_lock, flags);
 
-	if (top == MFC_QUEUE_ADD_TOP) {
-		while (!list_empty(&from_queue->head)) {
-			mfc_buf = list_entry(from_queue->head.prev, struct mfc_buf, list);
+	if (top == MFC_QUEUE_ADD_TOP)
+		list_splice_init(&from_queue->head, &to_queue->head);
+	else
+		list_splice_tail_init(&from_queue->head, &to_queue->head);
 
-			list_del(&mfc_buf->list);
-			from_queue->count--;
-
-			list_add(&mfc_buf->list, &to_queue->head);
-			to_queue->count++;
-		}
-	} else {
-		while (!list_empty(&from_queue->head)) {
-			mfc_buf = list_entry(from_queue->head.next, struct mfc_buf, list);
-
-			list_del(&mfc_buf->list);
-			from_queue->count--;
-
-			list_add_tail(&mfc_buf->list, &to_queue->head);
-			to_queue->count++;
-		}
-	}
-
-	INIT_LIST_HEAD(&from_queue->head);
+	to_queue->count += from_queue->count;
 	from_queue->count = 0;
 
 	spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
@@ -474,12 +456,13 @@ void mfc_cleanup_queue(spinlock_t *plock, struct mfc_buf_queue *queue)
 	while (!list_empty(&queue->head)) {
 		mfc_buf = list_entry(queue->head.next, struct mfc_buf, list);
 
+		list_del(&mfc_buf->list);
+		queue->count--;
+
 		for (i = 0; i < mfc_buf->vb.vb2_buf.num_planes; i++)
 			vb2_set_plane_payload(&mfc_buf->vb.vb2_buf, i, 0);
 
 		vb2_buffer_done(&mfc_buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
-		list_del(&mfc_buf->list);
-		queue->count--;
 	}
 
 	INIT_LIST_HEAD(&queue->head);
@@ -492,31 +475,30 @@ void mfc_cleanup_enc_src_queue(struct mfc_core_ctx *core_ctx)
 {
 	struct mfc_ctx *ctx = core_ctx->ctx;
 	unsigned long flags;
-	struct mfc_buf *mfc_buf = NULL;
+	struct mfc_buf *mfc_buf, *tmp_buf;
 	struct mfc_buf_queue *queue = &core_ctx->src_buf_queue;
+	LIST_HEAD(local_list);
+	bool batch;
 	int i;
 
 	spin_lock_irqsave(&ctx->buf_queue_lock, flags);
+	list_splice_init(&queue->head, &local_list);
+	queue->count = 0;
+	batch = IS_BUFFER_BATCH_MODE(ctx);
+	ctx->batch_mode = 0;
+	spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 
-	while (!list_empty(&queue->head)) {
-		mfc_buf = list_entry(queue->head.next, struct mfc_buf, list);
+	list_for_each_entry_safe(mfc_buf, tmp_buf, &local_list, list) {
+		list_del(&mfc_buf->list);
 
 		for (i = 0; i < mfc_buf->vb.vb2_buf.num_planes; i++) {
-			if (IS_BUFFER_BATCH_MODE(ctx))
+			if (batch)
 				mfc_bufcon_put_daddr(ctx, mfc_buf, i);
 			vb2_set_plane_payload(&mfc_buf->vb.vb2_buf, i, 0);
 		}
 
 		vb2_buffer_done(&mfc_buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
-		list_del(&mfc_buf->list);
-		queue->count--;
 	}
-
-	INIT_LIST_HEAD(&queue->head);
-	queue->count = 0;
-	ctx->batch_mode = 0;
-
-	spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 }
 
 void mfc_cleanup_enc_dst_queue(struct mfc_ctx *ctx)
@@ -531,12 +513,13 @@ void mfc_cleanup_enc_dst_queue(struct mfc_ctx *ctx)
 	while (!list_empty(&queue->head)) {
 		mfc_buf = list_entry(queue->head.next, struct mfc_buf, list);
 
+		list_del(&mfc_buf->list);
+		queue->count--;
+
 		for (i = 0; i < mfc_buf->vb.vb2_buf.num_planes; i++)
 			vb2_set_plane_payload(&mfc_buf->vb.vb2_buf, i, 0);
 
 		vb2_buffer_done(&mfc_buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
-		list_del(&mfc_buf->list);
-		queue->count--;
 	}
 
 	INIT_LIST_HEAD(&queue->head);
@@ -600,7 +583,8 @@ int mfc_check_for_dpb(struct mfc_core_ctx *core_ctx)
 		}
 	}
 
-	if (hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
+	if (!list_empty(&ctx->dst_buf_queue.head) &&
+	    hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
 		mfc_debug(2, "[DPB] All queued buf referencing\n");
 		spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 		return 1;
@@ -643,7 +627,8 @@ struct mfc_buf *mfc_search_for_dpb(struct mfc_core_ctx *core_ctx)
 	 * F/W will returns display only buffer whether if reference or not.
 	 * In this way the reference can be released by circulating.
 	 */
-	if (hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
+	if (!list_empty(&ctx->dst_buf_queue.head) &&
+	    hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
 		mfc_buf = list_entry(ctx->dst_buf_queue.head.next, struct mfc_buf, list);
 		mfc_buf->used = 1;
 		mfc_debug(2, "[DPB] All queued buf referencing. select buf[%d][%d]\n",
@@ -704,7 +689,8 @@ struct mfc_buf *mfc_search_move_dpb_nal_q(struct mfc_core_ctx *core_ctx)
 	 * that returned to the display index was displayed.
 	 * Therefore, NAL_Q mode can't be continued.
 	 */
-	if (hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
+	if (!list_empty(&ctx->dst_buf_queue.head) &&
+	    hweight64(dec->dynamic_used) == ctx->dpb_count + MFC_EXTRA_DPB) {
 		dec->is_dpb_full = 1;
 		mfc_debug(2, "[NALQ][DPB] full reference\n");
 		spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
@@ -1035,6 +1021,13 @@ void mfc_dec_drc_find_del_buf(struct mfc_core_ctx *core_ctx)
 			MFC_REG_DEC_STATUS_DECODING_EMPTY);
 	call_cop(ctx, get_buf_update_val, ctx, &ctx->dst_ctrls[i],
 			V4L2_CID_MPEG_MFC51_VIDEO_FRAME_TAG, UNUSED_TAG);
+
+	if (dst_mb->dpb_index >= 0 && dst_mb->dpb_index < MFC_MAX_DPBS) {
+		mutex_lock(&dec->dpb_mutex);
+		dec->dpb[dst_mb->dpb_index].queued = 0;
+		clear_bit(dst_mb->dpb_index, &dec->queued_dpb);
+		mutex_unlock(&dec->dpb_mutex);
+	}
 
 	ctx->wait_state = WAIT_G_FMT | WAIT_STOP;
 	mfc_debug(2, "[DRC] Decoding waiting again! : %d\n", ctx->wait_state);
