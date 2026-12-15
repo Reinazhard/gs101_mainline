@@ -29,10 +29,12 @@
  * This function resets the GPU's vote for the given IP block to
  * &EXYNOS_PM_QOS_DEFAULT_VALUE
  */
-static inline void qos_reset(struct gpu_dvfs_qos_vote *vote) {
+static inline void qos_reset(struct gpu_dvfs_qos_vote *vote)
+{
 	if (unlikely(vote->enabled)) {
 		exynos_pm_qos_update_request_async(&vote->req, EXYNOS_PM_QOS_DEFAULT_VALUE);
 		vote->enabled = false;
+		vote->last_val = 0;
 	}
 }
 
@@ -42,12 +44,15 @@ static inline void qos_reset(struct gpu_dvfs_qos_vote *vote) {
  * @vote:  The &struct gpu_dvfs_qos_vote to set the vote on.
  * @value: The value to vote for.
  */
-static inline void qos_set(struct gpu_dvfs_qos_vote *vote, int value) {
+static inline void qos_set(struct gpu_dvfs_qos_vote *vote, int value)
+{
 	if (likely(value)) {
-		exynos_pm_qos_update_request_async(&vote->req, value);
-		vote->enabled = true;
-	}
-	else {
+		if (!vote->enabled || vote->last_val != value) {
+			exynos_pm_qos_update_request_async(&vote->req, value);
+			vote->enabled = true;
+			vote->last_val = value;
+		}
+	} else {
 		qos_reset(vote);
 	}
 }
