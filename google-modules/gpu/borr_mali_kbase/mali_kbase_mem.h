@@ -1280,7 +1280,7 @@ static inline size_t kbase_mem_pool_size(struct kbase_mem_pool *pool)
  */
 static inline size_t kbase_mem_pool_max_size(struct kbase_mem_pool *pool)
 {
-	return pool->max_size;
+	return READ_ONCE(pool->max_size);
 }
 
 /**
