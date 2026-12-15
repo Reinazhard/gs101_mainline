@@ -63,21 +63,6 @@ struct _mfc_trace_logging g_mfc_core_trace_logging[MFC_TRACE_LOG_COUNT_MAX];
 
 #ifdef CONFIG_MFC_USE_COREDUMP
 static struct sscd_platform_data mfc_core_sscd_platdata;
-
-static void mfc_core_sscd_release(struct device *dev)
-{
-	dev_info(dev, "%s: sscd_dev is released\n", __func__);
-}
-
-static struct platform_device mfc_core_sscd_dev = {
-	.name            = MFC_CORE_NAME,
-	.driver_override = SSCD_NAME,
-	.id              = -1,
-	.dev             = {
-		.platform_data = &mfc_core_sscd_platdata,
-		.release       = mfc_core_sscd_release,
-	},
-};
 #endif
 
 void mfc_core_butler_worker(struct work_struct *work)
@@ -139,6 +124,11 @@ int mfc_core_sysmmu_fault_handler(struct iommu_domain *domain,
 	struct mfc_dev *dev = core->dev;
 
 	mutex_lock(&dev->sysmmu_fault_mutex);
+
+	if (!mfc_core_pm_get_pwr_ref_cnt(core) || !core->logging_data) {
+		mutex_unlock(&dev->sysmmu_fault_mutex);
+		return -EAGAIN;
+	}
 
 	if (core->core_pdata->trans_info_offset)
 		trans_info = core->core_pdata->trans_info_offset;
@@ -339,7 +329,7 @@ static int __mfc_core_register_resource(struct platform_device *pdev,
 	struct device_node *sysreg = NULL;
 #endif
 	struct resource *res;
-	int ret;
+	int ret = -ENOENT;
 	int irq;
 
 	mfc_perf_register(core);
@@ -441,6 +431,7 @@ static int __mfc_core_register_resource(struct platform_device *pdev,
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0) {
 		dev_err(&pdev->dev, "failed to get irq\n");
+		ret = irq;
 		goto err_res_irq;
 	}
 	core->irq = irq;
@@ -475,7 +466,7 @@ err_ioremap_mmu0:
 	iounmap(core->regs_base);
 err_ioremap:
 	release_mem_region(core->mfc_mem->start, resource_size(core->mfc_mem));
-	return -ENOENT;
+	return ret < 0 ? ret : -ENOENT;
 }
 
 static const struct mfc_core_ops mfc_core_ops = {
@@ -607,11 +598,17 @@ static int mfc_core_probe(struct platform_device *pdev)
 	core->device = &pdev->dev;
 
 	/* set core id */
-	of_property_read_u32(core->device->of_node, "id", &core->id);
+	if (of_property_read_u32(core->device->of_node, "id", &core->id) ||
+	    (u32)core->id >= MFC_NUM_CORE) {
+		dev_err(&pdev->dev, "invalid core id %d\n", core->id);
+		return -EINVAL;
+	}
 	snprintf(core->name, sizeof(core->name), "MFC%d", core->id);
 
 	/* register core to dev */
 	dev = dev_get_drvdata(pdev->dev.parent);
+	if (!dev)
+		return -EPROBE_DEFER;
 	dev->core[core->id] = core;
 	dev->num_core++;
 	core->dev = dev;
@@ -715,9 +712,11 @@ static int mfc_core_probe(struct platform_device *pdev)
 				core->core_pdata->encoder_qos_table[i].bts_scen_idx);
 
 	domain = iommu_get_domain_for_dev(&pdev->dev);
-	if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
+	if (domain && domain->cookie_type == IOMMU_COOKIE_NONE) {
 		iommu_set_fault_handler(domain, mfc_core_sysmmu_fault_handler,
 					core);
+		core->iommu_fault_registered = true;
+	}
 
 #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
 	/* allocate Secure-DVA region */
@@ -751,6 +750,7 @@ static int mfc_core_probe(struct platform_device *pdev)
 #ifdef CONFIG_MFC_USE_ITMON
 	core->itmon_nb.notifier_call = __mfc_itmon_notifier;
 	itmon_notifier_chain_register(&core->itmon_nb);
+	core->itmon_registered = true;
 #endif
 
 #if IS_ENABLED(CONFIG_EXYNOS_SYSTEM_EVENT)
@@ -762,19 +762,27 @@ static int mfc_core_probe(struct platform_device *pdev)
 #endif
 
 #ifdef CONFIG_MFC_USE_COREDUMP
-	ret = device_set_driver_override(&mfc_core_sscd_dev.dev, SSCD_NAME);
-	if (ret)
-		dev_err(&pdev->dev, "failed to set driver override\n");
-
-	if (platform_device_register(&mfc_core_sscd_dev)) {
-		dev_err(&pdev->dev, "failed to register sscd_dev\n");
+	core->sscd_dev = platform_device_alloc(MFC_CORE_NAME,
+					       core->id ? core->id : -1);
+	if (!core->sscd_dev) {
+		dev_err(&pdev->dev, "failed to alloc sscd_dev\n");
 	} else {
-		core->sscd_dev = &mfc_core_sscd_dev;
+		core->sscd_dev->dev.platform_data = &mfc_core_sscd_platdata;
+		ret = device_set_driver_override(&core->sscd_dev->dev,
+						 SSCD_NAME);
+		if (ret)
+			dev_err(&pdev->dev, "failed to set driver override\n");
 
-		core->dbg_info.size = MFC_DUMP_BUF_SIZE;
-		core->dbg_info.addr = vmalloc(core->dbg_info.size);
-		if (!core->dbg_info.addr)
-			dev_err(&pdev->dev, "failed to alloc for debug buffer\n");
+		if (platform_device_add(core->sscd_dev)) {
+			dev_err(&pdev->dev, "failed to register sscd_dev\n");
+			platform_device_put(core->sscd_dev);
+			core->sscd_dev = NULL;
+		} else {
+			core->dbg_info.size = MFC_DUMP_BUF_SIZE;
+			core->dbg_info.addr = vzalloc(core->dbg_info.size);
+			if (!core->dbg_info.addr)
+				dev_err(&pdev->dev, "failed to alloc for debug buffer\n");
+		}
 	}
 #endif
 
@@ -783,17 +791,28 @@ static int mfc_core_probe(struct platform_device *pdev)
 	return 0;
 
 err_alloc_debug:
+#ifdef CONFIG_MFC_USE_ITMON
+	if (core->itmon_registered) {
+		itmon_notifier_chain_unregister(&core->itmon_nb);
+		core->itmon_registered = false;
+	}
+#endif
+	mfc_client_pt_unregister(core);
+	if (core->iommu_fault_registered) {
+		domain = iommu_get_domain_for_dev(&pdev->dev);
+		if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
+			iommu_set_fault_handler(domain, NULL, NULL);
+		core->iommu_fault_registered = false;
+	}
 #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
 	mfc_mem_special_buf_free(dev, &core->drm_fw_buf);
 #endif
 	destroy_workqueue(core->butler_wq);
 err_butler_wq:
-	if (timer_pending(&core->mfc_idle_timer))
-		timer_delete(&core->mfc_idle_timer);
+	timer_delete_sync(&core->mfc_idle_timer);
 	destroy_workqueue(core->mfc_idle_wq);
 err_wq_idle:
-	if (timer_pending(&core->meerkat_timer))
-		timer_delete(&core->meerkat_timer);
+	timer_delete_sync(&core->meerkat_timer);
 	destroy_workqueue(core->meerkat_wq);
 err_wq_meerkat:
 	mfc_core_deinit_memlog(core);
@@ -819,6 +838,8 @@ err_wq_meerkat:
 err_res_mem:
 	mfc_core_pm_final(core);
 err_pm:
+	dev->core[core->id] = NULL;
+	dev->num_core--;
 	return ret;
 }
 
@@ -826,33 +847,52 @@ err_pm:
 static void mfc_core_remove(struct platform_device *pdev)
 {
 	struct mfc_core *core = platform_get_drvdata(pdev);
+	struct iommu_domain *domain;
 
 	dev_dbg(&pdev->dev, "%s++\n", __func__);
 
-	if (core->dbg_info.addr)
-		vfree(core->dbg_info.addr);
 #ifdef CONFIG_MFC_USE_COREDUMP
-	platform_device_unregister(&mfc_core_sscd_dev);
+	if (core->sscd_dev) {
+		platform_device_unregister(core->sscd_dev);
+		core->sscd_dev = NULL;
+	}
 #endif
-	if (timer_pending(&core->meerkat_timer))
-		timer_delete(&core->meerkat_timer);
-	flush_workqueue(core->meerkat_wq);
-	destroy_workqueue(core->meerkat_wq);
-	if (timer_pending(&core->mfc_idle_timer))
-		timer_delete(&core->mfc_idle_timer);
-	flush_workqueue(core->mfc_idle_wq);
-	destroy_workqueue(core->mfc_idle_wq);
-	flush_workqueue(core->butler_wq);
-	destroy_workqueue(core->butler_wq);
-	mfc_core_destroy_listable_wq_core(core);
+	vfree(core->dbg_info.addr);
+	core->dbg_info.addr = NULL;
+
+#ifdef CONFIG_MFC_USE_ITMON
+	if (core->itmon_registered) {
+		itmon_notifier_chain_unregister(&core->itmon_nb);
+		core->itmon_registered = false;
+	}
+#endif
+	if (core->iommu_fault_registered) {
+		domain = iommu_get_domain_for_dev(&pdev->dev);
+		if (domain && domain->cookie_type == IOMMU_COOKIE_NONE)
+			iommu_set_fault_handler(domain, NULL, NULL);
+		core->iommu_fault_registered = false;
+	}
+	timer_delete_sync(&core->meerkat_timer);
+	timer_delete_sync(&core->mfc_idle_timer);
 	mfc_core_run_deinit_hw(core);
 	free_irq(core->irq, core);
+	destroy_workqueue(core->meerkat_wq);
+	destroy_workqueue(core->mfc_idle_wq);
+	destroy_workqueue(core->butler_wq);
+	mfc_core_destroy_listable_wq_core(core);
+#if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
+	mfc_mem_special_buf_free(core->dev, &core->drm_fw_buf);
+#endif
 	if (core->sysreg_base)
 		iounmap(core->sysreg_base);
 	if (core->ssmt0_base)
 		iounmap(core->ssmt0_base);
 	if (core->ssmt1_base)
 		iounmap(core->ssmt1_base);
+	if (core->has_mfc_votf)
+		iounmap(core->votf_base);
+	if (core->has_hwfc)
+		iounmap(core->hwfc_base);
 	if (core->has_2sysmmu)
 		iounmap(core->sysmmu1_base);
 	iounmap(core->sysmmu0_base);
@@ -864,6 +904,8 @@ static void mfc_core_remove(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_EXYNOS_IMGLOADER)
 	imgloader_desc_release(&core->mfc_imgloader_desc);
 #endif
+	core->dev->core[core->id] = NULL;
+	core->dev->num_core--;
 
 	dev_dbg(&pdev->dev, "%s--\n", __func__);
 }
@@ -1043,6 +1085,10 @@ static int mfc_core_resume(struct device *device)
 	ret = mfc_core_run_wakeup(core);
 	if (ret) {
 		mfc_core_err("Failed core_run_wakeup\n");
+		if (core->has_slc && core->slc_on_status)
+			mfc_slc_disable(core);
+		if (core->has_llc && core->llc_on_status)
+			mfc_llc_disable(core);
 		mfc_core_release_hwlock_dev(core);
 		return -EFAULT;
 	}

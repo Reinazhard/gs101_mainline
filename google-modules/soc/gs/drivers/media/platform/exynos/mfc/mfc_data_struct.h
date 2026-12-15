@@ -1496,8 +1496,10 @@ struct mfc_core {
 	/* ITMON */
 #ifdef CONFIG_MFC_USE_ITMON
 	struct notifier_block itmon_nb;
+	bool itmon_registered;
 #endif
 	int itmon_notified;
+	bool iommu_fault_registered;
 
 #if IS_ENABLED(CONFIG_EXYNOS_SYSTEM_EVENT)
 	/* System Event */
