@@ -66,6 +66,8 @@ static inline void mfc_mem_buf_prepare(struct vb2_buffer *vb, int stream)
 		unsigned int payload = vb2_get_plane_payload(vb, i);
 
 		dbuf = vb->planes[i].dbuf;
+		if (!dbuf)
+			continue;
 
 		/* check for partial cache flush support */
 		ret = -ENOTSUPP;
@@ -92,6 +94,8 @@ static inline void mfc_mem_buf_finish(struct vb2_buffer *vb, int stream)
 		unsigned int payload = vb2_get_plane_payload(vb, i);
 
 		dbuf = vb->planes[i].dbuf;
+		if (!dbuf)
+			continue;
 
 		/* check for partial cache flush support */
 		ret = -ENOTSUPP;
