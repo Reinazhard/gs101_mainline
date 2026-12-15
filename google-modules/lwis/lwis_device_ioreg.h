@@ -32,6 +32,8 @@ struct lwis_ioreg_list {
 struct lwis_ioreg_device {
 	struct lwis_device base_dev;
 	struct lwis_ioreg_list reg_list;
+	/* Serializes read-modify-write MMIO accesses without blocking IRQs */
+	spinlock_t reg_lock;
 	struct lwis_bus_manager *ioreg_bus_manager;
 	int device_priority;
 	/* Group handle for devices that are managed together */

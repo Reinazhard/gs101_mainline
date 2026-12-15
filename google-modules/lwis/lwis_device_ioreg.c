@@ -108,6 +108,7 @@ static int lwis_ioreg_device_probe(struct platform_device *plat_dev)
 	if (!ioreg_dev)
 		return -ENOMEM;
 
+	spin_lock_init(&ioreg_dev->reg_lock);
 	ioreg_dev->base_dev.type = DEVICE_TYPE_IOREG;
 	ioreg_dev->base_dev.vops = ioreg_vops;
 	ioreg_dev->base_dev.plat_dev = plat_dev;

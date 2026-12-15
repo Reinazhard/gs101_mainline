@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 
 #include "lwis_device.h"
 #include "lwis_ioreg.h"
@@ -48,12 +49,13 @@ static struct lwis_ioreg *get_block_by_idx(struct lwis_ioreg_device *ioreg_dev, 
 static int validate_offset(struct lwis_ioreg_device *ioreg_dev, struct lwis_ioreg *block,
 			   uint64_t offset, size_t size_in_bytes, unsigned int alignment)
 {
-	if (!alignment) {
+	if (unlikely(!alignment)) {
 		dev_err(ioreg_dev->base_dev.dev, "Invalid ioreg alignment 0\n");
 		return -EINVAL;
 	}
 
-	if (offset % alignment) {
+	if (unlikely((alignment & (alignment - 1)) ? (offset % alignment) :
+						     (offset & (alignment - 1)))) {
 		dev_err(ioreg_dev->base_dev.dev, "Accessing invalid address! Alignment error\n");
 		return -EFAULT;
 	}
@@ -246,19 +248,22 @@ static int ioreg_read_batch_internal(void __iomem *base, uint64_t offset, int va
 	switch (value_bits) {
 	case 8:
 		for (i = 0; i < size_in_bytes; ++i)
-			*(buf + i) = readb_relaxed((void __iomem *)(addr + i));
+			buf[i] = readb_relaxed((void __iomem *)(addr + i));
 		break;
 	case 16:
 		for (i = 0; i < size_in_bytes; i += 2)
-			*(uint16_t *)(buf + i) = readw_relaxed((void __iomem *)(addr + i));
+			put_unaligned(readw_relaxed((void __iomem *)(addr + i)),
+				      (uint16_t *)(buf + i));
 		break;
 	case 32:
 		for (i = 0; i < size_in_bytes; i += 4)
-			*(uint32_t *)(buf + i) = readl_relaxed((void __iomem *)(addr + i));
+			put_unaligned(readl_relaxed((void __iomem *)(addr + i)),
+				      (uint32_t *)(buf + i));
 		break;
 	case 64:
 		for (i = 0; i < size_in_bytes; i += 8)
-			*(uint64_t *)(buf + i) = readq_relaxed((void __iomem *)(addr + i));
+			put_unaligned(readq_relaxed((void __iomem *)(addr + i)),
+				      (uint64_t *)(buf + i));
 		break;
 	default:
 		return -EINVAL;
@@ -285,32 +290,53 @@ static int ioreg_write_batch_internal(void __iomem *base, uint64_t offset, int v
 		return -EINVAL;
 	}
 
-	switch (value_bits) {
-	case 8:
-		for (i = 0; i < size_in_bytes; ++i)
-			writeb_relaxed(*(buf + i), is_offset_fixed ? (void __iomem *)(addr) :
-								     (void __iomem *)(addr + i));
-		break;
-	case 16:
-		for (i = 0; i < size_in_bytes; i += 2)
-			writew_relaxed(*(uint16_t *)(buf + i), is_offset_fixed ?
-								       (void __iomem *)(addr) :
-								       (void __iomem *)(addr + i));
-		break;
-	case 32:
-		for (i = 0; i < size_in_bytes; i += 4)
-			writel_relaxed(*(uint32_t *)(buf + i), is_offset_fixed ?
-								       (void __iomem *)(addr) :
-								       (void __iomem *)(addr + i));
-		break;
-	case 64:
-		for (i = 0; i < size_in_bytes; i += 8)
-			writeq_relaxed(*(uint64_t *)(buf + i), is_offset_fixed ?
-								       (void __iomem *)(addr) :
-								       (void __iomem *)(addr + i));
-		break;
-	default:
-		return -EINVAL;
+	if (is_offset_fixed) {
+		void __iomem *fixed_addr = (void __iomem *)addr;
+
+		switch (value_bits) {
+		case 8:
+			for (i = 0; i < size_in_bytes; ++i)
+				writeb_relaxed(buf[i], fixed_addr);
+			break;
+		case 16:
+			for (i = 0; i < size_in_bytes; i += 2)
+				writew_relaxed(get_unaligned((uint16_t *)(buf + i)), fixed_addr);
+			break;
+		case 32:
+			for (i = 0; i < size_in_bytes; i += 4)
+				writel_relaxed(get_unaligned((uint32_t *)(buf + i)), fixed_addr);
+			break;
+		case 64:
+			for (i = 0; i < size_in_bytes; i += 8)
+				writeq_relaxed(get_unaligned((uint64_t *)(buf + i)), fixed_addr);
+			break;
+		default:
+			return -EINVAL;
+		}
+	} else {
+		switch (value_bits) {
+		case 8:
+			for (i = 0; i < size_in_bytes; ++i)
+				writeb_relaxed(buf[i], (void __iomem *)(addr + i));
+			break;
+		case 16:
+			for (i = 0; i < size_in_bytes; i += 2)
+				writew_relaxed(get_unaligned((uint16_t *)(buf + i)),
+					       (void __iomem *)(addr + i));
+			break;
+		case 32:
+			for (i = 0; i < size_in_bytes; i += 4)
+				writel_relaxed(get_unaligned((uint32_t *)(buf + i)),
+					       (void __iomem *)(addr + i));
+			break;
+		case 64:
+			for (i = 0; i < size_in_bytes; i += 8)
+				writeq_relaxed(get_unaligned((uint64_t *)(buf + i)),
+					       (void __iomem *)(addr + i));
+			break;
+		default:
+			return -EINVAL;
+		}
 	}
 
 	return 0;
@@ -369,6 +395,7 @@ int lwis_ioreg_io_entry_rw(struct lwis_ioreg_device *ioreg_dev, struct lwis_io_e
 {
 	int ret;
 	unsigned long flags;
+	bool need_lock;
 	u64 perf_start = lwis_perf_now();
 
 	if (!ioreg_dev) {
@@ -376,10 +403,27 @@ int lwis_ioreg_io_entry_rw(struct lwis_ioreg_device *ioreg_dev, struct lwis_io_e
 		return -ENODEV;
 	}
 
-	lwis_perf_inc(LWIS_PERF_CNT_IOREG_LOCK);
-	spin_lock_irqsave(&ioreg_dev->base_dev.lock, flags);
-	ret = lwis_ioreg_io_entry_rw_locked(ioreg_dev, entry, access_size);
-	spin_unlock_irqrestore(&ioreg_dev->base_dev.lock, flags);
+	if (!entry) {
+		dev_err(ioreg_dev->base_dev.dev, "IO entry is NULL.\n");
+		return -EINVAL;
+	}
+
+	/*
+	 * reg_list is immutable after probe and plain native MMIO accesses
+	 * do not require base_dev.lock (which is shared with ISP hardirqs).
+	 * Serialize only read-modify-write operations via dedicated reg_lock.
+	 */
+	need_lock = (entry->type == LWIS_IO_ENTRY_MODIFY) ||
+		    (entry->type == LWIS_IO_ENTRY_WRITE &&
+		     access_size != ioreg_dev->base_dev.native_value_bitwidth);
+	if (need_lock) {
+		lwis_perf_inc(LWIS_PERF_CNT_IOREG_LOCK);
+		spin_lock_irqsave(&ioreg_dev->reg_lock, flags);
+		ret = lwis_ioreg_io_entry_rw_locked(ioreg_dev, entry, access_size);
+		spin_unlock_irqrestore(&ioreg_dev->reg_lock, flags);
+	} else {
+		ret = lwis_ioreg_io_entry_rw_locked(ioreg_dev, entry, access_size);
+	}
 
 	lwis_perf_record_lat(LWIS_PERF_LAT_REG_IO, lwis_perf_now() - perf_start);
 	return ret;
@@ -418,7 +462,9 @@ int lwis_ioreg_io_entry_rw_locked(struct lwis_ioreg_device *ioreg_dev, struct lw
 			return PTR_ERR(block);
 
 		ret = validate_offset(ioreg_dev, block, entry->rw_batch.offset,
-				      entry->rw_batch.size_in_bytes,
+				      entry->rw_batch.is_offset_fixed ?
+					      (ioreg_dev->base_dev.native_value_bitwidth / 8) :
+					      entry->rw_batch.size_in_bytes,
 				      ioreg_dev->base_dev.native_addr_bitwidth / 8);
 		if (ret) {
 			dev_err(ioreg_dev->base_dev.dev,
@@ -454,7 +500,9 @@ int lwis_ioreg_io_entry_rw_locked(struct lwis_ioreg_device *ioreg_dev, struct lw
 			return PTR_ERR(block);
 
 		ret = validate_offset(ioreg_dev, block, entry->rw_batch.offset,
-				      entry->rw_batch.size_in_bytes,
+				      entry->rw_batch.is_offset_fixed ?
+					      (ioreg_dev->base_dev.native_value_bitwidth / 8) :
+					      entry->rw_batch.size_in_bytes,
 				      ioreg_dev->base_dev.native_addr_bitwidth / 8);
 		if (ret) {
 			dev_err(ioreg_dev->base_dev.dev,
