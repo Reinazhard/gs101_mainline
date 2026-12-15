@@ -71,34 +71,38 @@ static void pixel_gpu_uevent_send_worker(struct work_struct *data)
         ENV_IDX_MAX
     };
     char *env[ENV_IDX_MAX] = {0};
-    unsigned long flags, current_ts = jiffies;
-    bool suppress_uevent = false;
-    struct gpu_uevent evt = {0};
+	unsigned long flags;
+	struct gpu_uevent evt = {0};
 
-    if (!kfifo_initialized(&gpu_uevent_ctx->evts_fifo))
-        return;
+	if (!kfifo_initialized(&gpu_uevent_ctx->evts_fifo))
+		return;
 
-    spin_lock_irqsave(&gpu_uevent_ctx->lock, flags);
+	for (;;) {
+		unsigned long current_ts = jiffies;
+		bool send_uevent = false;
 
-    if (kfifo_out(&gpu_uevent_ctx->evts_fifo, &evt, 1 /* nelems */) &&
-        gpu_uevent_check_valid(&evt) &&
-        time_after(current_ts, gpu_uevent_ctx->last_uevent_ts[evt.type]
-            + msecs_to_jiffies(GPU_UEVENT_RATELIMIT_MS))) {
-        gpu_uevent_ctx->last_uevent_ts[evt.type] = current_ts;
-    } else {
-        suppress_uevent = true;
-    }
+		spin_lock_irqsave(&gpu_uevent_ctx->lock, flags);
+		if (!kfifo_out(&gpu_uevent_ctx->evts_fifo, &evt, 1 /* nelems */)) {
+			spin_unlock_irqrestore(&gpu_uevent_ctx->lock, flags);
+			break;
+		}
+		if (gpu_uevent_check_valid(&evt) &&
+		    time_after(current_ts, gpu_uevent_ctx->last_uevent_ts[evt.type]
+			       + msecs_to_jiffies(GPU_UEVENT_RATELIMIT_MS))) {
+			gpu_uevent_ctx->last_uevent_ts[evt.type] = current_ts;
+			send_uevent = true;
+		}
+		spin_unlock_irqrestore(&gpu_uevent_ctx->lock, flags);
 
-    spin_unlock_irqrestore(&gpu_uevent_ctx->lock, flags);
+		if (!send_uevent)
+			continue;
 
-    if (suppress_uevent)
-        return;
+		env[ENV_IDX_TYPE] = (char *) gpu_uevent_type_str(evt.type);
+		env[ENV_IDX_INFO] = (char *) gpu_uevent_info_str(evt.info);
+		env[ENV_IDX_NULL] = NULL;
 
-    env[ENV_IDX_TYPE] = (char *) gpu_uevent_type_str(evt.type);
-    env[ENV_IDX_INFO] = (char *) gpu_uevent_info_str(evt.info);
-    env[ENV_IDX_NULL] = NULL;
-
-    kobject_uevent_env(&kbdev->dev->kobj, KOBJ_CHANGE, env);
+		kobject_uevent_env(&kbdev->dev->kobj, KOBJ_CHANGE, env);
+	}
 }
 
 void pixel_gpu_uevent_send(struct kbase_device *kbdev, const struct gpu_uevent *evt)
@@ -160,11 +164,15 @@ void gpu_uevent_term(struct kbase_device *kbdev)
 
 int gpu_uevent_init(struct kbase_device *kbdev)
 {
-    struct pixel_context *pc = kbdev->platform_context;
-    struct gpu_uevent_ctx *gpu_uevent_ctx = &pc->gpu_uevent_ctx;
+	struct pixel_context *pc = kbdev->platform_context;
+	struct gpu_uevent_ctx *gpu_uevent_ctx = &pc->gpu_uevent_ctx;
+	size_t i;
 
-    memset(&pc->gpu_uevent_ctx, 0, sizeof(struct gpu_uevent_ctx));
-    spin_lock_init(&gpu_uevent_ctx->lock);
+	memset(&pc->gpu_uevent_ctx, 0, sizeof(struct gpu_uevent_ctx));
+	for (i = 0; i < ARRAY_SIZE(gpu_uevent_ctx->last_uevent_ts); i++)
+		gpu_uevent_ctx->last_uevent_ts[i] =
+			jiffies - msecs_to_jiffies(GPU_UEVENT_RATELIMIT_MS) - 1;
+	spin_lock_init(&gpu_uevent_ctx->lock);
     INIT_WORK(&gpu_uevent_ctx->gpu_uevent_work, pixel_gpu_uevent_send_worker);
 
     if (kfifo_alloc(&gpu_uevent_ctx->evts_fifo, 4 /* nelems */, GFP_KERNEL))
