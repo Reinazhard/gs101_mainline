@@ -50,16 +50,9 @@ void bigo_pull_regs(struct bigo_core *core, void *regs)
 	memcpy_fromio(regs, core->base, core->regs_size);
 }
 
-void bigo_core_enable(struct bigo_core *core)
+void bigo_core_enable(struct bigo_core *core, u32 stat)
 {
-	unsigned long flags;
-	u32 bigo_stat;
-
-	spin_lock_irqsave(&core->status_lock, flags);
-	bigo_stat = bigo_core_readl(core, BIGO_REG_STAT);
-	bigo_stat |= BIGO_STAT_ENABLE;
-	bigo_core_writel(core, BIGO_REG_STAT, bigo_stat);
-	spin_unlock_irqrestore(&core->status_lock, flags);
+	bigo_core_writel(core, BIGO_REG_STAT, stat | BIGO_STAT_ENABLE);
 	pr_debug("core enable\n");
 }
 
@@ -90,6 +83,9 @@ int bigo_wait_disabled(struct bigo_core *core, int timeout_ms)
 	u32 val;
 	u64 timeout_us = timeout_ms > 0 ? (u64)timeout_ms * USEC_PER_MSEC : 0;
 
+	if (likely(!(readl_relaxed(core->base + BIGO_REG_STAT) & BIGO_STAT_ENABLE)))
+		return 0;
+
 	if (readl_poll_timeout(core->base + BIGO_REG_STAT, val,
 			       !(val & BIGO_STAT_ENABLE), 50, timeout_us)) {
 		pr_err("Failed to disable the core in %d ms\n", timeout_ms);
@@ -99,14 +95,23 @@ int bigo_wait_disabled(struct bigo_core *core, int timeout_ms)
 	return 0;
 }
 
-u32 bigo_check_status(struct bigo_core *core)
+u32 bigo_check_status(struct bigo_core *core, bool timed_out)
 {
 	u32 status;
-	unsigned long flags;
 
-	spin_lock_irqsave(&core->status_lock, flags);
-	status = core->stat_with_irq;
-	spin_unlock_irqrestore(&core->status_lock, flags);
+	if (unlikely(timed_out)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&core->status_lock, flags);
+		status = core->stat_with_irq;
+		spin_unlock_irqrestore(&core->status_lock, flags);
+	} else {
+		/* wait_for_completion_timeout() pairs with complete() in bigo_isr() */
+		status = READ_ONCE(core->stat_with_irq);
+	}
+
+	if (likely(!(status & BIGO_STAT_ERR_MASK)))
+		return status;
 
 	if (status & BIGO_STAT_IRQ_TIMEOUT)
 		pr_err("hw timedout: 0x%x\n", status);

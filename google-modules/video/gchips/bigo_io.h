@@ -38,6 +38,10 @@
 #define BIG_STAT_AXI_OVERFLOW_ID GENMASK(30, 23)
 
 #define BIGO_STAT_IRQMASK GENMASK(6, 2)
+#define BIGO_STAT_ERR_MASK (BIGO_STAT_IRQ_TIMEOUT | BIGO_STAT_IRQ_BUS_ERROR | \
+			    BIGO_STAT_IRQ_DEC_ERROR | BIGO_STAT_AXI_RD_OVERFLOW | \
+			    BIGO_STAT_AXI_WR_OVERFLOW | BIGO_STAT_AXI_RD_PENDING | \
+			    BIGO_STAT_AXI_WR_PENDING)
 
 #define BIGO_DISABLE_TIMEOUT_MS 10
 /*
@@ -56,10 +60,10 @@ u32 bigo_core_readl(struct bigo_core *core, ptrdiff_t offset);
 void bigo_core_writel(struct bigo_core *core, ptrdiff_t offset, u32 val);
 void bigo_push_regs(struct bigo_core *core, void *regs);
 void bigo_pull_regs(struct bigo_core *core, void *regs);
-void bigo_core_enable(struct bigo_core *core);
+void bigo_core_enable(struct bigo_core *core, u32 stat);
 void bigo_core_disable(struct bigo_core *core);
 bool bigo_core_is_enabled(struct bigo_core *core);
 int bigo_wait_disabled(struct bigo_core *core, int timeout_ms);
-u32 bigo_check_status(struct bigo_core *core);
+u32 bigo_check_status(struct bigo_core *core, bool timed_out);
 
 #endif //_BIGO_REGS_H_
