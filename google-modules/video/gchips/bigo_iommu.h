@@ -9,7 +9,6 @@
 #define _BIGO_IOMMU_H_
 
 #include <linux/dma-buf.h>
-#include <linux/iommu.h>
 
 #include "bigo_priv.h"
 
