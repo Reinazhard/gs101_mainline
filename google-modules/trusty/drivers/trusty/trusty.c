@@ -291,8 +291,7 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 			__func__, smcnr, a0, a1, a2, sleep_us);
 
 		usleep_range(sleep_us, sleep_us * 2);
-		if (sleep_us < TRUSTY_BUSY_BACKOFF_MAX_US)
-			sleep_us <<= 1;
+		sleep_us = min(sleep_us * 2, TRUSTY_BUSY_BACKOFF_MAX_US);
 
 		dev_dbg(dev, "%s(0x%lx 0x%lx 0x%lx 0x%lx) retry\n",
 			__func__, smcnr, a0, a1, a2);
