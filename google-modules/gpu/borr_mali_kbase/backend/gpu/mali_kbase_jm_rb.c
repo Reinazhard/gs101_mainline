@@ -1749,6 +1749,9 @@ void kbase_backend_complete_wq_post_sched(struct kbase_device *kbdev, base_jd_co
 {
 	CSTD_UNUSED(core_req);
 
+	if (likely(READ_ONCE(kbdev->pm.active_count) > 0))
+		return;
+
 	kbase_pm_lock(kbdev);
 	if (!kbdev->pm.active_count)
 		kbase_pm_update_active(kbdev);
