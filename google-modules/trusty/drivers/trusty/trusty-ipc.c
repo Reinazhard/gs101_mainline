@@ -134,6 +134,7 @@ struct tipc_virtio_dev {
 	size_t msg_buf_max_sz;
 	unsigned int free_msg_buf_cnt;
 	struct list_head free_buf_list;
+	spinlock_t rx_pool_lock;
 	unsigned int free_rx_buf_cnt;
 	unsigned int max_rx_pool;
 	struct list_head free_rx_buf_list;
@@ -789,15 +790,14 @@ struct tipc_msg_buf *tipc_chan_get_rxbuf(struct tipc_chan *chan)
 	struct tipc_virtio_dev *vds = chan->vds;
 	struct tipc_msg_buf *mb = NULL;
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
-	mutex_lock(&vds->lock);
+	spin_lock(&vds->rx_pool_lock);
 	if (vds->free_rx_buf_cnt) {
 		mb = list_first_entry(&vds->free_rx_buf_list,
 				      struct tipc_msg_buf, node);
 		list_del(&mb->node);
 		vds->free_rx_buf_cnt--;
 	}
-	mutex_unlock(&vds->lock);
+	spin_unlock(&vds->rx_pool_lock);
 
 	if (mb) {
 		mb_reset(mb);
@@ -815,16 +815,15 @@ void tipc_chan_put_rxbuf(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 	size_t rx_sz = ALIGN(vds->msg_buf_max_sz, PAGE_SIZE);
 	bool pooled = false;
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
-	mutex_lock(&vds->lock);
-	if (vds->state != VDS_DEAD &&
+	spin_lock(&vds->rx_pool_lock);
+	if (READ_ONCE(vds->state) != VDS_DEAD &&
 	    vds->free_rx_buf_cnt < vds->max_rx_pool &&
 	    mb->buf_sz == rx_sz) {
 		list_add_tail(&mb->node, &vds->free_rx_buf_list);
 		vds->free_rx_buf_cnt++;
 		pooled = true;
 	}
-	mutex_unlock(&vds->lock);
+	spin_unlock(&vds->rx_pool_lock);
 
 	if (!pooled)
 		vds_free_msg_buf(vds, mb);
@@ -2294,6 +2293,7 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
 	vds->trusty_dev = get_device(vdev->dev.parent->parent);
 
 	mutex_init(&vds->lock);
+	spin_lock_init(&vds->rx_pool_lock);
 	mutex_init(&vds->shared_handles_lock);
 	spin_lock_init(&vds->release_lock);
 	INIT_LIST_HEAD(&vds->release_list);
@@ -2385,10 +2385,10 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
 	{
 		LIST_HEAD(rx_list);
 
-		mutex_lock(&vds->lock);
+		spin_lock(&vds->rx_pool_lock);
 		list_splice_init(&vds->free_rx_buf_list, &rx_list);
 		vds->free_rx_buf_cnt = 0;
-		mutex_unlock(&vds->lock);
+		spin_unlock(&vds->rx_pool_lock);
 		vds_free_msg_buf_list(vds, &rx_list);
 	}
 
