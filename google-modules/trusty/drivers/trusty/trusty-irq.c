@@ -562,12 +562,12 @@ static int trusty_irq_probe(struct platform_device *pdev)
 	return 0;
 
 err_add_cpuhp_instance:
+	trusty_call_notifier_unregister(is->trusty_dev,
+					&is->trusty_call_notifier);
 	spin_lock_irqsave(&is->normal_irqs_lock, irq_flags);
 	trusty_irq_disable_irqset(is, &is->normal_irqs);
 	spin_unlock_irqrestore(&is->normal_irqs_lock, irq_flags);
 	trusty_irq_free_irqs(is);
-	trusty_call_notifier_unregister(is->trusty_dev,
-					&is->trusty_call_notifier);
 err_trusty_call_notifier_register:
 	free_percpu(is->percpu_irqs);
 err_alloc_pending_percpu_irqs:
@@ -587,14 +587,14 @@ static void trusty_irq_remove(struct platform_device *pdev)
 	if (WARN_ON(ret))
 		return;
 
+	trusty_call_notifier_unregister(is->trusty_dev,
+					&is->trusty_call_notifier);
+
 	spin_lock_irqsave(&is->normal_irqs_lock, irq_flags);
 	trusty_irq_disable_irqset(is, &is->normal_irqs);
 	spin_unlock_irqrestore(&is->normal_irqs_lock, irq_flags);
 
 	trusty_irq_free_irqs(is);
-
-	trusty_call_notifier_unregister(is->trusty_dev,
-					&is->trusty_call_notifier);
 	free_percpu(is->percpu_irqs);
 	kfree(is);
 }
