@@ -712,6 +712,7 @@ BCMFASTPATH(dhd_start_xmit)(struct sk_buff *skb, struct net_device *net)
 
 	/* If tput test is in progress */
 	if (dhd->pub.tput_data.tput_test_running) {
+		DHD_OS_WAKE_UNLOCK(&dhd->pub);
 		return NETDEV_TX_BUSY;
 	}
 
