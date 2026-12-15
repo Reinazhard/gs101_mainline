@@ -32,8 +32,6 @@
 #define  RSC_DESCR_VER  1
 
 struct trusty_vdev;
-static bool use_high_wq;
-module_param(use_high_wq, bool, 0660);
 
 struct trusty_ctx {
 	struct device		*dev;
@@ -48,6 +46,7 @@ struct trusty_ctx {
 	struct mutex		mlock; /* protects vdev_list */
 	struct workqueue_struct	*kick_wq;
 	struct workqueue_struct	*check_wq;
+	bool			use_smp_nop;
 };
 
 struct trusty_vring {
@@ -192,9 +191,8 @@ static bool trusty_virtio_notify(struct virtqueue *vq)
 	struct trusty_vring *tvr = vq->priv;
 	struct trusty_vdev *tvdev = tvr->tvdev;
 	struct trusty_ctx *tctx = tvdev->tctx;
-	u32 api_ver = trusty_get_api_version(tctx->dev->parent);
 
-	if (api_ver < TRUSTY_API_VERSION_SMP_NOP) {
+	if (!tctx->use_smp_nop) {
 		atomic_set(&tvr->needs_kick, 1);
 		queue_work(tctx->kick_wq, &tctx->kick_vqs);
 	} else {
@@ -788,12 +786,17 @@ static int trusty_virtio_probe(struct platform_device *pdev)
 		goto err_create_check_wq;
 	}
 
-	tctx->kick_wq = alloc_workqueue("trusty-kick-wq",
-					WQ_UNBOUND | WQ_CPU_INTENSIVE, 0);
-	if (!tctx->kick_wq) {
-		ret = -ENODEV;
-		dev_err(&pdev->dev, "Failed create trusty-kick-wq\n");
-		goto err_create_kick_wq;
+	tctx->use_smp_nop =
+		trusty_get_api_version(tctx->dev->parent) >= TRUSTY_API_VERSION_SMP_NOP;
+
+	if (!tctx->use_smp_nop) {
+		tctx->kick_wq = alloc_workqueue("trusty-kick-wq",
+						WQ_UNBOUND | WQ_CPU_INTENSIVE, 0);
+		if (!tctx->kick_wq) {
+			ret = -ENODEV;
+			dev_err(&pdev->dev, "Failed create trusty-kick-wq\n");
+			goto err_create_kick_wq;
+		}
 	}
 
 	ret = trusty_virtio_add_devices(tctx);
@@ -806,7 +809,8 @@ static int trusty_virtio_probe(struct platform_device *pdev)
 	return 0;
 
 err_add_devices:
-	destroy_workqueue(tctx->kick_wq);
+	if (tctx->kick_wq)
+		destroy_workqueue(tctx->kick_wq);
 err_create_kick_wq:
 	destroy_workqueue(tctx->check_wq);
 err_create_check_wq:
@@ -829,7 +833,8 @@ static void trusty_virtio_remove(struct platform_device *pdev)
 	cancel_work_sync(&tctx->kick_vqs);
 
 	/* destroy workqueues */
-	destroy_workqueue(tctx->kick_wq);
+	if (tctx->kick_wq)
+		destroy_workqueue(tctx->kick_wq);
 	destroy_workqueue(tctx->check_wq);
 
 	/* notify remote that shared area goes away */
