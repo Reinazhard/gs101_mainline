@@ -17,8 +17,6 @@
 #include "mali_kbase_config_platform.h"
 #include "pixel_gpu_slc.h"
 
-#include <uapi/gpu/arm/midgard/platform/pixel/pixel_memory_group_manager.h>
-
 /**
  * enum slc_vote_state - Whether a context is voting for SLC
  */
@@ -79,8 +77,9 @@ static void gpu_slc_liveness_update(struct kbase_context* kctx,
 	struct kbase_device* kbdev = kctx->kbdev;
 	struct pixel_context *pc = kbdev->platform_context;
 	struct pixel_platform_data *kctx_pd = kctx->platform_data;
-	s64 current_demand = 0, peak_demand = 0, old_demand;
-	int i;
+	u64 current_demand = 0, peak_demand = 0;
+	s64 new_demand, old_demand;
+	u64 i;
 
 	dev_dbg(kbdev->dev, "pixel: buffer liveness update received");
 
@@ -98,11 +97,12 @@ static void gpu_slc_liveness_update(struct kbase_context* kctx,
 		{
 		case KBASE_PIXEL_GPU_LIVE_RANGE_BEGIN:
 			/* Update demand as though there's no size limit */
-			current_demand += size;
+			if (check_add_overflow(current_demand, size, &current_demand))
+				current_demand = (u64)S64_MAX;
 			peak_demand = max(peak_demand, current_demand);
 			break;
 		case KBASE_PIXEL_GPU_LIVE_RANGE_END:
-			current_demand -= size;
+			current_demand = current_demand >= size ? current_demand - size : 0;
 			break;
 		}
 	}
@@ -111,8 +111,9 @@ static void gpu_slc_liveness_update(struct kbase_context* kctx,
 	WARN_ON_ONCE(current_demand != 0);
 
 	/* Update the demand */
-	old_demand = atomic64_xchg(&kctx_pd->slc_demand, peak_demand);
-	atomic64_add(peak_demand - old_demand, &pc->slc_demand);
+	new_demand = (s64)min_t(u64, peak_demand, (u64)S64_MAX);
+	old_demand = atomic64_xchg(&kctx_pd->slc_demand, new_demand);
+	atomic64_add(new_demand - old_demand, &pc->slc_demand);
 }
 
 /**
@@ -131,20 +132,20 @@ int gpu_pixel_handle_buffer_liveness_update_ioctl(struct kbase_context* kctx,
 	int err = -EINVAL;
 	struct gpu_slc_liveness_update_info info;
 	u64* buff = NULL;
-	u64 total_buff_size;
+	u64 buffer_info_size, live_ranges_size, total_buff_size;
 
-	/* Compute the sizes of the user space arrays that we need to copy */
-	u64 const buffer_info_size = sizeof(u64) * update->buffer_count;
-	u64 const live_ranges_size =
-	    sizeof(struct kbase_pixel_gpu_slc_liveness_mark) * update->live_ranges_count;
-
-	/* Guard against overflows and empty sizes */
-	if (!buffer_info_size || !live_ranges_size)
+	/* Guard against empty counts, integer overflows, and unbounded allocations */
+	if (!update->buffer_count || !update->live_ranges_count)
 		goto done;
 	if (U64_MAX / sizeof(u64) < update->buffer_count)
 		goto done;
 	if (U64_MAX / sizeof(struct kbase_pixel_gpu_slc_liveness_mark) < update->live_ranges_count)
 		goto done;
+
+	buffer_info_size = sizeof(u64) * update->buffer_count;
+	live_ranges_size =
+		sizeof(struct kbase_pixel_gpu_slc_liveness_mark) * update->live_ranges_count;
+
 	/* Guard against nullptr */
 	if (!update->live_ranges_address || !update->buffer_sizes_address)
 		goto done;
@@ -153,6 +154,8 @@ int gpu_pixel_handle_buffer_liveness_update_ioctl(struct kbase_context* kctx,
 		goto done;
 
 	total_buff_size = buffer_info_size + live_ranges_size;
+	if (total_buff_size > KMALLOC_MAX_SIZE)
+		goto done;
 
 	/* Allocate the memory we require to copy from user space */
 	buff = kmalloc(total_buff_size, GFP_KERNEL);
@@ -226,7 +229,8 @@ void gpu_slc_kctx_term(struct kbase_context *kctx)
 
 
 	/* Contexts can be terminated without being idled first */
-	if (transition(&pd->slc_vote, VOTING, IDLE))
+	if (transition(&pd->slc_vote, VOTING, IDLE) &&
+	    kctx->kbdev->mgm_dev && kctx->kbdev->mgm_dev->owner)
 		pixel_mgm_slc_dec_refcount(kctx->kbdev->mgm_dev);
 
 #ifndef PIXEL_GPU_SLC_ACPM_SIGNAL
@@ -254,7 +258,8 @@ void gpu_slc_kctx_active(struct kbase_context *kctx)
 	if (!pd)
 		return;
 
-	if (transition(&pd->slc_vote, IDLE, VOTING))
+	if (transition(&pd->slc_vote, IDLE, VOTING) &&
+	    kctx->kbdev->mgm_dev && kctx->kbdev->mgm_dev->owner)
 		pixel_mgm_slc_inc_refcount(kctx->kbdev->mgm_dev);
 }
 
@@ -273,7 +278,8 @@ void gpu_slc_kctx_idle(struct kbase_context *kctx)
 	if (!pd)
 		return;
 
-	if (transition(&pd->slc_vote, VOTING, IDLE))
+	if (transition(&pd->slc_vote, VOTING, IDLE) &&
+	    kctx->kbdev->mgm_dev && kctx->kbdev->mgm_dev->owner)
 		pixel_mgm_slc_dec_refcount(kctx->kbdev->mgm_dev);
 }
 
@@ -284,6 +290,9 @@ void gpu_slc_kctx_idle(struct kbase_context *kctx)
  */
 void gpu_slc_tick_tock(struct kbase_device *kbdev)
 {
+	if (!kbdev->mgm_dev || !kbdev->mgm_dev->owner)
+		return;
+
 #ifndef PIXEL_GPU_SLC_ACPM_SIGNAL
 	struct pixel_context* pc = kbdev->platform_context;
 	/* Threshold of 4MB */
