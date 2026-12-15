@@ -164,8 +164,10 @@ int kbase_hwaccess_pm_init(struct kbase_device *kbdev)
 #if !MALI_USE_CSF
 	/* Initialise the metrics subsystem */
 	ret = kbasep_pm_metrics_init(kbdev);
-	if (ret)
+	if (ret) {
+		destroy_workqueue(kbdev->pm.backend.gpu_poweroff_wait_wq);
 		return ret;
+	}
 #else
 	mutex_init(&kbdev->pm.backend.policy_change_lock);
 	kbdev->pm.backend.policy_change_clamp_state_to_off = false;
