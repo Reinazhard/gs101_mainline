@@ -53,7 +53,8 @@ struct trusty_work {
 struct trusty_state {
 	struct mutex smc_lock;
 	struct atomic_notifier_head notifier;
-	struct completion cpu_idle_completion;
+	wait_queue_head_t cpu_idle_wq;
+	atomic_t nop_done_seq;
 	char *version_str;
 	u32 api_version;
 	bool trusty_panicked;
@@ -301,11 +302,13 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 	return ret;
 }
 
-static void trusty_std_call_cpu_idle(struct trusty_state *s)
+static void trusty_std_call_cpu_idle(struct trusty_state *s, int seq)
 {
-	int ret;
+	long ret;
 
-	ret = wait_for_completion_timeout(&s->cpu_idle_completion, HZ * 10);
+	ret = wait_event_timeout(s->cpu_idle_wq,
+				 atomic_read(&s->nop_done_seq) != seq,
+				 HZ * 10);
 	if (!ret) {
 		dev_warn(s->dev,
 			 "%s: timed out waiting for cpu idle to clear, retry anyway\n",
@@ -316,6 +319,7 @@ static void trusty_std_call_cpu_idle(struct trusty_state *s)
 s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 {
 	int ret;
+	int idle_seq = 0;
 	u64 perf_ts = trusty_perf_ts();
 	struct trusty_state *s = platform_get_drvdata(to_platform_device(dev));
 
@@ -337,7 +341,7 @@ s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 
 	if (smcnr != SMC_SC_NOP) {
 		mutex_lock(&s->smc_lock);
-		reinit_completion(&s->cpu_idle_completion);
+		idle_seq = atomic_read(&s->nop_done_seq);
 	}
 
 	dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) started\n",
@@ -347,16 +351,23 @@ s32 trusty_std_call32(struct device *dev, u32 smcnr, u32 a0, u32 a1, u32 a2)
 	while (ret == SM_ERR_INTERRUPTED || ret == SM_ERR_CPU_IDLE) {
 		dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) interrupted\n",
 			__func__, smcnr, a0, a1, a2);
-		if (ret == SM_ERR_CPU_IDLE)
-			trusty_std_call_cpu_idle(s);
+		if (ret == SM_ERR_CPU_IDLE) {
+			trusty_std_call_cpu_idle(s, idle_seq);
+			idle_seq = atomic_read(&s->nop_done_seq);
+		}
 		ret = trusty_std_call_helper(dev, SMC_SC_RESTART_LAST, 0, 0, 0);
 	}
 	dev_dbg(dev, "%s(0x%x 0x%x 0x%x 0x%x) returned 0x%x\n",
 		__func__, smcnr, a0, a1, a2, ret);
 
 	if (smcnr == SMC_SC_NOP) {
-		trusty_perf_cnt_inc(TRUSTY_CNT_CPU_IDLE_COMPLETE);
-		complete(&s->cpu_idle_completion);
+		atomic_inc(&s->nop_done_seq);
+		/* Order nop_done_seq store before wq_has_sleeper() check */
+		smp_mb__after_atomic();
+		if (unlikely(wq_has_sleeper(&s->cpu_idle_wq))) {
+			trusty_perf_cnt_inc(TRUSTY_CNT_CPU_IDLE_COMPLETE);
+			wake_up(&s->cpu_idle_wq);
+		}
 		trusty_perf_lat_add(TRUSTY_LAT_NOP_SMC, perf_ts);
 	} else {
 		mutex_unlock(&s->smc_lock);
@@ -1220,7 +1231,8 @@ static int trusty_probe(struct platform_device *pdev)
 	mutex_init(&s->smc_lock);
 	mutex_init(&s->share_memory_msg_lock);
 	ATOMIC_INIT_NOTIFIER_HEAD(&s->notifier);
-	init_completion(&s->cpu_idle_completion);
+	init_waitqueue_head(&s->cpu_idle_wq);
+	atomic_set(&s->nop_done_seq, 0);
 
 	s->dev->dma_parms = &s->dma_parms;
 	dma_set_max_seg_size(s->dev, 0xfffff000); /* dma_parms limit */
