@@ -176,7 +176,7 @@ struct lwis_device_debug_info {
 	struct lwis_device_event_state_history event_hist[EVENT_DEBUG_HISTORY_SIZE];
 	int cur_event_hist_idx;
 	struct lwis_register_io_info io_entry_hist[IO_ENTRY_DEBUG_HISTORY_SIZE];
-	int cur_io_entry_hist_idx;
+	atomic_t cur_io_entry_hist_idx;
 };
 
 /*
@@ -420,8 +420,15 @@ void lwis_device_info_dump(const char *name, void (*func)(struct lwis_device *))
  * lwis_save_register_io_info: Saves the register io info in a history buffer
  * for better debugability.
  */
+#if IS_ENABLED(CONFIG_DEBUG_FS)
 void lwis_save_register_io_info(struct lwis_device *lwis_dev, struct lwis_io_entry *io_entry,
 				size_t access_size);
+#else
+static inline void lwis_save_register_io_info(struct lwis_device *lwis_dev,
+					      struct lwis_io_entry *io_entry, size_t access_size)
+{
+}
+#endif
 
 /*
  * lwis_process_worker_queue:

@@ -1507,22 +1507,22 @@ void lwis_device_info_dump(const char *name, void (*func)(struct lwis_device *))
 	mutex_unlock(&core.lock);
 }
 
+#if IS_ENABLED(CONFIG_DEBUG_FS)
 void lwis_save_register_io_info(struct lwis_device *lwis_dev, struct lwis_io_entry *io_entry,
 				size_t access_size)
 {
 	u64 perf_start = lwis_perf_now();
+	unsigned int idx;
 
-	lwis_dev->debug_info.io_entry_hist[lwis_dev->debug_info.cur_io_entry_hist_idx].io_entry =
-		*io_entry;
-	lwis_dev->debug_info.io_entry_hist[lwis_dev->debug_info.cur_io_entry_hist_idx].access_size =
-		access_size;
-	lwis_dev->debug_info.io_entry_hist[lwis_dev->debug_info.cur_io_entry_hist_idx]
-		.start_timestamp = ktime_to_ns(lwis_get_time());
-	lwis_dev->debug_info.cur_io_entry_hist_idx++;
-	if (lwis_dev->debug_info.cur_io_entry_hist_idx >= IO_ENTRY_DEBUG_HISTORY_SIZE)
-		lwis_dev->debug_info.cur_io_entry_hist_idx = 0;
+	BUILD_BUG_ON(!is_power_of_2(IO_ENTRY_DEBUG_HISTORY_SIZE));
+	idx = (unsigned int)atomic_fetch_inc_relaxed(&lwis_dev->debug_info.cur_io_entry_hist_idx) &
+	      (IO_ENTRY_DEBUG_HISTORY_SIZE - 1);
+	lwis_dev->debug_info.io_entry_hist[idx].io_entry = *io_entry;
+	lwis_dev->debug_info.io_entry_hist[idx].access_size = access_size;
+	lwis_dev->debug_info.io_entry_hist[idx].start_timestamp = ktime_to_ns(lwis_get_time());
 	lwis_perf_record_lat(LWIS_PERF_LAT_REG_HIST, lwis_perf_now() - perf_start);
 }
+#endif
 
 /*
  *  lwis_base_probe: Create a device instance for each of the LWIS device.

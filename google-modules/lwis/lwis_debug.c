@@ -332,7 +332,8 @@ static int generate_register_io_history(struct lwis_device *lwis_dev, char *buff
 	count = scnprintf(buffer, buffer_size, "=== LWIS REGISTER IO INFO: %s ===\n",
 			  lwis_dev->name);
 	count += scnprintf(buffer + count, buffer_size - count, "Last register read/writes:\n");
-	hist_idx = lwis_dev->debug_info.cur_io_entry_hist_idx;
+	hist_idx = atomic_read(&lwis_dev->debug_info.cur_io_entry_hist_idx) &
+		   (IO_ENTRY_DEBUG_HISTORY_SIZE - 1);
 	for (i = 0; i < IO_ENTRY_DEBUG_HISTORY_SIZE; ++i) {
 		reg_io = &lwis_dev->debug_info.io_entry_hist[hist_idx];
 		/* Skip uninitialized entries */
