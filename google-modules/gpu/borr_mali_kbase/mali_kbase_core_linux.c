@@ -351,7 +351,7 @@ static int kbase_file_set_api_version(struct kbase_file *const kfile, u16 const 
 	/* save the proposed version number for later use */
 	kfile->api_version = KBASE_API_VERSION(major, minor);
 
-	atomic_set(&kfile->setup_state, KBASE_FILE_NEED_CTX);
+	atomic_set_release(&kfile->setup_state, KBASE_FILE_NEED_CTX);
 	return 0;
 }
 
@@ -368,7 +368,7 @@ static unsigned long kbase_file_get_api_version(struct kbase_file *const kfile)
 	if (WARN_ON(!kfile))
 		return 0;
 
-	if (atomic_read(&kfile->setup_state) < KBASE_FILE_NEED_CTX)
+	if (atomic_read_acquire(&kfile->setup_state) < KBASE_FILE_NEED_CTX)
 		return 0;
 
 	return kfile->api_version;
@@ -409,7 +409,8 @@ static int kbase_file_create_kctx(struct kbase_file *kfile, base_context_create_
  */
 static struct kbase_context *kbase_file_get_kctx_if_setup_complete(struct kbase_file *const kfile)
 {
-	if (WARN_ON(!kfile) || atomic_read(&kfile->setup_state) != KBASE_FILE_COMPLETE ||
+	if (WARN_ON(!kfile) ||
+	    atomic_read_acquire(&kfile->setup_state) != KBASE_FILE_COMPLETE ||
 	    WARN_ON(!kfile->kctx))
 		return NULL;
 
@@ -819,7 +820,7 @@ static int kbase_file_create_kctx(struct kbase_file *const kfile,
 	dev_dbg(kbdev->dev, "created base context\n");
 
 	kfile->kctx = kctx;
-	atomic_set(&kfile->setup_state, KBASE_FILE_COMPLETE);
+	atomic_set_release(&kfile->setup_state, KBASE_FILE_COMPLETE);
 
 	return 0;
 }
@@ -1307,15 +1308,15 @@ static int kbase_api_mem_alias(struct kbase_context *kctx, union kbase_ioctl_mem
 		goto exit;
 	}
 
-	ai = vmalloc(sizeof(*ai) * alias->in.nents);
-	if (!ai) {
-		err = -ENOMEM;
+	if (check_mul_overflow(sizeof(*ai), (size_t)alias->in.nents, &copy_size)) {
+		err = -EINVAL;
 		goto exit;
 	}
 
-	if (check_mul_overflow(sizeof(*ai), (size_t)alias->in.nents, &copy_size)) {
-		err = -EINVAL;
-		goto free_alloc;
+	ai = kvmalloc_array(alias->in.nents, sizeof(*ai), GFP_KERNEL);
+	if (!ai) {
+		err = -ENOMEM;
+		goto exit;
 	}
 
 	err = copy_from_user(ai, u64_to_user_ptr(alias->in.aliasing_info), copy_size);
@@ -1337,7 +1338,7 @@ static int kbase_api_mem_alias(struct kbase_context *kctx, union kbase_ioctl_mem
 	if (alias->out.gpu_va == 0)
 		err = -ENOMEM;
 free_alloc:
-	vfree(ai);
+	kvfree(ai);
 exit:
 	return err;
 }
