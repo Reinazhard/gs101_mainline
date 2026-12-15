@@ -129,6 +129,8 @@ static int lwis_ioreg_device_probe(struct platform_device *plat_dev)
 		return ret;
 	}
 
+	lwis_interrupt_resolve_iomem(ioreg_dev->base_dev.irqs);
+
 	/*
 	 * If a device group has not been specified for a given IOREG device in
 	 * the device tree then fall back to old way of handling transactions.

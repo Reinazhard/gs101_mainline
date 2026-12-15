@@ -839,6 +839,7 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 	int ret = 0;
 	bool call_enable_cb = false, event_enabled = false;
 	bool old_irq_enabled, new_irq_enabled;
+	bool old_en_once, new_en_once;
 	/* Flags for irqsave */
 	unsigned long flags;
 	/* Find our state */
@@ -853,9 +854,16 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 					  LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE));
 	new_irq_enabled = !!(new_flags & (LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE |
 					  LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE));
+	old_en_once = !!(old_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE);
+	new_en_once = !!(new_flags & LWIS_EVENT_CONTROL_FLAG_IRQ_ENABLE_ONCE);
 
 	/* Disable IRQs and lock the lock */
 	spin_lock_irqsave(&lwis_dev->lock, flags);
+	state = device_event_state_find_locked(lwis_dev, event_id);
+	if (!state) {
+		spin_unlock_irqrestore(&lwis_dev->lock, flags);
+		return -ENOENT;
+	}
 	/* Are we turning on the event? */
 	if (!old_irq_enabled && new_irq_enabled) {
 		state->enable_counter++;
@@ -870,6 +878,8 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 	}
 	/* Restore the lock */
 	spin_unlock_irqrestore(&lwis_dev->lock, flags);
+	if (old_en_once != new_en_once && lwis_dev->irqs)
+		lwis_interrupt_event_set_enable_once(lwis_dev->irqs, event_id, new_en_once);
 	/* Handle event being enabled or disabled */
 	if (call_enable_cb) {
 		/* Call our handler dispatcher */
@@ -926,6 +936,7 @@ int lwis_device_event_flags_updated(struct lwis_device *lwis_dev, int64_t event_
 int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, bool enabled)
 {
 	int ret = -EINVAL, err = 0;
+	bool handled = false;
 	/*
 	 * The event_id includes 16 bits flags + 16 bits device id + 32 bits event code.
 	 * For generic event, the flags will be 0. We do not care about the device id
@@ -935,6 +946,7 @@ int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, boo
 	/* Generic events */
 	if (generic_event_id < LWIS_EVENT_ID_START_OF_SPECIALIZED_RANGE) {
 		ret = 0;
+		handled = true;
 		switch (generic_event_id) {
 		case LWIS_EVENT_ID_HEARTBEAT: {
 			if (enabled)
@@ -955,7 +967,9 @@ int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, boo
 	} else if ((event_id & LWIS_TRANSACTION_EVENT_FLAG) == 0) {
 		if (lwis_dev->irqs) {
 			ret = lwis_interrupt_event_enable(lwis_dev->irqs, event_id, enabled);
-			if (ret && ret != -EINVAL) {
+			if (ret == 0) {
+				handled = true;
+			} else if (ret != -EINVAL) {
 				dev_err(lwis_dev->dev, "Failed to %s IRQ event: %lld (e:%d)\n",
 					enabled ? "enable" : "disable", event_id, ret);
 				err = ret;
@@ -965,7 +979,9 @@ int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, boo
 		if (lwis_dev->irq_gpios_info.irq_list) {
 			ret = lwis_interrupt_event_enable(lwis_dev->irq_gpios_info.irq_list,
 							  event_id, enabled);
-			if (ret && ret != -EINVAL) {
+			if (ret == 0) {
+				handled = true;
+			} else if (ret != -EINVAL) {
 				dev_err(lwis_dev->dev, "Failed to %s GPIO IRQ event: %lld (e:%d)\n",
 					enabled ? "enable" : "disable", event_id, ret);
 				err = ret;
@@ -975,13 +991,15 @@ int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, boo
 	/* Check if our specialization cares about event updates */
 	if (!err && lwis_dev->vops.event_enable) {
 		ret = lwis_dev->vops.event_enable(lwis_dev, event_id, enabled);
-		if (ret && ret != -EINVAL) {
+		if (ret == 0) {
+			handled = true;
+		} else if (ret != -EINVAL) {
 			dev_err(lwis_dev->dev, "Failed to %s event: %lld (err:%d)\n",
 				enabled ? "enable" : "disable", event_id, ret);
 			err = ret;
 		}
 	}
-	return err ? err : ret;
+	return err ? err : (handled ? 0 : ret);
 }
 
 static int device_event_emit_impl(struct lwis_device *lwis_dev, int64_t event_id, void *payload,

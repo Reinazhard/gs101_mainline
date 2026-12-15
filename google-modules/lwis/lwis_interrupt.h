@@ -36,6 +36,8 @@ struct lwis_interrupt_leaf_node {
 	struct list_head node;
 };
 
+struct lwis_single_event_info;
+
 struct lwis_interrupt {
 	int irq;
 	/* True if request_irq() succeeded for this entry */
@@ -62,6 +64,11 @@ struct lwis_interrupt {
 	int64_t irq_mask_reg;
 	/* Offset of the overflow register */
 	int64_t irq_overflow_reg;
+	/* Cached direct IOREG MMIO pointers (resolved once at probe) */
+	void __iomem *src_addr;
+	void __iomem *reset_addr;
+	void __iomem *mask_addr;
+	void __iomem *overflow_addr;
 	/* IRQ register access size, in case it is different from the bus
 	 * bitwidth
 	 */
@@ -76,6 +83,12 @@ struct lwis_interrupt {
 	/* List of enabled events */
 	/* GUARDED_BY(lock) */
 	struct list_head enabled_event_infos;
+	/* O(1) bit-indexed dispatch table & masks (immutable bit_events after probe) */
+	struct lwis_single_event_info *bit_events[64];
+	u64 enabled_mask;
+	u64 enable_once_mask;
+	u16 enable_once_cnt[64];
+	bool has_shared_bits;
 	/* Select the interrupt line behavior */
 	int irq_gpios_types;
 	/* List of aggregate interrupt leaf nodes */
@@ -194,6 +207,9 @@ int lwis_interrupt_write_combined_mask_value(struct lwis_interrupt_list *list);
  *          -EINVAL if event not known to this list
  */
 int lwis_interrupt_event_enable(struct lwis_interrupt_list *list, int64_t event_id, bool enabled);
+void lwis_interrupt_event_set_enable_once(struct lwis_interrupt_list *list, int64_t event_id,
+					  bool enable_once);
+void lwis_interrupt_resolve_iomem(struct lwis_interrupt_list *list);
 
 /*
  *  lwis_interrupt_print: Debug function to print all the interrupts in the
