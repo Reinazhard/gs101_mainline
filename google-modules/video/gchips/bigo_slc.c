@@ -33,34 +33,39 @@ void bigo_bypass_ssmt_pid(struct bigo_core *core, bool dec_mode)
 {
 	int sid;
 	unsigned int offset;
+	ptid_t pid;
 	const int cache_off = 0x400;
 	const int rd_alloc_off = 0x600;
 	const int wr_alloc_off = 0x800;
 
-	if (!core->slc.ssmt_pid_base)
+	if (!core->slc.ssmt_pid_base || !core->slc.pt_hnd)
+		return;
+
+	pid = READ_ONCE(core->slc.pid);
+	if (pid < 0)
 		return;
 
 	if (dec_mode) {
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LEFT_COL_LF);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SECONDARY_COLBUF);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_COMP_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SUPERRES_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CTRL_INFO_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LR_PARAMS_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_FILM_GRAIN_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x200 + 0x4 * WR_S4_RECON_PIX);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LEFT_COL_LF);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SECONDARY_COLBUF);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_COMP_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_SUPERRES_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CTRL_INFO_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_LR_PARAMS_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_FILM_GRAIN_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
+		writel(pid, core->slc.ssmt_pid_base + 0x200 + 0x4 * WR_S4_RECON_PIX);
 	} else {
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S1_RAW_PIX);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
-		writel(core->slc.pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S1_RAW_PIX);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_REF_CACHE);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_COMP_INFO);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S4_CDEF_DIR_TILE_COL);
+		writel(pid, core->slc.ssmt_pid_base + 0x4 * RD_S3_TEMPORAL);
 	}
 	for (sid = 0; sid < 32; sid++) {
 		offset = sid * 4;
@@ -72,17 +77,20 @@ void bigo_bypass_ssmt_pid(struct bigo_core *core, bool dec_mode)
 
 int bigo_pt_client_enable(struct bigo_core *core)
 {
-	int rc = 0;
+	ptid_t pid;
+	size_t size = 0;
 
 	if (!core->slc.pt_hnd)
 		return 0;
 
-	core->slc.pid = pt_client_enable_size(core->slc.pt_hnd, 0, &core->slc.size);
-	if (core->slc.pid < 0) {
+	pid = pt_client_enable_size(core->slc.pt_hnd, 0, &size);
+	WRITE_ONCE(core->slc.pid, pid);
+	WRITE_ONCE(core->slc.size, size);
+	if (pid < 0) {
 		pr_warn("Failed to get BO pid\n");
-		rc = core->slc.pid;
+		return pid;
 	}
-	return rc;
+	return 0;
 }
 
 void bigo_pt_client_disable(struct bigo_core *core)
@@ -93,8 +101,8 @@ void bigo_pt_client_disable(struct bigo_core *core)
 
 void bigo_get_cache_info(struct bigo_core *core, struct bigo_cache_info *cinfo)
 {
-	cinfo->size = core->slc.size;
-	cinfo->pid = core->slc.pid;
+	cinfo->size = READ_ONCE(core->slc.size);
+	cinfo->pid = READ_ONCE(core->slc.pid);
 }
 
 static void bigo_pt_resize_cb(void *data, int id, size_t size_allocated)
@@ -102,7 +110,7 @@ static void bigo_pt_resize_cb(void *data, int id, size_t size_allocated)
 	struct bigo_core *core = (struct bigo_core *)data;
 
 	pr_debug("Received SLC resize callback, id: %d, size: %zu\n", id, size_allocated);
-	core->slc.size = size_allocated;
+	WRITE_ONCE(core->slc.size, size_allocated);
 }
 
 int bigo_pt_client_register(struct device_node *node, struct bigo_core *core)
@@ -120,7 +128,10 @@ int bigo_pt_client_register(struct device_node *node, struct bigo_core *core)
 
 void bigo_pt_client_unregister(struct bigo_core *core)
 {
-	pt_client_unregister(core->slc.pt_hnd);
+	if (core->slc.pt_hnd) {
+		pt_client_unregister(core->slc.pt_hnd);
+		core->slc.pt_hnd = NULL;
+	}
 }
 
 MODULE_LICENSE("GPL");

@@ -119,8 +119,10 @@ static inline int on_first_instance_open(struct bigo_core *core)
 	}
 #if IS_ENABLED(CONFIG_PM)
 	rc = pm_runtime_resume_and_get(core->dev);
-	if (rc < 0)
+	if (rc < 0) {
 		pr_err("failed to resume: %d\n", rc);
+		bigo_pt_client_disable(core);
+	}
 #endif
 
 exit:

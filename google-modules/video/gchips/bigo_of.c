@@ -75,7 +75,7 @@ static int bigo_of_get_resource(struct bigo_core *core)
 	core->regs_size = reg_size;
 	core->paddr = (phys_addr_t)res->start;
 
-#if IS_ENABLED(ENABLE_SLC)
+#if IS_ENABLED(CONFIG_SLC_PARTITION_MANAGER)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ssmt_pid");
 	if (!res) {
 		rc = -ENOENT;
