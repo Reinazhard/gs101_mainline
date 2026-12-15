@@ -140,10 +140,12 @@ static int trusty_irq_call_notify(struct notifier_block *nb,
 
 	is = container_of(nb, struct trusty_irq_state, trusty_call_notifier);
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_IRQ_NORMAL_LOCK);
-	spin_lock(&is->normal_irqs_lock);
-	trusty_irq_enable_pending_irqs(is, &is->normal_irqs, false);
-	spin_unlock(&is->normal_irqs_lock);
+	if (unlikely(READ_ONCE(is->normal_irqs.pending.first))) {
+		trusty_perf_cnt_inc(TRUSTY_CNT_IRQ_NORMAL_LOCK);
+		spin_lock(&is->normal_irqs_lock);
+		trusty_irq_enable_pending_irqs(is, &is->normal_irqs, false);
+		spin_unlock(&is->normal_irqs_lock);
+	}
 	trusty_irq_enable_pending_irqs(is, this_cpu_ptr(is->percpu_irqs), true);
 
 	return NOTIFY_OK;
