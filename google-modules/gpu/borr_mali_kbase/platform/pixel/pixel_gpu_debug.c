@@ -17,7 +17,7 @@
 #define PIXEL_SC_PDC_ADDR        0x000740DB
 #define GPU_PDC_ADDR(offset, val)    ((offset) + ((val) << 8))
 #define GPU_DBG_ACTIVE_BIT         (1 << 31)
-#define GPU_DBG_ACTIVE_MAX_LOOPS    1000000
+#define GPU_DBG_ACTIVE_MAX_LOOPS    10000
 #define GPU_DBG_INVALID                (~0U)
 
 static bool gpu_debug_check_dbg_active(struct kbase_device *kbdev)
