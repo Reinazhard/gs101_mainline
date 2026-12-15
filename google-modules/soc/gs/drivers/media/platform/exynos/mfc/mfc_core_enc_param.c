@@ -259,12 +259,20 @@ static int __mfc_get_rgb_format_ctrl(struct mfc_ctx *ctx, struct mfc_enc_params 
 		ret = 3;
 		mfc_debug(2, "[RGB] coefficients of CSC formula using VUI by F/W\n");
 	} else if (IS_VP9_ENC(ctx)) {
-		ret = mfc_colorspace_to_rgb_format_ctrl[p->colour_primaries][1];
+		if ((unsigned int)p->colour_primaries <
+				ARRAY_SIZE(mfc_colorspace_to_rgb_format_ctrl))
+			ret = mfc_colorspace_to_rgb_format_ctrl[p->colour_primaries][1];
+		else
+			ret = 1;
 		mfc_debug(2, "[RGB] VP9 color space %d converts to RGB format ctrl %s\n",
 				p->colour_primaries, ret ? "BT.709" : "BT.601");
 
 	} else {
-		ret = mfc_transfer_to_rgb_format_ctrl[p->transfer_characteristics][1];
+		if ((unsigned int)p->transfer_characteristics <
+				ARRAY_SIZE(mfc_transfer_to_rgb_format_ctrl))
+			ret = mfc_transfer_to_rgb_format_ctrl[p->transfer_characteristics][1];
+		else
+			ret = 1;
 		mfc_debug(2, "[RGB] transfer %d converts to RGB format ctrl %s\n",
 				p->transfer_characteristics, ret ? "BT.709" : "BT.601");
 	}
@@ -487,7 +495,8 @@ static void __mfc_set_enc_params(struct mfc_core *core, struct mfc_ctx *ctx)
 	 * F/W calculates fps through resolution / delta.
 	 * ex) 10000 / 166 = 60fps
 	 */
-	p->rc_frame_delta = p->rc_framerate_res / p->rc_framerate;
+	p->rc_frame_delta = p->rc_framerate ?
+		(p->rc_framerate_res / p->rc_framerate) : 0;
 	reg = MFC_CORE_RAW_READL(MFC_REG_E_RC_FRAME_RATE);
 	mfc_clear_set_bits(reg, 0xFFFF, 16, p->rc_framerate_res);
 	mfc_clear_set_bits(reg, 0xFFFF, 0, p->rc_frame_delta);
