@@ -142,6 +142,9 @@ void kbase_timeline_term(struct kbase_timeline *timeline)
 	kbase_csf_tl_reader_term(&timeline->csf_tl_reader);
 #endif
 
+	atomic_set(&timeline->autoflush_timer_active, 0);
+	timer_delete_sync(&timeline->autoflush_timer);
+
 	WARN_ON(!list_empty(&timeline->tl_kctx_list));
 
 	for (i = (enum tl_stream_type)0; i < TL_STREAM_TYPE_COUNT; i++)
