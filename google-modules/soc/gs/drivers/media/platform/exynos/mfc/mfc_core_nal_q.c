@@ -180,7 +180,10 @@ void mfc_core_nal_q_clock_on(struct mfc_core *core, nal_queue_handle *nal_q_hand
 
 	nal_q_handle->nal_q_clk_cnt++;
 
-	core_ctx = core->core_ctx[ctx_num];
+	if (ctx_num < 0 || ctx_num >= MFC_NUM_CONTEXTS)
+		core_ctx = NULL;
+	else
+		core_ctx = core->core_ctx[ctx_num];
 	if (!core_ctx) {
 		mfc_core_err("no mfc context to run\n");
 	} else {
@@ -221,7 +224,10 @@ void mfc_core_nal_q_clock_off(struct mfc_core *core, nal_queue_handle *nal_q_han
 
 	nal_q_handle->nal_q_clk_cnt--;
 
-	core_ctx = core->core_ctx[ctx_num];
+	if (ctx_num < 0 || ctx_num >= MFC_NUM_CONTEXTS)
+		core_ctx = NULL;
+	else
+		core_ctx = core->core_ctx[ctx_num];
 	if (!core_ctx) {
 		mfc_core_err("no mfc context to run\n");
 	} else {
@@ -695,7 +701,7 @@ static void __mfc_core_nal_q_get_dec_metadata_sei_nal(struct mfc_core *core, str
 	dma_addr_t top_addr;
 	unsigned int *sei_addr = NULL;
 	unsigned int *addr;
-	int buf_size, sei_size;
+	unsigned int buf_size, sei_size;
 
 	addr = HDR10_PLUS_ADDR(dec->hdr10_plus_full, index);
 
@@ -725,22 +731,23 @@ static void __mfc_core_nal_q_get_dec_metadata_sei_nal(struct mfc_core *core, str
 				sei_size, buf_size);
 
 	/* HAL needs SEI data size info "size(4 bytes) + SEI data" */
-	sei_size += MFC_META_SEI_NAL_SIZE_OF_FIELD;
-	mfc_debug(2, "[NALQ][HDR+][META] copy metadata offset %pad size: %d / %d\n",
+	mfc_debug(2, "[NALQ][HDR+][META] copy metadata offset %pad size: %u / %u\n",
 			&offset, sei_size, buf_size);
-	if (HDR10_PLUS_DATA_SIZE < sei_size + MFC_META_SEI_NAL_SIZE_OFFSET) {
-		mfc_ctx_err("[NALQ][HDR+][META] sei_size(%d) is too large to support\n",
+	if (sei_size > HDR10_PLUS_DATA_SIZE - MFC_META_SEI_NAL_SIZE_OFFSET -
+			MFC_META_SEI_NAL_SIZE_OF_FIELD) {
+		mfc_ctx_err("[NALQ][HDR+][META] sei_size(%u) is too large to support\n",
 			sei_size);
 		return;
 	}
+	sei_size += MFC_META_SEI_NAL_SIZE_OF_FIELD;
 
 	memcpy(addr, sei_addr, sei_size);
 
 	if (hdr_dump == 1) {
 		mfc_ctx_err("[NALQ][HDR+][DUMP] F/W data (offset %pad)....\n", &offset);
 		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4,
-				&ctx->metadata_buf.vaddr + offset,
-				buf_size, false);
+				(u8 *)ctx->metadata_buf.vaddr + offset,
+				min_t(unsigned int, buf_size, HDR10_PLUS_DATA_SIZE), false);
 		mfc_ctx_err("[NALQ][HDR+][DUMP] DRV data (idx %d)....\n", index);
 		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4, addr,
 				sei_size, false);
@@ -1106,9 +1113,16 @@ static int __mfc_core_nal_q_run_in_buf_enc(struct mfc_core *core, struct mfc_cor
 	dma_addr_t addr_2bit[2] = {0, 0};
 	unsigned int index, i;
 	int is_uncomp = 0;
+	bool src_moved = false;
+	unsigned long flags;
 	u32 timeout_value = MFC_TIMEOUT_VALUE;
 
 	mfc_debug_enter();
+
+	if (mfc_is_queue_count_same(&ctx->buf_queue_lock, &ctx->dst_buf_queue, 0)) {
+		mfc_err("[NALQ] no dst buffers\n");
+		return -EAGAIN;
+	}
 
 	pInStr->StartCode = 0xBBBBBBBB;
 	pInStr->CommandId = mfc_core_get_nal_q_input_count();
@@ -1132,6 +1146,7 @@ static int __mfc_core_nal_q_run_in_buf_enc(struct mfc_core *core, struct mfc_cor
 				mfc_err("[NALQ][BUFCON] no src buffers\n");
 				return -EAGAIN;
 			}
+			src_moved = true;
 		}
 
 		index = src_mb->vb.vb2_buf.index;
@@ -1149,6 +1164,7 @@ static int __mfc_core_nal_q_run_in_buf_enc(struct mfc_core *core, struct mfc_cor
 			mfc_err("[NALQ] no src buffers\n");
 			return -EAGAIN;
 		}
+		src_moved = true;
 
 		index = src_mb->vb.vb2_buf.index;
 		for (i = 0; i < raw->num_planes; i++) {
@@ -1256,6 +1272,16 @@ static int __mfc_core_nal_q_run_in_buf_enc(struct mfc_core *core, struct mfc_cor
 			MFC_BUF_SET_USED, MFC_QUEUE_ADD_BOTTOM);
 	if (!dst_mb) {
 		mfc_err("[NALQ] no dst buffers\n");
+		if (IS_BUFFER_BATCH_MODE(ctx) && src_mb->next_index > 0)
+			src_mb->next_index--;
+		if (src_moved) {
+			spin_lock_irqsave(&ctx->buf_queue_lock, flags);
+			list_move(&src_mb->list, &core_ctx->src_buf_queue.head);
+			ctx->src_buf_nal_queue.count--;
+			core_ctx->src_buf_queue.count++;
+			src_mb->used = MFC_BUF_RESET_USED;
+			spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
+		}
 		return -EAGAIN;
 	}
 
@@ -1335,7 +1361,15 @@ static int __mfc_core_nal_q_run_in_buf_dec(struct mfc_core *core, struct mfc_cor
 	src_mb = mfc_get_move_buf(ctx, &ctx->src_buf_nal_queue, &core_ctx->src_buf_queue,
 			MFC_BUF_SET_USED, MFC_QUEUE_ADD_BOTTOM);
 	if (!src_mb) {
+		unsigned long flags;
+
 		mfc_err("[NALQ] no src buffers\n");
+		spin_lock_irqsave(&ctx->buf_queue_lock, flags);
+		list_move(&dst_mb->list, &ctx->dst_buf_queue.head);
+		ctx->dst_buf_nal_queue.count--;
+		ctx->dst_buf_queue.count++;
+		dst_mb->used = MFC_BUF_RESET_USED;
+		spin_unlock_irqrestore(&ctx->buf_queue_lock, flags);
 		return -EAGAIN;
 	}
 
@@ -1345,7 +1379,8 @@ static int __mfc_core_nal_q_run_in_buf_dec(struct mfc_core *core, struct mfc_cor
 	buf_addr = src_mb->addr[0][0];
 	strm_size = mfc_dec_get_strm_size(ctx, src_mb);
 	offset = mfc_dec_get_strm_offset(ctx, src_mb);
-	dbuf_size = vb->planes[0].dbuf->size;
+	dbuf_size = vb->planes[0].dbuf ?
+		vb->planes[0].dbuf->size : vb2_plane_size(vb, 0);
 	cpb_buf_size = ALIGN(strm_size + 511, STREAM_BUF_ALIGN);
 
 	if (dbuf_size < cpb_buf_size) {
@@ -1441,6 +1476,9 @@ static void __mfc_core_nal_q_handle_stream_copy_timestamp(struct mfc_ctx *ctx, s
 	u64 interval;
 	u64 start_timestamp;
 	u64 new_timestamp;
+
+	if (!p->rc_framerate)
+		return;
 
 	start_timestamp = src_mb->vb.vb2_buf.timestamp;
 	interval = NSEC_PER_SEC / p->rc_framerate;
@@ -2254,7 +2292,7 @@ static void __mfc_core_nal_q_handle_released_buf(struct mfc_core *core, struct m
 	dec->dynamic_used = cur_flag;
 
 	flag = dec->dynamic_used | released_flag;
-	for (i = __ffs(flag); i < MFC_MAX_DPBS;) {
+	for_each_set_bit(i, &flag, MFC_MAX_DPBS) {
 		if (dec->dynamic_used & (1UL << i)) {
 			dec->dpb[i].ref = 1;
 			if (dec->dpb[i].mapcnt == 0) {
@@ -2293,10 +2331,6 @@ static void __mfc_core_nal_q_handle_released_buf(struct mfc_core *core, struct m
 						i, dec->dpb[i].fd[0]);
 			}
 		}
-		flag &= ~(1UL << i);
-		if (flag == 0)
-			break;
-		i = __ffs(flag);
 	}
 
 	/* The displayed and not referenced buffer must be freed from dpb_table */
@@ -2761,7 +2795,10 @@ int mfc_core_nal_q_handle_out_buf(struct mfc_core *core, EncoderOutputStr *pOutS
 		return -EINVAL;
 	}
 
-	core_ctx = core->core_ctx[ctx_num];
+	if (ctx_num < 0 || ctx_num >= MFC_NUM_CONTEXTS)
+		core_ctx = NULL;
+	else
+		core_ctx = core->core_ctx[ctx_num];
 	if (!core_ctx) {
 		mfc_core_err("[NALQ] no mfc context to run\n");
 		return -EINVAL;
