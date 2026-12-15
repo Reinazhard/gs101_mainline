@@ -376,8 +376,9 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
 			last_buf_alloc_idx = i;
 		} else if (k_entries[i].type == LWIS_IO_ENTRY_READ ||
 			   k_entries[i].type == LWIS_IO_ENTRY_READ_V2) {
-			/* Check for size_t overflow. */
-			if (reg_value_bytewidth > remaining_capacity ||
+			/* Include per-entry lwis_io_result header to prevent underflow. */
+			if (size_add(sizeof(struct lwis_io_result), reg_value_bytewidth) >
+				    remaining_capacity ||
 			    ++read_entries >= LWIS_IO_ENTRY_READ_OVERFLOW_BOUND) {
 				ret = -EOVERFLOW;
 				goto error_free_buf;
@@ -385,8 +386,9 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
 			read_buf_size += reg_value_bytewidth;
 		} else if (k_entries[i].type == LWIS_IO_ENTRY_READ_BATCH ||
 			   k_entries[i].type == LWIS_IO_ENTRY_READ_BATCH_V2) {
-			/* Check for size_t overflow. */
-			if (k_entries[i].rw_batch.size_in_bytes > remaining_capacity ||
+			/* Include per-entry lwis_io_result header to prevent underflow. */
+			if (size_add(sizeof(struct lwis_io_result),
+				     k_entries[i].rw_batch.size_in_bytes) > remaining_capacity ||
 			    ++read_entries >= LWIS_IO_ENTRY_READ_OVERFLOW_BOUND) {
 				ret = -EOVERFLOW;
 				goto error_free_buf;
@@ -692,8 +694,11 @@ exit_client_locked:
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
 
+#define LWIS_IO_ENTRY_STACK_COUNT 4
+
 static int copy_io_entries_from_cmd(struct lwis_device *lwis_dev,
 				    struct lwis_cmd_io_entries_v2 *k_msg,
+				    struct lwis_io_entry *stack_buf, size_t stack_cnt,
 				    struct lwis_io_entry **k_entries)
 {
 	struct lwis_io_entry *io_entries;
@@ -708,14 +713,17 @@ static int copy_io_entries_from_cmd(struct lwis_device *lwis_dev,
 		dev_err(lwis_dev->dev, "Failed to copy io_entries due to integer overflow.\n");
 		return -EOVERFLOW;
 	}
-	io_entries = kvmalloc(buf_size, GFP_KERNEL);
-	if (!io_entries) {
-		dev_err(lwis_dev->dev, "Failed to allocate io_entries buffer\n");
-		return -ENOMEM;
+	if (k_msg->io.num_io_entries <= stack_cnt) {
+		io_entries = stack_buf;
+	} else {
+		io_entries = kvmalloc(buf_size, GFP_KERNEL);
+		if (!io_entries)
+			return -ENOMEM;
 	}
 	if (copy_from_user(io_entries, (void __user *)k_msg->io.io_entries, buf_size)) {
 		dev_err(lwis_dev->dev, "Failed to copy io_entries from userspace.\n");
-		kvfree(io_entries);
+		if (io_entries != stack_buf)
+			kvfree(io_entries);
 		return -EFAULT;
 	}
 	*k_entries = io_entries;
@@ -729,8 +737,8 @@ static int cmd_device_reset(struct lwis_client *lwis_client, struct lwis_cmd_pkt
 	int ret = 0;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 	struct lwis_cmd_io_entries_v2 k_msg;
+	struct lwis_io_entry stack_entries[LWIS_IO_ENTRY_STACK_COUNT];
 	struct lwis_io_entry *k_entries = NULL;
-	bool device_enabled = false;
 
 	/* Register io is not supported for the lwis device, return */
 	if (!lwis_dev->vops.register_io) {
@@ -746,7 +754,8 @@ static int cmd_device_reset(struct lwis_client *lwis_client, struct lwis_cmd_pkt
 	}
 	k_msg.skip_error = false;
 
-	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, &k_entries);
+	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, stack_entries,
+				       ARRAY_SIZE(stack_entries), &k_entries);
 	if (ret)
 		goto soft_reset_exit;
 
@@ -756,7 +765,6 @@ static int cmd_device_reset(struct lwis_client *lwis_client, struct lwis_cmd_pkt
 	lwis_client_event_states_clear(lwis_client);
 	lwis_client_event_queue_clear(lwis_client);
 	lwis_client_error_event_queue_clear(lwis_client);
-	device_enabled = lwis_dev->enabled;
 	mutex_unlock(&lwis_dev->interclient_lock);
 
 	/* Flush all periodic io to complete */
@@ -769,20 +777,21 @@ static int cmd_device_reset(struct lwis_client *lwis_client, struct lwis_cmd_pkt
 	if (ret)
 		dev_err(lwis_dev->dev, "Failed to flush all pending transactions\n");
 
-	/* Perform reset routine defined by the io_entries */
-	if (device_enabled)
+	/* Hold interclient_lock across enabled check + reset MMIO to prevent clock-off races. */
+	mutex_lock(&lwis_dev->interclient_lock);
+	if (lwis_dev->enabled)
 		ret = synchronous_process_io_entries(lwis_dev, k_msg.io.num_io_entries, k_entries,
 						     k_msg.io.io_entries, k_msg.skip_error);
 	else
 		dev_warn(lwis_dev->dev,
 			 "Device is not enabled, IoEntries will not be executed in DEVICE_RESET\n");
 
-	mutex_lock(&lwis_dev->interclient_lock);
 	lwis_device_event_states_clear(lwis_dev);
 	mutex_unlock(&lwis_dev->interclient_lock);
 	mutex_unlock(&lwis_client->lock);
 soft_reset_exit:
-	kvfree(k_entries);
+	if (k_entries != stack_entries)
+		kvfree(k_entries);
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
@@ -829,6 +838,8 @@ static int cmd_device_suspend(struct lwis_client *lwis_client, struct lwis_cmd_p
 	lwis_transaction_client_cleanup(lwis_client);
 
 	mutex_lock(&lwis_dev->interclient_lock);
+	if (lwis_dev->is_suspended)
+		goto exit_locked;
 	ret = lwis_dev_process_power_sequence(lwis_dev, lwis_dev->suspend_sequence,
 					      /*set_active=*/false, /*skip_error=*/false);
 	if (ret) {
@@ -1127,6 +1138,7 @@ static int cmd_reg_io(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *header,
 {
 	int ret = 0;
 	struct lwis_cmd_io_entries_v2 k_msg;
+	struct lwis_io_entry stack_entries[LWIS_IO_ENTRY_STACK_COUNT];
 	struct lwis_io_entry *k_entries = NULL;
 
 	/* Register io is not supported for the lwis device, return */
@@ -1143,7 +1155,8 @@ static int cmd_reg_io(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *header,
 	}
 	k_msg.skip_error = false;
 
-	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, &k_entries);
+	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, stack_entries,
+				       ARRAY_SIZE(stack_entries), &k_entries);
 	if (ret)
 		goto reg_io_exit;
 
@@ -1154,7 +1167,8 @@ static int cmd_reg_io(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *header,
 	mutex_unlock(&lwis_dev->interclient_lock);
 
 reg_io_exit:
-	kvfree(k_entries);
+	if (k_entries != stack_entries)
+		kvfree(k_entries);
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
@@ -1164,6 +1178,7 @@ static int cmd_reg_io_v2(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *head
 {
 	int ret = 0;
 	struct lwis_cmd_io_entries_v2 k_msg;
+	struct lwis_io_entry stack_entries[LWIS_IO_ENTRY_STACK_COUNT];
 	struct lwis_io_entry *k_entries = NULL;
 
 	/* Register io is not supported for the lwis device, return */
@@ -1178,7 +1193,8 @@ static int cmd_reg_io_v2(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *head
 		return -EFAULT;
 	}
 
-	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, &k_entries);
+	ret = copy_io_entries_from_cmd(lwis_dev, &k_msg, stack_entries,
+				       ARRAY_SIZE(stack_entries), &k_entries);
 	if (ret)
 		goto reg_io_exit;
 
@@ -1189,7 +1205,8 @@ static int cmd_reg_io_v2(struct lwis_device *lwis_dev, struct lwis_cmd_pkt *head
 	mutex_unlock(&lwis_dev->interclient_lock);
 
 reg_io_exit:
-	kvfree(k_entries);
+	if (k_entries != stack_entries)
+		kvfree(k_entries);
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
@@ -1222,10 +1239,11 @@ static int cmd_event_control_set(struct lwis_client *lwis_client, struct lwis_cm
 				 struct lwis_cmd_event_control_set __user *u_msg)
 {
 	struct lwis_cmd_event_control_set k_msg;
-	struct lwis_event_control *k_event_controls;
+	struct lwis_event_control stack_ctrls[8];
+	struct lwis_event_control *k_event_controls = NULL;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
 	int ret = 0;
-	int i;
+	size_t i;
 	size_t buf_size;
 
 	if (copy_from_user((void *)&k_msg, (void __user *)u_msg, sizeof(k_msg))) {
@@ -1233,17 +1251,26 @@ static int cmd_event_control_set(struct lwis_client *lwis_client, struct lwis_cm
 		return -EFAULT;
 	}
 
+	if (!k_msg.list.num_event_controls) {
+		header->ret_code = 0;
+		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+	}
+
 	/*  Copy event controls from user buffer. */
-	buf_size = sizeof(struct lwis_event_control) * k_msg.list.num_event_controls;
-	if (buf_size / sizeof(struct lwis_event_control) != k_msg.list.num_event_controls) {
+	if (check_mul_overflow(sizeof(struct lwis_event_control),
+			       (size_t)k_msg.list.num_event_controls, &buf_size)) {
 		dev_err(lwis_dev->dev, "Failed to copy event controls due to integer overflow.\n");
 		header->ret_code = -EOVERFLOW;
 		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 	}
-	k_event_controls = kmalloc(buf_size, GFP_KERNEL);
-	if (!k_event_controls) {
-		header->ret_code = -ENOMEM;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+	if (k_msg.list.num_event_controls <= ARRAY_SIZE(stack_ctrls)) {
+		k_event_controls = stack_ctrls;
+	} else {
+		k_event_controls = kmalloc(buf_size, GFP_KERNEL);
+		if (!k_event_controls) {
+			header->ret_code = -ENOMEM;
+			return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+		}
 	}
 	if (copy_from_user(k_event_controls, (void __user *)k_msg.list.event_controls, buf_size)) {
 		dev_err(lwis_dev->dev, "Failed to copy event controls from user\n");
@@ -1275,7 +1302,8 @@ exit_locked:
 	mutex_unlock(&lwis_dev->interclient_lock);
 	mutex_unlock(&lwis_client->lock);
 exit:
-	kfree(k_event_controls);
+	if (k_event_controls != stack_ctrls)
+		kfree(k_event_controls);
 	header->ret_code = ret;
 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
 }
@@ -1285,84 +1313,55 @@ static int cmd_event_dequeue(struct lwis_client *lwis_client, struct lwis_cmd_pk
 {
 	struct lwis_cmd_event_dequeue info;
 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
-	struct lwis_event_entry *event;
+	struct lwis_event_entry *event = NULL;
+	size_t needed_size = 0;
 	u64 perf_start = lwis_perf_now();
 	int ret = 0;
-	int err = 0;
-	bool is_error_event = false;
 
 	if (copy_from_user((void *)&info, (void __user *)u_msg, sizeof(info))) {
 		dev_err(lwis_dev->dev, "Failed to copy %zu bytes from user\n", sizeof(info));
 		return -EFAULT;
 	}
 
-	mutex_lock(&lwis_client->lock);
-	/* Peek at the front element of error event queue first */
-	ret = lwis_client_error_event_peek_front(lwis_client, &event);
-	if (ret == 0) {
-		is_error_event = true;
-	} else if (ret != -ENOENT) {
-		dev_err(lwis_dev->dev, "Error dequeueing error event: %d\n", ret);
-		mutex_unlock(&lwis_client->lock);
-		header->ret_code = ret;
-		return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
-	} else {
-		/* Nothing at error event queue, continue to check normal event queue */
-		ret = lwis_client_event_peek_front(lwis_client, &event);
-		if (ret) {
-			if (ret != -ENOENT)
-				dev_err(lwis_dev->dev, "Error dequeueing event: %d\n", ret);
-			mutex_unlock(&lwis_client->lock);
-			header->ret_code = ret;
-			return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
-		}
-	}
-
-	/* We need to check if we have an adequate payload buffer */
-	if (event->event_info.payload_size > info.info.payload_buffer_size) {
-		/* Nope, we don't. Let's inform the user and bail */
-		info.info.payload_size = event->event_info.payload_size;
-		err = -EAGAIN;
-	} else {
-		info.info.event_id = event->event_info.event_id;
-		info.info.event_counter = event->event_info.event_counter;
-		info.info.timestamp_ns = event->event_info.timestamp_ns;
-		info.info.payload_size = event->event_info.payload_size;
-
-		/* Here we have a payload and the buffer is big enough */
-		if (event->event_info.payload_size > 0 && info.info.payload_buffer) {
-			/* Copy over the payload buffer to userspace */
-			if (copy_to_user((void __user *)info.info.payload_buffer,
-					 (void *)event->event_info.payload_buffer,
-					 event->event_info.payload_size)) {
-				dev_err(lwis_dev->dev, "Failed to copy %zu bytes to user\n",
-					event->event_info.payload_size);
-				mutex_unlock(&lwis_client->lock);
-				return -EFAULT;
-			}
-		}
-	}
-	/* If we didn't -EAGAIN up above, we can pop and discard the front of
-	 * the event queue because we're done dealing with it. If we got the
-	 * -EAGAIN case, we didn't actually dequeue this event and userspace
-	 * should try again with a bigger payload_buffer.
+	/*
+	 * Atomically dequeue one event under event_lock without holding
+	 * lwis_client->lock across copy_to_user().
 	 */
-	if (!err) {
-		if (is_error_event)
-			ret = lwis_client_error_event_pop_front(lwis_client, NULL);
-		else
-			ret = lwis_client_event_pop_front(lwis_client, NULL);
-
-		if (ret) {
+	ret = lwis_client_event_dequeue_one(lwis_client, info.info.payload_buffer_size, &event,
+					    &needed_size);
+	if (ret == -EAGAIN) {
+		info.info.payload_size = needed_size;
+		info.header.ret_code = -EAGAIN;
+		ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)&info, sizeof(info));
+		lwis_perf_record_lat(LWIS_PERF_LAT_EVT_DEQ, lwis_perf_now() - perf_start);
+		return ret;
+	} else if (ret) {
+		if (ret != -ENOENT)
 			dev_err(lwis_dev->dev, "Error dequeueing event: %d\n", ret);
-			mutex_unlock(&lwis_client->lock);
-			header->ret_code = ret;
-			return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+		header->ret_code = ret;
+		ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+		lwis_perf_record_lat(LWIS_PERF_LAT_EVT_DEQ, lwis_perf_now() - perf_start);
+		return ret;
+	}
+
+	info.info.event_id = event->event_info.event_id;
+	info.info.event_counter = event->event_info.event_counter;
+	info.info.timestamp_ns = event->event_info.timestamp_ns;
+	info.info.payload_size = event->event_info.payload_size;
+
+	if (event->event_info.payload_size > 0 && info.info.payload_buffer) {
+		if (copy_to_user((void __user *)info.info.payload_buffer,
+				 (void *)event->event_info.payload_buffer,
+				 event->event_info.payload_size)) {
+			dev_err(lwis_dev->dev, "Failed to copy %zu bytes to user\n",
+				event->event_info.payload_size);
+			lwis_event_entry_free(event);
+			return -EFAULT;
 		}
 	}
-	mutex_unlock(&lwis_client->lock);
-	/* Now let's copy the actual info struct back to user */
-	info.header.ret_code = err;
+
+	lwis_event_entry_free(event);
+	info.header.ret_code = 0;
 	ret = copy_pkt_to_user(lwis_dev, u_msg, (void *)&info, sizeof(info));
 	lwis_perf_record_lat(LWIS_PERF_LAT_EVT_DEQ, lwis_perf_now() - perf_start);
 	return ret;
@@ -1408,7 +1407,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
 	struct lwis_transaction *k_transaction = NULL;
 	struct lwis_cmd_pkt *resp_header = NULL;
 	struct lwis_device *lwis_dev = client->lwis_dev;
-	u8 cmd_stack[256] __aligned(8);
+	u8 cmd_stack[sizeof(struct lwis_cmd_transaction_info)] __aligned(8);
 	void *cmd;
 	u64 perf_start = lwis_perf_now();
 	int ret = 0;
@@ -1806,7 +1805,7 @@ static int cmd_dpm_qos_update(struct lwis_device *lwis_dev, struct lwis_cmd_pkt 
 	}
 
 	for (i = 0; i < k_msg.reqs.num_settings; i++) {
-		struct lwis_qos_setting_v3 k_qos_setting_v3;
+		struct lwis_qos_setting_v3 k_qos_setting_v3 = {};
 
 		memcpy(&k_qos_setting_v3, &k_qos_settings[i], sizeof(struct lwis_qos_setting));
 		k_qos_setting_v3.bts_block_name[0] = '\0';
@@ -1864,7 +1863,7 @@ static int cmd_dpm_qos_update_v2(struct lwis_device *lwis_dev, struct lwis_cmd_p
 	}
 
 	for (i = 0; i < k_msg.reqs.num_settings; i++) {
-		struct lwis_qos_setting_v3 k_qos_setting_v3;
+		struct lwis_qos_setting_v3 k_qos_setting_v3 = {};
 
 		memcpy(&k_qos_setting_v3, &k_qos_settings[i], sizeof(struct lwis_qos_setting_v2));
 		k_qos_setting_v3.bts_block_name[LWIS_MAX_NAME_STRING_LEN - 1] = '\0';
@@ -2208,12 +2207,7 @@ static int ioctl_handle_cmd_pkt(struct lwis_client *lwis_client,
 			return -EFAULT;
 		}
 
-		u64 lock_start = lwis_perf_now();
-
-		mutex_lock(&lwis_dev->interclient_lock);
-		device_disabled = (lwis_dev->enabled == 0);
-		mutex_unlock(&lwis_dev->interclient_lock);
-		lwis_perf_record_lat(LWIS_PERF_LAT_IOCTL_LOCK, lwis_perf_now() - lock_start);
+		device_disabled = (READ_ONCE(lwis_dev->enabled) == 0);
 		if (lwis_dev->type != DEVICE_TYPE_TOP && device_disabled &&
 		    (header.cmd_id == LWIS_CMD_ID_DMA_BUFFER_ALLOC ||
 		     header.cmd_id == LWIS_CMD_ID_REG_IO ||
