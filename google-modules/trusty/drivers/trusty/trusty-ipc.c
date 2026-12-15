@@ -453,11 +453,12 @@ static struct tipc_msg_buf *vds_get_txbuf(struct tipc_virtio_dev *vds,
 }
 
 static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
-			   struct tipc_msg_buf *mb)
+			   struct tipc_msg_buf *mb, bool *kick)
 {
 	int err;
 	struct scatterlist sg;
 
+	*kick = false;
 	trusty_perf_cnt_inc(TRUSTY_CNT_VDS_LOCK);
 	mutex_lock(&vds->lock);
 	if (vds->state == VDS_ONLINE) {
@@ -466,7 +467,7 @@ static int vds_queue_txbuf(struct tipc_virtio_dev *vds,
 		sg_dma_len(&sg) = mb->wpos;
 		err = virtqueue_add_outbuf_premapped(vds->txvq, &sg, 1, mb, GFP_KERNEL);
 		if (!err && virtqueue_kick_prepare(vds->txvq))
-			virtqueue_notify(vds->txvq);
+			*kick = true;
 	} else {
 		err = -ENODEV;
 	}
@@ -846,13 +847,14 @@ EXPORT_SYMBOL(tipc_chan_put_txbuf);
 int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 {
 	int err;
+	bool kick = false;
 	u64 perf_ts = trusty_perf_ts();
 
 	mutex_lock(&chan->lock);
 	switch (chan->state) {
 	case TIPC_CONNECTED:
 		fill_msg_hdr(mb, chan->local, chan->remote);
-		err = vds_queue_txbuf(chan->vds, mb);
+		err = vds_queue_txbuf(chan->vds, mb, &kick);
 		if (err) {
 			/* this should never happen */
 			dev_err(chan->vds->trusty_dev,
@@ -874,6 +876,8 @@ int tipc_chan_queue_msg(struct tipc_chan *chan, struct tipc_msg_buf *mb)
 			__func__, chan->state);
 	}
 	mutex_unlock(&chan->lock);
+	if (kick)
+		virtqueue_notify(chan->vds->txvq);
 	trusty_perf_lat_add(TRUSTY_LAT_TX_QUEUE, perf_ts);
 	return err;
 }
@@ -883,6 +887,7 @@ EXPORT_SYMBOL(tipc_chan_queue_msg);
 int tipc_chan_connect(struct tipc_chan *chan, const char *name)
 {
 	int err;
+	bool kick = false;
 	struct tipc_ctrl_msg *msg;
 	struct tipc_conn_req_body *body;
 	struct tipc_msg_buf *txbuf;
@@ -910,7 +915,7 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
 		strscpy(chan->srv_name, body->name, sizeof(chan->srv_name));
 
 		fill_msg_hdr(txbuf, chan->local, TIPC_CTRL_ADDR);
-		err = vds_queue_txbuf(chan->vds, txbuf);
+		err = vds_queue_txbuf(chan->vds, txbuf, &kick);
 		if (err) {
 			/* this should never happen */
 			dev_err(chan->vds->trusty_dev,
@@ -944,6 +949,8 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
 		break;
 	}
 	mutex_unlock(&chan->lock);
+	if (kick)
+		virtqueue_notify(chan->vds->txvq);
 
 	if (txbuf)
 		tipc_chan_put_txbuf(chan, txbuf); /* discard it */
@@ -955,6 +962,7 @@ EXPORT_SYMBOL(tipc_chan_connect);
 int tipc_chan_shutdown(struct tipc_chan *chan)
 {
 	int err;
+	bool kick = false;
 	struct tipc_ctrl_msg *msg;
 	struct tipc_disc_req_body *body;
 	struct tipc_msg_buf *txbuf = NULL;
@@ -975,7 +983,7 @@ int tipc_chan_shutdown(struct tipc_chan *chan)
 		body->target = chan->remote;
 
 		fill_msg_hdr(txbuf, chan->local, TIPC_CTRL_ADDR);
-		err = vds_queue_txbuf(chan->vds, txbuf);
+		err = vds_queue_txbuf(chan->vds, txbuf, &kick);
 		if (err) {
 			/* this should never happen */
 			dev_err(chan->vds->trusty_dev,
@@ -987,6 +995,8 @@ int tipc_chan_shutdown(struct tipc_chan *chan)
 	}
 	chan->state = TIPC_STALE;
 	mutex_unlock(&chan->lock);
+	if (kick)
+		virtqueue_notify(chan->vds->txvq);
 
 	if (err) {
 		/* release buffer */
