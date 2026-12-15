@@ -39,6 +39,7 @@ struct trusty_ctx {
 	struct scatterlist	shared_sg;
 	trusty_shared_mem_id_t	shared_id;
 	size_t			shared_sz;
+	size_t			descr_sz;
 	struct work_struct	check_vqs;
 	struct work_struct	kick_vqs;
 	struct notifier_block	call_notifier;
@@ -728,6 +729,7 @@ static int trusty_virtio_add_devices(struct trusty_ctx *tctx)
 	tctx->shared_va = descr_va;
 	tctx->shared_id = descr_id;
 	tctx->shared_sz = descr_buf_sz;
+	tctx->descr_sz = descr_sz;
 
 	mutex_unlock(&tctx->mlock);
 
@@ -744,7 +746,6 @@ err_parse_descr:
 	_remove_devices_locked(tctx);
 	mutex_unlock(&tctx->mlock);
 	cancel_work_sync(&tctx->kick_vqs);
-	trusty_virtio_stop(tctx, descr_id, descr_sz);
 err_load_descr:
 	ret_tmp = trusty_reclaim_memory(tctx->dev->parent, descr_id,
 					&tctx->shared_sg, 1);
@@ -839,7 +840,7 @@ static void trusty_virtio_remove(struct platform_device *pdev)
 	destroy_workqueue(tctx->check_wq);
 
 	/* notify remote that shared area goes away */
-	trusty_virtio_stop(tctx, tctx->shared_id, tctx->shared_sz);
+	trusty_virtio_stop(tctx, tctx->shared_id, tctx->descr_sz);
 
 	/* free shared area */
 	ret = trusty_reclaim_memory(tctx->dev->parent, tctx->shared_id,
