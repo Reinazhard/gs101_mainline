@@ -11,6 +11,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/mm.h>
 #include <linux/seq_file.h>
 
 #include "mfc_core_pm.h"
@@ -56,7 +57,6 @@ static int __mfc_info_show(struct seq_file *s, void *unused)
 	struct mfc_ctx *ctx = NULL;
 	struct mfc_core_ctx *core_ctx = NULL;
 	int i, j;
-	char *codec_name = NULL;
 
 	seq_puts(s, ">>> MFC common device information\n");
 	seq_printf(s, " [DEBUG MODE] dt: %s sysfs: %s\n",
@@ -85,8 +85,10 @@ static int __mfc_info_show(struct seq_file *s, void *unused)
 			dev->pdata->support_rgb ? "supported" : "not supported");
 	seq_printf(s, " [LOWMEM] is_low_mem: %d\n", IS_LOW_MEM);
 
+	if (mutex_lock_interruptible(&dev->mfc_mutex))
+		return -ERESTARTSYS;
 
-	for (j = 0; j < dev->num_core; j++) {
+	for (j = 0; j < min_t(int, dev->num_core, MFC_NUM_CORE); j++) {
 		core = dev->core[j];
 		if (!core) {
 			mfc_dev_debug(2, "There is no core[%d]\n", j);
@@ -129,16 +131,14 @@ static int __mfc_info_show(struct seq_file *s, void *unused)
 	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
 		ctx = dev->ctx[i];
 		if (ctx) {
-			if (ctx->type == MFCINST_DECODER)
-				codec_name = ctx->src_fmt->name;
-			else
-				codec_name = ctx->dst_fmt->name;
+			const char *src_name = ctx->src_fmt ? ctx->src_fmt->name : "none";
+			const char *dst_name = ctx->dst_fmt ? ctx->dst_fmt->name : "none";
 
 			seq_printf(s, "  [CTX:%d] %s %s, %s, %s, size: %dx%d@%ldfps(op: %ldfps), crop: %d %d %d %d\n",
 				ctx->num,
 				ctx->type == MFCINST_DECODER ? "DEC" : "ENC",
 				ctx->is_drm ? "Secure" : "Normal",
-				ctx->src_fmt->name, ctx->dst_fmt->name,
+				src_name, dst_name,
 				ctx->img_width, ctx->img_height,
 				ctx->last_framerate / 1000,
 				ctx->operating_framerate,
@@ -154,6 +154,7 @@ static int __mfc_info_show(struct seq_file *s, void *unused)
 				mfc_get_queue_count(&ctx->buf_queue_lock, &ctx->ref_buf_queue));
 		}
 	}
+	mutex_unlock(&dev->mfc_mutex);
 
 	return 0;
 }
@@ -240,38 +241,56 @@ static ssize_t __mfc_reg_info_write(struct file *file, const char __user *user_b
 	unsigned int index = 0;
 	char temp_char;
 
+	if (mutex_lock_interruptible(&dev->mfc_mutex))
+		return -ERESTARTSYS;
+
 	if (!dev->reg_buf) {
-		dev->reg_buf = kzalloc(SZ_1M, GFP_KERNEL);
+		dev->reg_buf = kvzalloc(SZ_1M, GFP_KERNEL);
+		if (!dev->reg_buf) {
+			mutex_unlock(&dev->mfc_mutex);
+			return -ENOMEM;
+		}
 		mfc_dev_info("[REGTEST] alloc reg_buf\n");
 	}
 
 	if (!dev->reg_val) {
-		dev->reg_val = kzalloc(SZ_1M, GFP_KERNEL);
+		dev->reg_val = kvzalloc(SZ_1M, GFP_KERNEL);
+		if (!dev->reg_val) {
+			mutex_unlock(&dev->mfc_mutex);
+			return -ENOMEM;
+		}
 		mfc_dev_info("[REGTEST] alloc reg_val\n");
 	}
 
 	len = simple_write_to_buffer(dev->reg_buf, SZ_1M - 1,
 					ppos, user_buf, count);
-	if (len <= 0)
+	if (len <= 0) {
+		mutex_unlock(&dev->mfc_mutex);
 		return len;
+	}
 
-	mfc_dev_info("[REGTEST] len: %d, ppos: %llu\n", len, *ppos);
+	mfc_dev_info("[REGTEST] len: %zd, ppos: %llu\n", len, *ppos);
 
+	if (*ppos >= SZ_1M)
+		*ppos = SZ_1M - 1;
 	dev->reg_buf[*ppos] = '\0';
 
 	dev->reg_cnt = 0;
-	while (index + 7 < *ppos) {
+	while (index + 7 < *ppos && dev->reg_cnt < SZ_1M / sizeof(u32)) {
 		temp_char = dev->reg_buf[index];
 		if ((temp_char >= '0' && temp_char <= '9') ||
 				(temp_char >= 'A' && temp_char <= 'F') ||
 				(temp_char >= 'a' && temp_char <= 'f')) {
-			sscanf(&dev->reg_buf[index], "%08x", &dev->reg_val[dev->reg_cnt]);
+			if (sscanf(&dev->reg_buf[index], "%08x",
+				   &dev->reg_val[dev->reg_cnt]) == 1)
+				dev->reg_cnt++;
 			index += 8;
-			dev->reg_cnt++;
 		} else {
 			index++;
 		}
 	}
+
+	mutex_unlock(&dev->mfc_mutex);
 
 	return len;
 }
@@ -332,6 +351,9 @@ static int __mfc_meminfo_show(struct seq_file *s, void *unused)
 	seq_puts(s, ">> MFC memory information\n");
 	seq_puts(s, "-----------------------------------------\n");
 
+	if (mutex_lock_interruptible(&dev->mfc_mutex))
+		return -ERESTARTSYS;
+
 	num = mfc_meminfo_get_dev(dev);
 	seq_printf(s, "\n>> [DEV] memory size: %zu kB\n",
 			(dev->meminfo[MFC_MEMINFO_DEV_ALL].total / 1024));
@@ -343,15 +365,17 @@ static int __mfc_meminfo_show(struct seq_file *s, void *unused)
 	for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
 		ctx = dev->ctx[i];
 		if (ctx) {
+			const char *src_name = ctx->src_fmt ? ctx->src_fmt->name : "none";
+			const char *dst_name = ctx->dst_fmt ? ctx->dst_fmt->name : "none";
+
 			if (ctx->type == MFCINST_DECODER) {
-				codec_name = ctx->src_fmt->name;
-				fmt_name = ctx->dst_fmt->name;
+				codec_name = (char *)src_name;
+				fmt_name = (char *)dst_name;
 			} else {
-				codec_name = ctx->dst_fmt->name;
-				fmt_name = ctx->src_fmt->name;
+				codec_name = (char *)dst_name;
+				fmt_name = (char *)src_name;
 			}
 
-//			num = mfc_meminfo_get_ctx(ctx);
 			seq_puts(s, "\n-----------------------------------------\n");
 			seq_printf(s, ">> [CTX:%d] %s memory size: %zu kB (MAX: %zu kB)\n",
 				ctx->num,
@@ -373,9 +397,9 @@ static int __mfc_meminfo_show(struct seq_file *s, void *unused)
 
 			total += ctx->meminfo_size[MFC_MEMINFO_CTX_ALL];
 			total_max += ctx->meminfo_size[MFC_MEMINFO_CTX_MAX];
-			__mfc_meminfo_show_all(s, ctx->meminfo, num);
 		}
 	}
+	mutex_unlock(&dev->mfc_mutex);
 	seq_puts(s, "\n=========================================\n");
 	seq_printf(s, "MFC MEMORY SIZE: %zu kB (MAX: %zu kB)\n",
 			total / 1024, total_max / 1024);
@@ -477,8 +501,9 @@ void mfc_init_debugfs(struct mfc_dev *dev)
 	struct mfc_debugfs *debugfs = &dev->debugfs;
 
 	debugfs->root = debugfs_create_dir("mfc", NULL);
-	if (!debugfs->root) {
+	if (IS_ERR_OR_NULL(debugfs->root)) {
 		mfc_dev_err("debugfs: failed to create root directory\n");
+		debugfs->root = NULL;
 		return;
 	}
 
@@ -556,6 +581,15 @@ void mfc_deinit_debugfs(struct mfc_dev *dev)
 {
 	struct mfc_debugfs *debugfs = &dev->debugfs;
 
-	if (debugfs->root)
+	if (debugfs->root) {
 		debugfs_remove_recursive(debugfs->root);
+		debugfs->root = NULL;
+	}
+
+#ifdef CONFIG_MFC_REG_TEST
+	kvfree(dev->reg_buf);
+	dev->reg_buf = NULL;
+	kvfree(dev->reg_val);
+	dev->reg_val = NULL;
+#endif
 }
