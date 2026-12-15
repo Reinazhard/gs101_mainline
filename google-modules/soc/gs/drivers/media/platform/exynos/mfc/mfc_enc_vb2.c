@@ -151,7 +151,7 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 	unsigned int index = vb->index;
 	struct mfc_buf *buf = vb_to_mfc_buf(vb);
 	struct dma_buf *bufcon_dmabuf[MFC_MAX_PLANES];
-	int i, mem_get_count = 0;
+	int i;
 	size_t buf_size;
 
 	mfc_debug_enter();
@@ -204,11 +204,11 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 				goto err_mem_put;
 			}
 
-			mem_get_count++;
 			buf->num_bufs_in_batch = mfc_bufcon_get_buf_count(bufcon_dmabuf[i]);
 			mfc_debug(3, "[BUFCON] num bufs in batch: %d\n", buf->num_bufs_in_batch);
 			if (buf->num_bufs_in_batch == 0) {
 				mfc_ctx_err("[BUFCON] bufs count couldn't be zero\n");
+				dma_buf_put(bufcon_dmabuf[i]);
 				goto err_mem_put;
 			}
 
@@ -223,6 +223,7 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 			if (buf->num_bufs_in_batch > 0) {
 				if (mfc_bufcon_get_daddr(ctx, buf, bufcon_dmabuf[i], i)) {
 					mfc_ctx_err("[BUFCON] failed to get daddr[%d] in buffer container\n", i);
+					dma_buf_put(bufcon_dmabuf[i]);
 					goto err_mem_put;
 				}
 
@@ -254,8 +255,10 @@ static int mfc_enc_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 
 err_mem_put:
-	for (i = 0; i < mem_get_count; i++)
-		dma_buf_put(bufcon_dmabuf[i]);
+	if (buf->num_bufs_in_batch > 0) {
+		while (--i >= 0)
+			mfc_bufcon_put_daddr(ctx, buf, i);
+	}
 
 	return -ENOMEM;
 }
