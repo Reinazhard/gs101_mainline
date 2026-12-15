@@ -263,7 +263,7 @@ void gpu_dvfs_event_power_on(struct kbase_device *kbdev)
 	ATRACE_BEGIN(__func__);
 	mutex_lock(&pc->dvfs.lock);
 	if (pc->dvfs.level_target != pc->dvfs.level)
-		gpu_dvfs_select_level(kbdev);
+		gpu_dvfs_set_new_level(kbdev, pc->dvfs.level_target);
 	else
 		gpu_dvfs_metrics_update(kbdev, pc->dvfs.level,
 			pc->dvfs.level_target, true);
@@ -315,6 +315,9 @@ static void gpu_dvfs_clockdown_worker(struct work_struct *data)
 
 	mutex_lock(&pc->dvfs.lock);
 
+	if (gpu_pm_get_power_state(kbdev))
+		goto out_unlock;
+
 	/* Clear any transient level locks */
 	gpu_dvfs_reset_level_lock(kbdev, GPU_DVFS_LEVEL_LOCK_COMPUTE);
 
@@ -323,6 +326,7 @@ static void gpu_dvfs_clockdown_worker(struct work_struct *data)
 	gpu_dvfs_qos_reset(kbdev);
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
 
+out_unlock:
 	mutex_unlock(&pc->dvfs.lock);
 }
 
@@ -491,8 +495,10 @@ int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation)
 	if (!READ_ONCE(pc->dvfs.updates_enabled))
 		return 1;
 
-	proc = raw_smp_processor_id();
-	trace_clock_set_rate("gpu_util", utilisation, proc);
+	if (trace_clock_set_rate_enabled()) {
+		proc = raw_smp_processor_id();
+		trace_clock_set_rate("gpu_util", utilisation, proc);
+	}
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 
 	return 1;
@@ -524,9 +530,11 @@ int kbase_platform_dvfs_event_mcu(struct kbase_device *kbdev, u32 utilisation,
 	if (!READ_ONCE(pc->dvfs.updates_enabled))
 		return 1;
 
-	proc = raw_smp_processor_id();
-	trace_clock_set_rate("gpu_util", utilisation, proc);
-	trace_clock_set_rate("mcu_util", mcu_utilisation, proc);
+	if (trace_clock_set_rate_enabled()) {
+		proc = raw_smp_processor_id();
+		trace_clock_set_rate("gpu_util", utilisation, proc);
+		trace_clock_set_rate("mcu_util", mcu_utilisation, proc);
+	}
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 
 	return 1;
@@ -560,11 +568,13 @@ int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation,
 	if (!READ_ONCE(pc->dvfs.updates_enabled))
 		return 1;
 
-	proc = raw_smp_processor_id();
-	/* TODO (b/187175695): Report this data via a custom ftrace event instead */
-	trace_clock_set_rate("gpu_util", utilisation, proc);
-	trace_clock_set_rate("gpu_util_gl", util_gl_share, proc);
-	trace_clock_set_rate("gpu_util_cl", util_cl_share[0] + util_cl_share[1], proc);
+	if (trace_clock_set_rate_enabled()) {
+		proc = raw_smp_processor_id();
+		/* TODO (b/187175695): Report this data via a custom ftrace event instead */
+		trace_clock_set_rate("gpu_util", utilisation, proc);
+		trace_clock_set_rate("gpu_util_gl", util_gl_share, proc);
+		trace_clock_set_rate("gpu_util_cl", util_cl_share[0] + util_cl_share[1], proc);
+	}
 
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 

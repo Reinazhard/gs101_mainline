@@ -258,6 +258,7 @@ void gpu_dvfs_metrics_term(struct kbase_device *kbdev);
  */
 struct gpu_dvfs_qos_vote {
 	bool enabled;
+	int last_val;
 	struct exynos_pm_qos_request req;
 };
 
