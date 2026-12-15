@@ -367,7 +367,7 @@ static int __mfc_init_enc_ctx(struct mfc_ctx *ctx)
 
 fail_enc_init:
 	__mfc_deinit_enc_ctx(ctx);
-	return 0;
+	return ret;
 }
 
 /* Open an MFC node */
@@ -430,8 +430,10 @@ static int mfc_open(struct file *file)
 		break;
 	}
 
-	if (!vdev)
+	if (!vdev) {
+		ret = -ENODEV;
 		goto err_vdev;
+	}
 
 	v4l2_fh_init(&ctx->fh, vdev);
 	v4l2_fh_add(&ctx->fh, file);
@@ -546,10 +548,16 @@ err_drm_start:
 	call_cop(ctx, cleanup_ctx_ctrls, ctx);
 
 err_ctx_ctrls:
-	if ((dev->num_inst == 1) && dev->regression_val)
+	if (dev->num_inst == 1) {
 		vfree(dev->regression_val);
+		dev->regression_val = NULL;
+	}
 
 err_ctx_init:
+	if (ctx->type == MFCINST_DECODER && ctx->dec_priv)
+		__mfc_deinit_dec_ctx(ctx);
+	else if (ctx->type == MFCINST_ENCODER && ctx->enc_priv)
+		__mfc_deinit_enc_ctx(ctx);
 	dev->ctx[ctx->num] = 0;
 
 err_ctx_num:
@@ -597,7 +605,8 @@ static int mfc_release(struct file *file)
 	v4l2_fh_exit(&ctx->fh);
 
 	maincore = mfc_get_main_core_wait(dev, ctx);
-	atomic_inc(&maincore->during_release);
+	if (maincore)
+		atomic_inc(&maincore->during_release);
 	subcore = mfc_get_sub_core(dev, ctx);
 	if (subcore)
 		atomic_inc(&subcore->during_release);
@@ -636,8 +645,10 @@ static int mfc_release(struct file *file)
 	if (ctx->type == MFCINST_ENCODER)
 		mfc_meminfo_cleanup_outbuf_q(ctx);
 
-	if ((dev->num_inst == 0) && dev->regression_val)
+	if (dev->num_inst == 0) {
 		vfree(dev->regression_val);
+		dev->regression_val = NULL;
+	}
 
 	if (ctx->type == MFCINST_DECODER)
 		__mfc_deinit_dec_ctx(ctx);
@@ -672,7 +683,8 @@ static int mfc_release(struct file *file)
 	queue_work(dev->butler_wq, &dev->butler_work);
 
 end_release:
-	atomic_dec(&maincore->during_release);
+	if (maincore)
+		atomic_dec(&maincore->during_release);
 	if (subcore)
 		atomic_dec(&subcore->during_release);
 	mutex_unlock(&dev->mfc_migrate_mutex);
@@ -1072,11 +1084,19 @@ static int mfc_probe(struct platform_device *pdev)
 
 	/* empty device for CPU cache flush with dma_sync_* API */
 	dev->cache_op_dev = devm_kzalloc(&pdev->dev, sizeof(struct device), GFP_KERNEL);
+	if (!dev->cache_op_dev) {
+		ret = -ENOMEM;
+		goto err_res_mem;
+	}
 	device_initialize(dev->cache_op_dev);
 	dma_coerce_mask_and_coherent(dev->cache_op_dev, DMA_BIT_MASK(36));
 
 	dev->device = &pdev->dev;
 	dev->variant = __mfc_get_drv_data(pdev);
+	if (!dev->variant) {
+		ret = -ENODEV;
+		goto err_res_mem;
+	}
 	platform_set_drvdata(pdev, dev);
 	mfc_dev_init_memlog(pdev);
 
@@ -1180,14 +1200,27 @@ static int mfc_probe(struct platform_device *pdev)
 	g_mfc_dev = dev;
 
 	mfc_init_debugfs(dev);
-	platform_driver_register(&mfc_core_driver);
-	of_platform_populate(np, NULL, NULL, device);
+	ret = platform_driver_register(&mfc_core_driver);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to register mfc_core_driver (%d)\n", ret);
+		goto err_core_drv;
+	}
+	ret = of_platform_populate(np, NULL, NULL, device);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to populate core devices (%d)\n", ret);
+		platform_driver_unregister(&mfc_core_driver);
+		goto err_core_drv;
+	}
 
 	dev_info(&pdev->dev, "%s is completed\n", __func__);
 
 	return 0;
 
 /* Deinit MFC if probe had failed */
+err_core_drv:
+	mfc_deinit_debugfs(dev);
+	g_mfc_dev = NULL;
+	destroy_workqueue(dev->butler_wq);
 err_butler_wq:
 	destroy_workqueue(dev->migration_wq);
 err_migration_work:
@@ -1220,11 +1253,14 @@ static void mfc_remove(struct platform_device *pdev)
 
 	dev_dbg(&pdev->dev, "%s++\n", __func__);
 	v4l2_info(&dev->v4l2_dev, "Removing %s\n", pdev->name);
+	of_platform_depopulate(&pdev->dev);
+	platform_driver_unregister(&mfc_core_driver);
 	flush_workqueue(dev->butler_wq);
 	destroy_workqueue(dev->butler_wq);
 	flush_workqueue(dev->migration_wq);
 	destroy_workqueue(dev->migration_wq);
 	mfc_deinit_debugfs(dev);
+	g_mfc_dev = NULL;
 	video_unregister_device(dev->vfd_enc);
 	video_unregister_device(dev->vfd_dec);
 	video_unregister_device(dev->vfd_dec_drm);
