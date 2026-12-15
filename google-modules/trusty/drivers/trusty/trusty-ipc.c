@@ -1088,7 +1088,8 @@ static struct tipc_msg_buf *dn_handle_msg(void *data,
 static void dn_connected(struct tipc_dn_chan *dn)
 {
 	mutex_lock(&dn->lock);
-	dn->state = TIPC_CONNECTED;
+	if (dn->state != TIPC_STALE)
+		dn->state = TIPC_CONNECTED;
 
 	/* complete all pending  */
 	complete_all(&dn->reply_comp);
@@ -1099,7 +1100,8 @@ static void dn_connected(struct tipc_dn_chan *dn)
 static void dn_disconnected(struct tipc_dn_chan *dn)
 {
 	mutex_lock(&dn->lock);
-	dn->state = TIPC_DISCONNECTED;
+	if (dn->state != TIPC_STALE)
+		dn->state = TIPC_DISCONNECTED;
 
 	/* complete all pending  */
 	complete_all(&dn->reply_comp);
@@ -1768,11 +1770,15 @@ static __poll_t tipc_poll(struct file *filp, poll_table *wait)
 static int tipc_release(struct inode *inode, struct file *filp)
 {
 	struct tipc_dn_chan *dn = filp->private_data;
+	LIST_HEAD(rx_list);
 
 	dn_shutdown(dn);
 
-	/* free all pending buffers */
-	vds_free_msg_buf_list(dn->chan->vds, &dn->rx_msg_queue);
+	/* detach all pending buffers under dn->lock */
+	mutex_lock(&dn->lock);
+	list_splice_init(&dn->rx_msg_queue, &rx_list);
+	mutex_unlock(&dn->lock);
+	vds_free_msg_buf_list(dn->chan->vds, &rx_list);
 
 	/* shutdown channel  */
 	tipc_chan_shutdown(dn->chan);
