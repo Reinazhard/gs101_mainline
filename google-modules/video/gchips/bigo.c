@@ -362,20 +362,20 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
 
 inline void bigo_config_frmrate(struct bigo_inst *inst, __u32 frmrate)
 {
-	mutex_lock(&inst->lock);
+	mutex_lock(&inst->core->lock);
 	inst->fps = frmrate;
-	mutex_unlock(&inst->lock);
 	bigo_mark_qos_dirty(inst->core);
+	mutex_unlock(&inst->core->lock);
 }
 
 inline void bigo_config_frmsize(struct bigo_inst *inst,
 				struct bigo_ioc_frmsize *frmsize)
 {
-	mutex_lock(&inst->lock);
+	mutex_lock(&inst->core->lock);
 	inst->height = frmsize->height;
 	inst->width = frmsize->width;
-	mutex_unlock(&inst->lock);
 	bigo_mark_qos_dirty(inst->core);
+	mutex_unlock(&inst->core->lock);
 }
 
 inline void bigo_config_secure(struct bigo_inst *inst, __u32 is_secure)
@@ -396,9 +396,10 @@ inline void bigo_config_priority(struct bigo_inst *inst, __s32 priority)
 
 inline void bigo_config_afbc(struct bigo_inst *inst)
 {
-	mutex_lock(&inst->lock);
+	mutex_lock(&inst->core->lock);
 	inst->afbc = true;
-	mutex_unlock(&inst->lock);
+	bigo_mark_qos_dirty(inst->core);
+	mutex_unlock(&inst->core->lock);
 }
 
 static int copy_regs_from_user(struct bigo_core *core,
@@ -511,18 +512,23 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
 			goto process_out;
 		}
 
-		hbd = (((u32*)job->regs)[3]) & BIGO_HBD_BIT;
-		bpp = hbd ? 2:1;
-		if (bpp != inst->bpp) {
-			inst->bpp = bpp;
-			bigo_mark_qos_dirty(core);
-		}
+		hbd = (((u32 *)job->regs)[3]) & BIGO_HBD_BIT;
+		bpp = hbd ? 2 : 1;
+		{
+			bool dec_usage = true;
 
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
-		inst->is_decoder_usage = !!(((uint8_t*)job->regs)[BIGO_REG_STAT] & BIGO_STAT_MODE);
-#else
-		inst->is_decoder_usage = true;
+			dec_usage = !!(((uint8_t *)job->regs)[BIGO_REG_STAT] & BIGO_STAT_MODE);
 #endif
+			if (bpp != READ_ONCE(inst->bpp) ||
+			    dec_usage != READ_ONCE(inst->is_decoder_usage)) {
+				mutex_lock(&core->lock);
+				inst->bpp = bpp;
+				inst->is_decoder_usage = dec_usage;
+				bigo_mark_qos_dirty(core);
+				mutex_unlock(&core->lock);
+			}
+		}
 		/* The worker reports completion by sequence number, so a
 		 * completion left behind by an earlier job cannot satisfy this
 		 * request's wait.
@@ -800,7 +806,6 @@ static int bigo_worker_thread(void *data)
 			 */
 			mark_instances_idle(core);
 			bigo_clocks_off(core);
-			bigo_mark_qos_dirty(core);
 			pr_info("bigocean entered idle state\n");
 			wait_event(core->worker,
 				dequeue_prioq(core, &job, &should_stop));
@@ -816,9 +821,13 @@ static int bigo_worker_thread(void *data)
 		inst = container_of(job, struct bigo_inst, job);
 		bool is_secure = READ_ONCE(inst->is_secure);
 
-		if (inst->idle) {
-			inst->idle = false;
-			bigo_mark_qos_dirty(core);
+		if (READ_ONCE(inst->idle)) {
+			mutex_lock(&core->lock);
+			if (inst->idle) {
+				inst->idle = false;
+				bigo_mark_qos_dirty(core);
+			}
+			mutex_unlock(&core->lock);
 		}
 
 		bigo_update_qos(core);
@@ -926,11 +935,6 @@ static int bigo_probe(struct platform_device *pdev)
 
 	/* TODO(vinaykalia@): Move pm_runtime_enable call somewhere else? */
 	pm_runtime_enable(&pdev->dev);
-	rc = bigo_pm_init(core);
-	if (rc) {
-		pr_err("Failed to initialize power management\n");
-		goto err_io;
-	}
 
 	rc = bigo_pt_client_register(pdev->dev.of_node, core);
 	if (rc == -EPROBE_DEFER) {
@@ -1007,6 +1011,7 @@ static void bigo_remove(struct platform_device *pdev)
 	bigo_uninit_debugfs(core);
 	platform_device_unregister(&bigo_sscd_dev);
 	bigo_pt_client_unregister(core);
+	bigo_pm_exit(core);
 	pm_runtime_disable(&pdev->dev);
 	bigo_of_dt_release(core);
 	platform_set_drvdata(pdev, NULL);

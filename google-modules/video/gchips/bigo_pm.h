@@ -14,7 +14,7 @@
 
 #include "bigo_priv.h"
 
-int bigo_pm_init(struct bigo_core *core);
+void bigo_pm_exit(struct bigo_core *core);
 
 #if IS_ENABLED(CONFIG_PM)
 int bigo_runtime_suspend(struct device *dev);
@@ -22,6 +22,10 @@ int bigo_runtime_resume(struct device *dev);
 #endif
 void bigo_update_qos(struct bigo_core *core);
 void bigo_clocks_off(struct bigo_core *core);
-void bigo_mark_qos_dirty(struct bigo_core *core);
+
+static inline void bigo_mark_qos_dirty(struct bigo_core *core)
+{
+	atomic_set(&core->qos_dirty, 1);
+}
 
 #endif //_BIGO_PM_H_
