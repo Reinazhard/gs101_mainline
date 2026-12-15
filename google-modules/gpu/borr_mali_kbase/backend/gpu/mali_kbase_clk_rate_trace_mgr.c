@@ -144,6 +144,7 @@ static int gpu_clk_data_init(struct kbase_device *kbdev, void *gpu_clk_handle, u
 	if (ret) {
 		dev_err(kbdev->dev, "Failed to register notifier for clock enumerated at index %u",
 			index);
+		clk_rtm->clks[index] = NULL;
 		kfree(clk_data);
 	}
 
@@ -195,10 +196,12 @@ int kbase_clk_rate_trace_manager_init(struct kbase_device *kbdev)
 
 error:
 	while (i--) {
-		clk_rtm->clk_rate_trace_ops->gpu_clk_notifier_unregister(
-			kbdev, clk_rtm->clks[i]->gpu_clk_handle,
-			&clk_rtm->clks[i]->clk_rate_change_nb);
+		if (callbacks->gpu_clk_notifier_unregister)
+			callbacks->gpu_clk_notifier_unregister(
+				kbdev, clk_rtm->clks[i]->gpu_clk_handle,
+				&clk_rtm->clks[i]->clk_rate_change_nb);
 		kfree(clk_rtm->clks[i]);
+		clk_rtm->clks[i] = NULL;
 	}
 
 	return ret;
@@ -291,13 +294,16 @@ void kbase_clk_rate_trace_manager_notify_all(struct kbase_clk_rate_trace_manager
 
 	lockdep_assert_held(&clk_rtm->lock);
 
+	if (!trace_gpu_frequency_enabled() && list_empty(&clk_rtm->listeners))
+		return;
+
 	kbdev = container_of(clk_rtm, struct kbase_device, pm.clk_rtm);
 
 	dev_dbg(kbdev->dev, "%s - GPU clock %u rate changed to %lu, pid: %d", __func__, clk_index,
 		new_rate, current->pid);
 
 	/* Raise standard `power/gpu_frequency` ftrace event */
-	{
+	if (trace_gpu_frequency_enabled()) {
 		unsigned long new_rate_khz = new_rate;
 
 #if BITS_PER_LONG == 64
