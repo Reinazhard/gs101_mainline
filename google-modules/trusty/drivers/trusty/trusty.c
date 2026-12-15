@@ -1089,10 +1089,9 @@ static void nop_work_func(struct trusty_work *tw)
 
 		do_nop = dequeue_nop(s, args);
 
-		/* adjust priority in case Trusty has requested a change */
-		trusty_adjust_nice_nopreempt(s, do_nop);
-
 		if (ret == SM_ERR_NOP_INTERRUPTED) {
+			/* adjust priority in case Trusty has requested a change */
+			trusty_adjust_nice_nopreempt(s, do_nop);
 			do_nop = true;
 		} else if (ret != SM_ERR_NOP_DONE) {
 			dev_err(s->dev, "%s: SMC_SC_NOP %x failed %d",
@@ -1104,6 +1103,10 @@ static void nop_work_func(struct trusty_work *tw)
 				 */
 				do_nop = true;
 			}
+			if (do_nop)
+				trusty_adjust_nice_nopreempt(s, do_nop);
+		} else if (do_nop) {
+			trusty_adjust_nice_nopreempt(s, do_nop);
 		}
 	}
 	dev_dbg(s->dev, "%s: done\n", __func__);
