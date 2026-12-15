@@ -227,15 +227,22 @@ static int current_power_get(void *data, u64 *val)
 {
 	struct kbase_device *kbdev = data;
 	struct devfreq *df = kbdev->devfreq;
-	u32 power;
+	u32 power = 0;
+	int err;
+
+	if (!df)
+		return -ENODEV;
 
 	kbase_pm_context_active(kbdev);
 	/* The current model assumes that there's no more than one voltage
 	 * regulator currently available in the system.
 	 */
-	kbase_get_real_power(df, &power, kbdev->current_nominal_freq,
-			     (kbdev->current_voltages[0] / 1000));
+	err = kbase_get_real_power(df, &power, kbdev->current_nominal_freq,
+				   (kbdev->current_voltages[0] / 1000));
 	kbase_pm_context_idle(kbdev);
+
+	if (err)
+		return err;
 
 	*val = power;
 
