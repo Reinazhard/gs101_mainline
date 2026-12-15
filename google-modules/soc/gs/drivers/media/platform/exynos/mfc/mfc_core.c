@@ -473,6 +473,7 @@ static const struct mfc_core_ops mfc_core_ops = {
 	.instance_init = mfc_core_instance_init,
 	.instance_deinit = mfc_core_instance_deinit,
 	.instance_open = mfc_core_instance_open,
+	.instance_cache_flush = mfc_core_instance_cache_flush,
 	.instance_move_to = mfc_core_instance_move_to,
 	.instance_move_from = mfc_core_instance_move_from,
 	.instance_csd_parsing = mfc_core_instance_csd_parsing,

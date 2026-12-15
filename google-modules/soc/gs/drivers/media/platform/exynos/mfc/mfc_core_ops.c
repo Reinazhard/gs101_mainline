@@ -278,8 +278,7 @@ static int __mfc_core_deinit(struct mfc_core *core, struct mfc_ctx *ctx)
 	if (core->num_inst == 0) {
 		mfc_core_run_deinit_hw(core);
 
-		if (perf_boost_mode)
-			mfc_core_perf_boost_disable(core);
+		mfc_core_perf_boost_disable(core);
 
 		timer_delete(&core->meerkat_timer);
 		timer_delete_sync(&core->mfc_idle_timer);
@@ -469,10 +468,9 @@ err_fw_prot:
 	mfc_core_change_fw_state(core, ctx->is_drm, MFC_FW_LOADED, 0);
 
 err_fw_load:
-	if (dbg_enable)
-		mfc_release_dbg_info_buffer(core);
-
 	if (core->num_inst == 1) {
+		if (dbg_enable)
+			mfc_release_dbg_info_buffer(core);
 		mfc_debug(2, "power off\n");
 		mfc_core_pm_power_off(core);
 	}
@@ -589,7 +587,6 @@ static int __mfc_core_instance_open_dec(struct mfc_ctx *ctx,
 	ret = __mfc_force_close_inst(core, ctx);
 	if (ret) {
 		mfc_err("Failed to close already opening instance\n");
-		mfc_core_release_hwlock_ctx(core_ctx);
 		mfc_core_cleanup_work_bit_and_try_run(core_ctx);
 		return -EIO;
 	}
@@ -598,7 +595,6 @@ static int __mfc_core_instance_open_dec(struct mfc_ctx *ctx,
 	if (ret) {
 		mfc_err("Failed to allocate dec instance[%d] buffers\n",
 				ctx->num);
-		mfc_core_release_hwlock_ctx(core_ctx);
 		return -ENOMEM;
 	}
 
@@ -614,21 +610,29 @@ static int __mfc_core_instance_open_dec(struct mfc_ctx *ctx,
 	if ((IS_HEVC_DEC(ctx) || IS_AV1_DEC(ctx))) {
 		if (MFC_FEATURE_SUPPORT(dev, dev->pdata->hdr10_plus_full) &&
 				dec->sh_handle_hdr.vaddr) {
-			dec->hdr10_plus_full = vmalloc(dec->sh_handle_hdr.data_size);
-			if (!dec->hdr10_plus_full)
-				mfc_ctx_err("failed to allocate hdr10 plus full information data");
+			if (!dec->hdr10_plus_full) {
+				dec->hdr10_plus_full =
+					vmalloc(dec->sh_handle_hdr.data_size);
+				if (!dec->hdr10_plus_full)
+					mfc_ctx_err("failed to allocate hdr10 plus full information data");
+			}
 		} else if (dec->sh_handle_hdr.vaddr) {
-			dec->hdr10_plus_info = vmalloc(dec->sh_handle_hdr.data_size);
-			if (!dec->hdr10_plus_info)
-				mfc_ctx_err("failed to allocate hdr10 plus information data");
+			if (!dec->hdr10_plus_info) {
+				dec->hdr10_plus_info =
+					vmalloc(dec->sh_handle_hdr.data_size);
+				if (!dec->hdr10_plus_info)
+					mfc_ctx_err("failed to allocate hdr10 plus information data");
+			}
 		}
 	}
 
 	/* sh_handle: AV1 Film Grain SEI meta */
 	if (MFC_FEATURE_SUPPORT(dev, dev->pdata->av1_film_grain) &&
 			IS_AV1_DEC(ctx)) {
-		if (dec->sh_handle_av1_film_grain.vaddr) {
-			dec->av1_film_grain_info = vmalloc(dec->sh_handle_av1_film_grain.data_size);
+		if (dec->sh_handle_av1_film_grain.vaddr &&
+		    !dec->av1_film_grain_info) {
+			dec->av1_film_grain_info =
+				vmalloc(dec->sh_handle_av1_film_grain.data_size);
 			if (!dec->av1_film_grain_info)
 				mfc_ctx_err("failed to allocate AV1 film grain information data");
 		}
@@ -646,7 +650,6 @@ static int __mfc_core_instance_open_enc(struct mfc_ctx *ctx,
 	if (ret) {
 		mfc_err("Failed to allocate enc instance[%d] buffers\n",
 				core_ctx->num);
-		mfc_core_release_hwlock_ctx(core_ctx);
 		return -ENOMEM;
 	}
 
@@ -656,7 +659,6 @@ static int __mfc_core_instance_open_enc(struct mfc_ctx *ctx,
 	if (ret) {
 		mfc_err("[ROI] Failed to allocate ROI buffers\n");
 		mfc_release_instance_context(core_ctx);
-		mfc_core_release_hwlock_ctx(core_ctx);
 		return -ENOMEM;
 	}
 
@@ -766,6 +768,20 @@ int mfc_core_instance_move_to(struct mfc_core *core, struct mfc_ctx *ctx)
 	mfc_ctx_info("to core-%d is ready to move\n", core->id);
 
 	return 0;
+}
+
+void mfc_core_instance_move_to_err(struct mfc_core *core, struct mfc_ctx *ctx)
+{
+	struct mfc_core_ctx *core_ctx = core->core_ctx[ctx->num];
+
+	if (!core_ctx)
+		return;
+
+	__mfc_core_deinit(core, ctx);
+	mfc_core_destroy_listable_wq_ctx(core_ctx);
+	mfc_delete_queue(&core_ctx->src_buf_queue);
+	core->core_ctx[ctx->num] = NULL;
+	kfree(core_ctx);
 }
 
 int mfc_core_instance_move_from(struct mfc_core *core, struct mfc_ctx *ctx)
@@ -960,6 +976,7 @@ void mfc_core_instance_csd_parsing(struct mfc_core *core, struct mfc_ctx *ctx)
 
 	while (1) {
 		buf_in_ready = 0;
+		condition = 0;
 		csd = mfc_check_buf_mb_flag(core_ctx, MFC_FLAG_CSD);
 		if (csd == 1) {
 			mfc_clean_core_ctx_int_flags(core_ctx);
@@ -1281,7 +1298,7 @@ int mfc_imgloader_blk_pwron(struct imgloader_desc *desc)
 		mfc_core_debug(2, "power on\n");
 		ret = mfc_core_pm_power_on(core);
 		if (ret) {
-			mfc_core_err("Failed %s block power on, ret=%d\n", ret);
+			mfc_core_err("Failed block power on, ret=%d\n", ret);
 			return ret;
 		}
 	}
