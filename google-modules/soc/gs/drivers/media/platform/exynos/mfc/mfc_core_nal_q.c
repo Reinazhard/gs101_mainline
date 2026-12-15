@@ -2873,9 +2873,12 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 	u64 perf_ts = mfc_perf_ts();
 	u64 lock_ts;
 
-	spin_lock_irqsave(&nal_q_in_handle->nal_q_handle->lock, flags);
-	lock_ts = mfc_perf_ts();
-
+	/*
+	 * Enqueue is serialized by hwlock and the clock is held on by
+	 * mfc_core_nal_q_clock_on(). Populate the descriptor with IRQs
+	 * enabled and take nal_q_handle->lock only to publish input_count
+	 * and synchronize the meerkat watchdog with dequeue_out_buf().
+	 */
 	input_count = mfc_core_get_nal_q_input_count();
 	input_exe_count = mfc_core_get_nal_q_input_exe_count();
 	nal_q_in_handle->in_exe_count = input_exe_count;
@@ -2895,8 +2898,6 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 
 	if ((input_diff < 0) || (input_diff >= NAL_Q_QUEUE_SIZE)) {
 		mfc_err("[NALQ] No available input slot(%d)\n", input_diff);
-		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
-		spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
 		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
 		return -EINVAL;
 	}
@@ -2914,8 +2915,6 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 
 	if (ret != 0) {
 		mfc_debug(2, "[NALQ] Failed to set input queue\n");
-		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
-		spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
 		mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
 		return ret;
 	}
@@ -2928,17 +2927,25 @@ int mfc_core_nal_q_enqueue_in_buf(struct mfc_core *core, struct mfc_core_ctx *co
 				(int *)pStr, dev->pdata->nal_q_dump_size, false);
 		printk("...\n");
 	}
+
+	spin_lock_irqsave(&nal_q_in_handle->nal_q_handle->lock, flags);
+	lock_ts = mfc_perf_ts();
+
+	input_exe_count = mfc_core_get_nal_q_input_exe_count();
+	nal_q_in_handle->in_exe_count = input_exe_count;
+	input_diff = input_count - input_exe_count;
 	input_count++;
 
 	mfc_core_update_nal_queue_input_count(core, input_count);
 
 	if (input_diff == 0)
 		mfc_core_meerkat_start_tick(core);
-	MFC_TRACE_LOG_CORE("N%d", input_diff);
-	mfc_perf_trace(ctx, "fps", ctx->framerate / 1000);
 
 	mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ_IRQOFF, lock_ts);
 	spin_unlock_irqrestore(&nal_q_in_handle->nal_q_handle->lock, flags);
+
+	MFC_TRACE_LOG_CORE("N%d", input_diff);
+	mfc_perf_trace(ctx, "fps", ctx->framerate / 1000);
 	mfc_perf_lat_add(MFC_LAT_NAL_Q_ENQ, perf_ts);
 	}
 
