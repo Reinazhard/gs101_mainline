@@ -1052,7 +1052,9 @@ static int mfc_core_resume(struct device *device)
 		return 0;
 
 	if ((core->idle_mode == MFC_IDLE_MODE_IDLE) && idle_suspend_enable) {
-		core_ctx = core->core_ctx[core->curr_core_ctx];
+		core_ctx = (core->curr_core_ctx >= 0 &&
+			    core->curr_core_ctx < MFC_NUM_CONTEXTS) ?
+			   core->core_ctx[core->curr_core_ctx] : NULL;
 		if (core_ctx) {
 			/* Trigger idle resume instead of core resume */
 			mfc_rm_qos_control(core_ctx->ctx, MFC_QOS_TRIGGER);
@@ -1087,7 +1089,9 @@ static int mfc_core_resume(struct device *device)
 	if (core->has_slc && (core->slc_on_status == 0))
 		mfc_slc_enable(core);
 
-	core_ctx = core->core_ctx[core->curr_core_ctx];
+	core_ctx = (core->curr_core_ctx >= 0 &&
+		    core->curr_core_ctx < MFC_NUM_CONTEXTS) ?
+		   core->core_ctx[core->curr_core_ctx] : NULL;
 	if (core_ctx)
 		mfc_llc_handle_resol(core, core_ctx->ctx);
 
