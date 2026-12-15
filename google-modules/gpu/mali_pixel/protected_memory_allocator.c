@@ -105,11 +105,11 @@ static bool mali_pma_slab_find_available(
 	struct mali_pma_dev* mali_pma_dev, size_t size,
 	struct mali_pma_slab** p_slab, int* p_block_index);
 
-static struct mali_pma_slab* mali_pma_slab_add(
-	struct mali_pma_dev* mali_pma_dev);
+static struct mali_pma_slab *mali_pma_slab_create(
+	struct mali_pma_dev *mali_pma_dev);
 
-static void mali_pma_slab_remove(
-	struct mali_pma_dev* mali_pma_dev, struct mali_pma_slab* slab);
+static void mali_pma_slab_destroy(
+	struct mali_pma_slab *slab);
 
 static int protected_memory_allocator_probe(struct platform_device *pdev);
 
@@ -128,31 +128,28 @@ static struct protected_memory_allocation *mali_pma_alloc_page(
 	struct protected_memory_allocator_device *pma_dev,
 	unsigned int order) {
 	struct mali_pma_dev *mali_pma_dev;
-	struct protected_memory_allocation* pma = NULL;
+	struct protected_memory_allocation *pma = NULL;
 	struct mali_protected_memory_allocation *mali_pma;
 	size_t alloc_size;
-	bool succeeded = false;
 
 	/* Get the Mali protected memory allocator device record. */
 	mali_pma_dev = container_of(pma_dev, struct mali_pma_dev, pma_dev);
 
-	/* Check requested size against the maximum size. */
-	alloc_size = 1 << (PAGE_SHIFT + order);
-	if (alloc_size > MALI_PMA_MAX_ALLOC_SIZE) {
+	/* Validate shift before computing allocation size. */
+	if (order > get_order(MALI_PMA_MAX_ALLOC_SIZE)) {
 		dev_err(mali_pma_dev->dev,
-			"Protected memory allocation size %zu too big\n",
-			alloc_size);
-		goto out;
+			"Protected memory allocation order %u too big\n",
+			order);
+		return NULL;
 	}
+	alloc_size = 1UL << (PAGE_SHIFT + order);
 
 	/* Allocate a Mali protected memory allocation record. */
-	mali_pma = devm_kzalloc(
-		mali_pma_dev->dev, sizeof(*mali_pma), GFP_KERNEL);
+	mali_pma = kzalloc_obj(*mali_pma, GFP_KERNEL);
 	if (!mali_pma) {
 		dev_err(mali_pma_dev->dev,
-			"Failed to allocate a Mali protected memory allocation "
-			"record\n");
-		goto out;
+			"Failed to allocate a Mali protected memory allocation record\n");
+		return NULL;
 	}
 	pma = &(mali_pma->pma);
 	pma->order = order;
@@ -161,19 +158,8 @@ static struct protected_memory_allocation *mali_pma_alloc_page(
 	if (!mali_pma_slab_alloc(mali_pma_dev, mali_pma, alloc_size)) {
 		dev_err(mali_pma_dev->dev,
 			"Failed to allocate Mali protected memory.\n");
-		goto out;
-	}
-
-	/* Mark the allocation as successful. */
-	succeeded = true;
-
-out:
-	/* Clean up on error. */
-	if (!succeeded) {
-		if (pma) {
-			mali_pma_free_page(pma_dev, pma);
-			pma = NULL;
-		}
+		kfree(mali_pma);
+		return NULL;
 	}
 
 	return pma;
@@ -221,46 +207,64 @@ static void mali_pma_free_page(
 	mali_pma_slab_dealloc(mali_pma_dev, mali_pma);
 
 	/* Deallocate the Mali protected memory allocation record. */
-	devm_kfree(mali_pma_dev->dev, mali_pma);
+	kfree(mali_pma);
 }
 
-/**
- * mali_pma_slab_alloc - Allocate protected memory from a slab
- *
- * @mali_pma_dev: Mali protected memory allocator device.
- * @mali_pma: Mali protected memory allocation record to hold the slab memory.
- * @size: Size in bytes of memory to allocate.
- *
- * Return: True if memory was successfully allocated.
- */
 static bool mali_pma_slab_alloc(
 	struct mali_pma_dev *mali_pma_dev,
-	struct mali_protected_memory_allocation *mali_pma, size_t size) {
+	struct mali_protected_memory_allocation *mali_pma, size_t size)
+{
 	struct mali_pma_slab *slab;
+	struct mali_pma_slab *new_slab = NULL;
 	int start_block;
 	int block_count;
-	bool succeeded = false;
+	bool found;
 
-	/* Lock the slab list. */
-	mutex_lock(&(mali_pma_dev->slab_mutex));
+	mutex_lock(&mali_pma_dev->slab_mutex);
+	found = mali_pma_slab_find_available(
+		mali_pma_dev, size, &slab, &start_block);
+	mutex_unlock(&mali_pma_dev->slab_mutex);
 
-	/*
-	 * Try finding an existing slab from which to allocate. If none are
-	 * available, add a new slab and allocate from it.
-	 */
-	if (!mali_pma_slab_find_available(
-		mali_pma_dev, size, &slab, &start_block)) {
-		slab = mali_pma_slab_add(mali_pma_dev);
-		if (!slab) {
-			goto out;
+	if (!found) {
+		new_slab = mali_pma_slab_create(mali_pma_dev);
+		if (!new_slab)
+			return false;
+
+		mutex_lock(&mali_pma_dev->slab_mutex);
+		found = mali_pma_slab_find_available(
+			mali_pma_dev, size, &slab, &start_block);
+		if (!found) {
+			list_add(&new_slab->list_entry, &mali_pma_dev->slab_list);
+			slab = new_slab;
+			new_slab = NULL;
+			start_block = 0;
 		}
-		start_block = 0;
+	} else {
+		mutex_lock(&mali_pma_dev->slab_mutex);
+		if (!mali_pma_slab_find_available(
+			mali_pma_dev, size, &slab, &start_block)) {
+			mutex_unlock(&mali_pma_dev->slab_mutex);
+
+			new_slab = mali_pma_slab_create(mali_pma_dev);
+			if (!new_slab)
+				return false;
+
+			mutex_lock(&mali_pma_dev->slab_mutex);
+			if (!mali_pma_slab_find_available(
+				mali_pma_dev, size, &slab, &start_block)) {
+				list_add(&new_slab->list_entry,
+					 &mali_pma_dev->slab_list);
+				slab = new_slab;
+				new_slab = NULL;
+				start_block = 0;
+			}
+		}
 	}
 
 	/* Allocate a contiguous set of blocks from the slab. */
 	block_count = DIV_ROUND_UP(size, MALI_PMA_SLAB_BLOCK_SIZE);
-	bitmap_set((unsigned long *) &(slab->allocated_block_map),
-			start_block, block_count);
+	bitmap_set((unsigned long *)&slab->allocated_block_map,
+		   start_block, block_count);
 
 	/*
 	 * Use the allocated slab memory for the Mali protected memory
@@ -272,14 +276,12 @@ static bool mali_pma_slab_alloc(
 	mali_pma->first_block_index = start_block;
 	mali_pma->block_count = block_count;
 
-	/* Mark the allocation as successful. */
-	succeeded = true;
+	mutex_unlock(&mali_pma_dev->slab_mutex);
 
-out:
-	/* Unlock the slab list. */
-	mutex_unlock(&(mali_pma_dev->slab_mutex));
+	if (new_slab)
+		mali_pma_slab_destroy(new_slab);
 
-	return succeeded;
+	return true;
 }
 
 /**
@@ -293,6 +295,7 @@ static void mali_pma_slab_dealloc(
 	struct mali_pma_dev *mali_pma_dev,
 	struct mali_protected_memory_allocation *mali_pma) {
 	struct mali_pma_slab *slab;
+	struct mali_pma_slab *dead_slab = NULL;
 
 	/* Lock the slab list. */
 	mutex_lock(&(mali_pma_dev->slab_mutex));
@@ -307,16 +310,20 @@ static void mali_pma_slab_dealloc(
 				mali_pma->first_block_index,
 				mali_pma->block_count);
 
-		/* If no slab blocks remain allocated, remove the slab. */
+		/* If no slab blocks remain allocated, detach the slab. */
 		if (bitmap_empty(
 			(unsigned long *) &(slab->allocated_block_map),
 			MALI_PMA_SLAB_BLOCK_COUNT)) {
-			mali_pma_slab_remove(mali_pma_dev, slab);
+			list_del_init(&slab->list_entry);
+			dead_slab = slab;
 		}
 	}
 
-	/* Unlock the slab list. */
+	/* Unlock the slab list before DMA unmap/detach/put. */
 	mutex_unlock(&(mali_pma_dev->slab_mutex));
+
+	if (dead_slab)
+		mali_pma_slab_destroy(dead_slab);
 }
 
 /**
@@ -372,25 +379,21 @@ static bool mali_pma_slab_find_available(
  *
  * Return: Newly added slab.
  */
-static struct mali_pma_slab *mali_pma_slab_add(
-	struct mali_pma_dev *mali_pma_dev) {
-	struct mali_pma_slab *slab = NULL;
+static struct mali_pma_slab *mali_pma_slab_create(
+	struct mali_pma_dev *mali_pma_dev)
+{
+	struct mali_pma_slab *slab;
 	struct dma_buf *dma_buf;
 	struct dma_buf_attachment *dma_attachment;
 	struct sg_table *dma_sg_table;
-	bool succeeded = false;
 
-	/* Ensure the slab list mutex is locked. */
-	lockdep_assert_held(&(mali_pma_dev->slab_mutex));
-
-	/* Allocate and initialize a Mali protected memory slab record. */
-	slab = devm_kzalloc(mali_pma_dev->dev, sizeof(*slab), GFP_KERNEL);
+	slab = kzalloc_obj(*slab, GFP_KERNEL);
 	if (!slab) {
 		dev_err(mali_pma_dev->dev,
 			"Failed to allocate a Mali protected memory slab.\n");
-		goto out;
+		return NULL;
 	}
-	INIT_LIST_HEAD(&(slab->list_entry));
+	INIT_LIST_HEAD(&slab->list_entry);
 
 	/* Allocate a DMA buffer. */
 	dma_buf = dma_heap_buffer_alloc(
@@ -399,7 +402,7 @@ static struct mali_pma_slab *mali_pma_slab_add(
 		dev_err(mali_pma_dev->dev,
 			"Failed to allocate a DMA buffer of size %d\n",
 			MALI_PMA_SLAB_SIZE);
-		goto out;
+		goto err_destroy;
 	}
 	slab->dma_buf = dma_buf;
 
@@ -408,7 +411,7 @@ static struct mali_pma_slab *mali_pma_slab_add(
 	if (IS_ERR(dma_attachment)) {
 		dev_err(mali_pma_dev->dev,
 			"Failed to attach the device to the DMA buffer\n");
-		goto out;
+		goto err_destroy;
 	}
 	slab->dma_attachment = dma_attachment;
 
@@ -422,40 +425,28 @@ static struct mali_pma_slab *mali_pma_slab_add(
 #endif
 	if (IS_ERR(dma_sg_table)) {
 		dev_err(mali_pma_dev->dev, "Failed to map the DMA buffer\n");
-		goto out;
+		goto err_destroy;
 	}
 	slab->dma_sg_table = dma_sg_table;
-	slab->base = page_to_phys(sg_page(dma_sg_table->sgl));
 
-	/* Add the slab to the slab list. */
-	list_add(&(slab->list_entry), &(mali_pma_dev->slab_list));
-
-	/* Mark that the slab was successfully added. */
-	succeeded = true;
-
-out:
-	/* Clean up on failure. */
-	if (!succeeded && (slab != NULL)) {
-		mali_pma_slab_remove(mali_pma_dev, slab);
-		slab = NULL;
+	if (dma_sg_table->orig_nents != 1 || !dma_sg_table->sgl ||
+	    dma_sg_table->sgl->length < MALI_PMA_SLAB_SIZE) {
+		dev_err(mali_pma_dev->dev,
+			"Protected DMA buffer is not a single %d-byte segment\n",
+			MALI_PMA_SLAB_SIZE);
+		goto err_destroy;
 	}
 
+	slab->base = page_to_phys(sg_page(dma_sg_table->sgl));
 	return slab;
+
+err_destroy:
+	mali_pma_slab_destroy(slab);
+	return NULL;
 }
 
-/**
- * mali_pma_slab_remove - Remove and deallocate a slab
- *
- * Must be called with the slab list mutex locked.
- *
- * @mali_pma_dev: Mali protected memory allocator device.
- * @slab: Slab to remove and deallocate.
- */
-static void mali_pma_slab_remove(
-	struct mali_pma_dev *mali_pma_dev, struct mali_pma_slab *slab) {
-	/* Ensure the slab list mutex is locked. */
-	lockdep_assert_held(&(mali_pma_dev->slab_mutex));
-
+static void mali_pma_slab_destroy(struct mali_pma_slab *slab)
+{
 	/* Free the Mali protected memory slab allocation. */
 	if (slab->dma_sg_table) {
 #if (KERNEL_VERSION(6, 1, 55) <= LINUX_VERSION_CODE)
@@ -465,21 +456,16 @@ static void mali_pma_slab_remove(
 #else
 		dma_buf_unmap_attachment(
 			slab->dma_attachment,
-	 		slab->dma_sg_table, DMA_BIDIRECTIONAL);
+			slab->dma_sg_table, DMA_BIDIRECTIONAL);
 #endif
 	}
-	if (slab->dma_attachment) {
+	if (slab->dma_attachment)
 		dma_buf_detach(slab->dma_buf, slab->dma_attachment);
-	}
-	if (slab->dma_buf) {
+	if (slab->dma_buf)
 		dma_buf_put(slab->dma_buf);
-	}
 
-	/* Remove the slab from the slab list. */
-	list_del(&(slab->list_entry));
-
-	/* Deallocate the Mali protected memory slab record. */
-	devm_kfree(mali_pma_dev->dev, slab);
+	list_del(&slab->list_entry);
+	kfree(slab);
 }
 
 /**
@@ -506,7 +492,7 @@ static int protected_memory_allocator_probe(struct platform_device *pdev)
 	}
 
 	/* Create a Mali protected memory allocator device record. */
-	mali_pma_dev = kzalloc(sizeof(*mali_pma_dev), GFP_KERNEL);
+	mali_pma_dev = kzalloc_obj(*mali_pma_dev, GFP_KERNEL);
 	if (!mali_pma_dev) {
 		dev_err(&(pdev->dev),
 			"Failed to create a Mali protected memory allocator "
