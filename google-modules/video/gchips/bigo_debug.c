@@ -13,6 +13,18 @@
 
 #include "bigo_debug.h"
 #include "bigo_io.h"
+#include "bigo_pm.h"
+
+static int set_freq_set(void *data, u64 val)
+{
+	struct bigo_core *core = data;
+
+	WRITE_ONCE(core->debugfs.set_freq, (u32)val);
+	bigo_mark_qos_dirty(core);
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(set_freq_fops, NULL, set_freq_set, "%llu\n");
 
 static int avail_freq_show(struct seq_file *s, void *unused)
 {
@@ -48,7 +60,8 @@ void bigo_init_debugfs(struct bigo_core *core)
 	debugfs->root = debugfs_create_dir("bigo", NULL);
 	debugfs_create_file("avail_freqs", 0400, debugfs->root, core,
 			&avail_freqs_fops);
-	debugfs_create_u32("set_freq", 0200, debugfs->root, &debugfs->set_freq);
+	debugfs_create_file("set_freq", 0200, debugfs->root, core,
+			    &set_freq_fops);
 	debugfs_create_u32("trigger_ssr", 0600, debugfs->root,
 			&debugfs->trigger_ssr);
 	debugfs_create_u32("timeout", 0644, debugfs->root,
