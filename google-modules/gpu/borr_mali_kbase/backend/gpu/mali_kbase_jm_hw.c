@@ -714,10 +714,12 @@ u32 kbase_backend_get_current_flush_id(struct kbase_device *kbdev)
 	u32 flush_id = 0;
 
 	if (kbase_hw_has_feature(kbdev, BASE_HW_FEATURE_FLUSH_REDUCTION)) {
-		rt_mutex_lock(&kbdev->pm.lock);
+		unsigned long flags;
+
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		if (kbdev->pm.backend.gpu_powered)
 			flush_id = kbase_reg_read32(kbdev, GPU_CONTROL_ENUM(LATEST_FLUSH));
-		rt_mutex_unlock(&kbdev->pm.lock);
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 	}
 
 	return flush_id;
