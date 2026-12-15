@@ -284,7 +284,11 @@ void trusty_set_actual_nice(unsigned int cpu_num,
 		struct trusty_sched_share_state *tcpu_state, int act_nice)
 {
 	struct trusty_sched_shared *tsh = (struct trusty_sched_shared *)tcpu_state->sched_shared_vm;
+	struct trusty_percpu_data *percpu;
 	int new_prio;
+
+	if (!tcpu_state->is_registered)
+		return;
 
 	if (act_nice >= map_trusty_prio_to_linux_nice(TRUSTY_SHADOW_PRIORITY_LOW))
 		new_prio = TRUSTY_SHADOW_PRIORITY_LOW;
@@ -293,6 +297,9 @@ void trusty_set_actual_nice(unsigned int cpu_num,
 	else
 		new_prio = TRUSTY_SHADOW_PRIORITY_NORMAL;
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_SCHED_SHARE_WRITES);
-	trusty_get_trusty_percpu_data(tsh, cpu_num)->cur_shadow_priority = new_prio;
+	percpu = trusty_get_trusty_percpu_data(tsh, cpu_num);
+	if (READ_ONCE(percpu->cur_shadow_priority) != new_prio) {
+		trusty_perf_cnt_inc(TRUSTY_CNT_SCHED_SHARE_WRITES);
+		WRITE_ONCE(percpu->cur_shadow_priority, new_prio);
+	}
 }
