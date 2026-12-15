@@ -27,8 +27,6 @@
 #define SMFC_ADDR_ALIGN_MASK(burstlen) ((burstlen) - 1)
 #define SMFC_STREAMSIZE_ALIGN 64
 #define SMFC_STREAMSIZE_ALIGN_MASK (64 - 1)
-#define SMFC_EXTRA_STREAMSIZE(base, burstlen)	\
-	(SMFC_STREAMSIZE_ALIGN - ((base) & SMFC_ADDR_ALIGN_MASK(burstlen)))
 
 /********** H/W REGISTERS and DEFAULT VALUES **********************************/
 #define REG_MAIN_JPEG_CNTL		0x000
@@ -138,8 +136,6 @@ enum {
 #define IMGFMT_444SHIFT		9
 #define IMGFMT_422SHIFT		12
 #define IMGFMT_420SHIFT		15
-#define IMGFMT_422VSHIFT	18
-#define IMGFMT_411SHIFT		21
 enum {
 	YUVSEL_2P = 4,
 	YUVSEL_3P = 5,
@@ -152,9 +148,9 @@ enum {
 #define IMGFMT_UVSWAP		BIT(27)
 enum {
 	YUVSEL_YUYV = 0,
-	YUVSEL_YVYU = 1 << 28,
-	YUVSEL_UYVY = 2 << 28,
-	YUVSEL_VYUY = 3 << 28,
+	YUVSEL_YVYU = 1U << 28,
+	YUVSEL_UYVY = 2U << 28,
+	YUVSEL_VYUY = 3U << 28,
 };
 
 #define SMFC_IMGFMT_GRAY (IMGSEL_GRAY | (GRAYSEL << IMGFMT_GRAYSHIFT))
@@ -186,11 +182,5 @@ enum {
 				| IMGFMT_UVSWAP)
 #define SMFC_IMGFMT_YUV422  (IMGSEL_422 | (YUV422SEL_3P << IMGFMT_422SHIFT))
 #define SMFC_IMGFMT_YUV444  (IMGSEL_444 | (YUVSEL_3P << IMGFMT_444SHIFT))
-
-#define SMFC_IMGFMT_JPEG444  (1 << 24)
-#define SMFC_IMGFMT_JPEG422  (2 << 24)
-#define SMFC_IMGFMT_JPEG420  (3 << 24)
-#define SMFC_IMGFMT_JPEG422V (4 << 24)
-#define SMFC_IMGFMT_JPEG411  (5 << 24)
 
 #endif /* _MEDIA_EXYNOS_SMFC_REGS_H_ */
