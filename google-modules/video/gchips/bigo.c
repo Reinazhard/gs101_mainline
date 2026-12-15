@@ -157,6 +157,7 @@ static int bigo_open(struct inode *inode, struct file *file)
 	inst->height = DEFAULT_HEIGHT;
 	inst->fps = DEFAULT_FPS;
 	inst->bpp = 1;
+	inst->is_decoder_usage = true;
 	inst->core = core;
 	inst->idle = true;
 	inst->job.regs_size = core->regs_size;
