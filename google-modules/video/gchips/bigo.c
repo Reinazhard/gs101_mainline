@@ -430,9 +430,9 @@ static int bigo_ioctl_process(struct bigo_core *core, struct bigo_inst *inst,
 	 */
 	mutex_lock(&inst->job_lock);
 
-	if (copy_regs_from_user(core, &desc, user_desc, job)) {
-		pr_err("Failed to copy regs from user\n");
-		rc = -EFAULT;
+	rc = copy_regs_from_user(core, &desc, user_desc, job);
+	if (rc) {
+		pr_err("Failed to copy regs from user: %d\n", rc);
 		goto process_out;
 	}
 
