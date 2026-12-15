@@ -194,7 +194,8 @@ void mfc_core_set_dpu_votf(struct mfc_core *core, struct mfc_ctx *ctx)
 		VOTF_WRITEL(0x0, 0x0310 + (i * 0x2c));
 		VOTF_WRITEL(0x1, 0x0314 + (i * 0x2c));
 		VOTF_WRITEL(0x1, 0x0318 + (i * 0x2c));
-		VOTF_WRITEL((ctx->crop_height + 31 / 32), 0x031C + (i * 0x2c));
+		VOTF_WRITEL(DIV_ROUND_UP(ctx->crop_height, 32),
+			    0x031C + (i * 0x2c));
 	}
 }
 
