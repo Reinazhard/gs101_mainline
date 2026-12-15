@@ -448,12 +448,14 @@ static int reader_init(struct reader **const out_reader, struct kbase_kinstr_jm 
 
 	status = kbase_kinstr_jm_readers_add(ctx, reader);
 	if (status < 0)
-		goto fail;
+		goto fail_add;
 
 	*out_reader = reader;
 
 	return 0;
 
+fail_add:
+	reader_changes_term(&reader->changes);
 fail:
 	kbase_kinstr_jm_ref_put(reader->context);
 	kfree(reader);
@@ -716,7 +718,7 @@ static int kbase_kinstr_jm_readers_add(struct kbase_kinstr_jm *const ctx,
 	hlist_bl_for_each_entry_rcu(temp, node, readers, node)
 		++count;
 
-	if (kbase_kinstr_jm_readers_max < count) {
+	if (count >= kbase_kinstr_jm_readers_max) {
 		hlist_bl_unlock(readers);
 		return -ENOMEM;
 	}
