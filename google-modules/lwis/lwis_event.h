@@ -319,6 +319,8 @@ lwis_client_event_state_find_or_create(struct lwis_client *lwis_client, int64_t 
  */
 int lwis_pending_event_push(struct list_head *pending_events, int64_t event_id, void *payload,
 			    size_t payload_size);
+int lwis_pending_event_push_gfp(struct list_head *pending_events, int64_t event_id, void *payload,
+				size_t payload_size, gfp_t gfp);
 
 /*
  * lwis_pending_events_emit: If pending queue is not empty, start processing

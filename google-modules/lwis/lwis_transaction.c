@@ -660,8 +660,9 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
 			resp->error_code ? info->emit_error_event_id : info->emit_success_event_id;
 		/* Check to make sure an output event has been specified. */
 		if (output_event != LWIS_EVENT_ID_NONE) {
-			lwis_pending_event_push(pending_events, output_event, (void *)resp,
-						resp_size);
+			lwis_pending_event_push_gfp(pending_events, output_event, (void *)resp,
+						    resp_size,
+						    run_in_irq_context ? GFP_ATOMIC : GFP_KERNEL);
 		}
 	} else {
 		/* No pending events indicates it's cleanup io_entries. */
