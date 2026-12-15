@@ -628,6 +628,7 @@ static int mfc_dec_to_ctx_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 				ctx_ctrl->get.val = buf_ctrl->val;
 
 				buf_ctrl->has_new = 0;
+				break;
 			}
 		}
 	}
