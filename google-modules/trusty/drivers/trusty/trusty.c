@@ -267,15 +267,18 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 
 			atomic_notifier_call_chain(&s->notifier,
 						   TRUSTY_CALL_RETURNED, NULL);
+			if ((s32)ret == SM_ERR_INTERRUPTED)
+				preempt_disable();
+			trusty_perf_lat_add(TRUSTY_LAT_DAIF_MASKED, daif_ts);
+			trusty_local_irq_enable_after_smc();
 			if ((s32)ret == SM_ERR_INTERRUPTED) {
 				/*
 				 * Make sure this cpu will eventually re-enter trusty
 				 * even if the std_call resumes on another cpu.
 				 */
 				trusty_enqueue_nop(dev, NULL);
+				preempt_enable();
 			}
-			trusty_perf_lat_add(TRUSTY_LAT_DAIF_MASKED, daif_ts);
-			trusty_local_irq_enable_after_smc();
 		}
 
 		if ((int)ret != SM_ERR_BUSY)
