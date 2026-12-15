@@ -18,6 +18,10 @@ void mfc_core_enc_save_regression_result(struct mfc_core *core)
 {
 	struct mfc_dev *dev = core->dev;
 
+	if (!dev->regression_val ||
+	    dev->regression_cnt + 7 > SZ_1M / sizeof(u32))
+		return;
+
 	if (regression_option & MFC_TEST_ENC_QP)
 		dev->regression_val[dev->regression_cnt++] = MFC_CORE_READL(0xE004) & 0xFF;
 	if (regression_option & MFC_TEST_DEFAULT) {
@@ -33,6 +37,10 @@ void mfc_core_enc_save_regression_result(struct mfc_core *core)
 void mfc_core_dec_save_regression_result(struct mfc_core *core)
 {
 	struct mfc_dev *dev = core->dev;
+
+	if (!dev->regression_val ||
+	    dev->regression_cnt + 10 > SZ_1M / sizeof(u32))
+		return;
 
 	if (regression_option & MFC_TEST_DEC_PER_FRAME)
 		dev->regression_val[dev->regression_cnt++] = mfc_core_get_dec_temporal_id();
@@ -350,13 +358,14 @@ int mfc_core_set_dec_stream_buffer(struct mfc_core *core, struct mfc_ctx *ctx,
 	unsigned int cpb_buf_size = 0;
 	dma_addr_t addr;
 	size_t dbuf_size;
-	struct vb2_buffer *vb = &mfc_buf->vb.vb2_buf;
+	struct vb2_buffer *vb = mfc_buf ? &mfc_buf->vb.vb2_buf : NULL;
 	int index = -1;
 
 	mfc_debug_enter();
 
 	if (mfc_buf) {
-		dbuf_size = vb->planes[0].dbuf->size;
+		dbuf_size = vb->planes[0].dbuf ?
+			vb->planes[0].dbuf->size : vb2_plane_size(vb, 0);
 		cpb_buf_size = ALIGN(strm_size + 511, STREAM_BUF_ALIGN);
 		index = vb->index;
 		addr = mfc_buf->addr[0][0];
@@ -522,7 +531,7 @@ void mfc_core_set_enc_stride(struct mfc_core *core, struct mfc_ctx *ctx)
 		mfc_debug(2, "[FRAME] enc src plane[%d] stride: %d\n",
 				i, ctx->raw_buf.stride[i]);
 		if (IS_2BIT_NEED(ctx)) {
-			MFC_CORE_WRITEL(ctx->raw_buf.stride_2bits[0],
+			MFC_CORE_WRITEL(ctx->raw_buf.stride_2bits[i],
 					MFC_REG_E_SOURCE_FIRST_2BIT_STRIDE + (i * 4));
 
 			mfc_debug(2, "[FRAME] enc src plane[%d] 2bit stride: %d\n",
@@ -1064,7 +1073,7 @@ void mfc_core_get_dec_metadata_sei_nal(struct mfc_core *core, struct mfc_ctx *ct
 	dma_addr_t top_addr;
 	unsigned int *sei_addr = NULL;
 	unsigned int *addr;
-	int buf_size, sei_size;
+	unsigned int buf_size, sei_size;
 	int i;
 
 	addr = HDR10_PLUS_ADDR(dec->hdr10_plus_full, index);
@@ -1072,9 +1081,14 @@ void mfc_core_get_dec_metadata_sei_nal(struct mfc_core *core, struct mfc_ctx *ct
 	if (ctx->is_drm) {
 		/* When DRM, read metadata from register */
 		sei_size = MFC_CORE_READL(MFC_REG_D_PAYLOAD_SIZE);
-		sei_size += MFC_META_SEI_NAL_SIZE_OFFSET;
 		if (sei_size == 0)
 			mfc_ctx_err("[HDR+][DRM] sei size is zero\n");
+		if (sei_size > HDR10_PLUS_DATA_SIZE - MFC_META_SEI_NAL_SIZE_OFFSET) {
+			mfc_ctx_err("[HDR+][DRM] sei_size(%u) exceeds limit\n",
+				    sei_size);
+			return;
+		}
+		sei_size += MFC_META_SEI_NAL_SIZE_OFFSET;
 
 		for (i = 0; i < (__ALIGN_UP(sei_size, 4) / 4); i++)
 			addr[i] = MFC_CORE_READL(MFC_REG_D_PAYLOAD_SIZE + (i * 4));
@@ -1108,25 +1122,26 @@ void mfc_core_get_dec_metadata_sei_nal(struct mfc_core *core, struct mfc_ctx *ct
 
 	/* If there is other SEI data, need to use it for purpose */
 	if (sei_size != (buf_size - MFC_META_SEI_NAL_PAYLOAD_OFFSET))
-		mfc_ctx_err("[HDR+][META] There is another SEI data (%d / %d)\n",
+		mfc_ctx_err("[HDR+][META] There is another SEI data (%u / %u)\n",
 				sei_size, buf_size);
 
 	/* HAL needs SEI data size info "size(4 bytes) + SEI data" */
-	sei_size += MFC_META_SEI_NAL_SIZE_OF_FIELD;
-	mfc_debug(2, "[HDR+][META] copy metadata offset %pad size: %d / %d\n",
+	mfc_debug(2, "[HDR+][META] copy metadata offset %pad size: %u / %u\n",
 			&offset, sei_size, buf_size);
-	if (HDR10_PLUS_DATA_SIZE < sei_size + MFC_META_SEI_NAL_SIZE_OFFSET) {
-		mfc_ctx_err("[HDR+][META] sei_size(%d) is too large to support\n",
+	if (sei_size > HDR10_PLUS_DATA_SIZE - MFC_META_SEI_NAL_SIZE_OFFSET -
+			MFC_META_SEI_NAL_SIZE_OF_FIELD) {
+		mfc_ctx_err("[HDR+][META] sei_size(%u) is too large to support\n",
 			sei_size);
 		return;
 	}
+	sei_size += MFC_META_SEI_NAL_SIZE_OF_FIELD;
 
 	memcpy(addr, sei_addr, sei_size);
 	if (hdr_dump == 1) {
 		mfc_ctx_err("[HDR+][DUMP] F/W data (offset %pad)....\n", &offset);
 		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4,
-				&ctx->metadata_buf.vaddr + offset,
-				buf_size, false);
+				(u8 *)ctx->metadata_buf.vaddr + offset,
+				min_t(unsigned int, buf_size, HDR10_PLUS_DATA_SIZE), false);
 		mfc_ctx_err("[HDR+][DUMP] DRV data (idx %d)....\n", index);
 		print_hex_dump(KERN_ERR, "", DUMP_PREFIX_OFFSET, 32, 4, addr,
 				sei_size, false);
@@ -1140,21 +1155,21 @@ static void __mfc_core_print_av1_array(struct mfc_ctx *ctx, void *buf, int num)
 	char *input = (char *)buf;
 	char *pbuf_ptr = &dec->av1_film_grain_info_data[0];
 
-	ret = snprintf(pbuf_ptr + idx, (128 - idx), "[FILMGR][Decimal]  ");
+	ret = scnprintf(pbuf_ptr + idx, (128 - idx), "[FILMGR][Decimal]  ");
 	idx += ret;
 
 	for (i = 0; i < num; i++) {
-		if (((i != 0) && ((i % 5) == 0)) || idx > 127) {
+		if (((i != 0) && ((i % 5) == 0)) || idx >= 127) {
 			dec->av1_film_grain_info_data[127] = 0;
 			mfc_debug(5, "%s\n", dec->av1_film_grain_info_data);
 			memset(dec->av1_film_grain_info_data, 0, sizeof(dec->av1_film_grain_info_data));
 			pbuf_ptr = &dec->av1_film_grain_info_data[0];
 			idx = 0;
 
-			ret = snprintf(pbuf_ptr + idx, (128 - idx), "[FILMGR][Decimal]  ");
+			ret = scnprintf(pbuf_ptr + idx, (128 - idx), "[FILMGR][Decimal]  ");
 			idx += ret;
 		}
-		ret = snprintf(pbuf_ptr + idx, (128 - idx), "[%02d] %03d,  ", i, input[i]);
+		ret = scnprintf(pbuf_ptr + idx, (128 - idx), "[%02d] %03d,  ", i, input[i]);
 		idx += ret;
 	}
 
@@ -1188,22 +1203,22 @@ void mfc_core_print_av1_film_grain_info(struct mfc_core *core, struct mfc_ctx *c
 
 	mfc_debug(5, "[FILMGR] DUMP point_y_value[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_y_value[0],
-		sei_meta->num_y_points);
+		min_t(int, sei_meta->num_y_points, AV1_FG_LUM_POS_SIZE));
 	mfc_debug(5, "[FILMGR] DUMP point_y_scaling[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_y_scaling[0],
-		sei_meta->num_y_points);
+		min_t(int, sei_meta->num_y_points, AV1_FG_LUM_POS_SIZE));
 	mfc_debug(5, "[FILMGR] DUMP point_cb_value[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_cb_value[0],
-		sei_meta->num_cb_points);
+		min_t(int, sei_meta->num_cb_points, AV1_FG_CHR_POS_SIZE));
 	mfc_debug(5, "[FILMGR] DUMP point_cb_scaling[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_cb_scaling[0],
-		sei_meta->num_cb_points);
+		min_t(int, sei_meta->num_cb_points, AV1_FG_CHR_POS_SIZE));
 	mfc_debug(5, "[FILMGR] DUMP point_cr_value[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_cr_value[0],
-		sei_meta->num_cr_points);
+		min_t(int, sei_meta->num_cr_points, AV1_FG_CHR_POS_SIZE));
 	mfc_debug(5, "[FILMGR] DUMP point_cr_scaling[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->point_cr_scaling[0],
-		sei_meta->num_cr_points);
+		min_t(int, sei_meta->num_cr_points, AV1_FG_CHR_POS_SIZE));
 
 	mfc_debug(5, "[FILMGR] DUMP ar_coeffs_y_plus_128[] ---\n");
 	__mfc_core_print_av1_array(ctx, (void *)&sei_meta->ar_coeffs_y_plus_128[0],
