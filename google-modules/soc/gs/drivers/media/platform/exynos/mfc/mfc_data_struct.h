@@ -1821,6 +1821,7 @@ struct mfc_ctx_ctrl {
 
 struct mfc_buf_ctrl {
 	struct list_head list;
+	struct mfc_ctx_ctrl *ctx_ctrl;
 	unsigned int id;
 	enum mfc_ctrl_type type;
 	int has_new;

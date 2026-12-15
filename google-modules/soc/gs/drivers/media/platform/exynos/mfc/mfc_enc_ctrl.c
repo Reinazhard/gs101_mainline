@@ -973,6 +973,17 @@ static int mfc_enc_init_buf_ctrls(struct mfc_ctx *ctx,
 
 		buf_ctrl->type = mfc_ctrl_list[i].type;
 		buf_ctrl->id = mfc_ctrl_list[i].id;
+		{
+			struct mfc_ctx_ctrl *ctx_ctrl;
+
+			list_for_each_entry(ctx_ctrl, &ctx->ctrls, list) {
+				if (ctx_ctrl->id == buf_ctrl->id &&
+				    ctx_ctrl->type == buf_ctrl->type) {
+					buf_ctrl->ctx_ctrl = ctx_ctrl;
+					break;
+				}
+			}
+		}
 		buf_ctrl->is_volatile = mfc_ctrl_list[i].is_volatile;
 		buf_ctrl->mode = mfc_ctrl_list[i].mode;
 		buf_ctrl->addr = mfc_ctrl_list[i].addr;
@@ -1105,23 +1116,17 @@ static int mfc_enc_to_ctx_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 		if (!(buf_ctrl->type & MFC_CTRL_TYPE_GET) || !buf_ctrl->has_new)
 			continue;
 
-		list_for_each_entry(ctx_ctrl, &ctx->ctrls, list) {
-			if (!(ctx_ctrl->type & MFC_CTRL_TYPE_GET))
-				continue;
+		ctx_ctrl = buf_ctrl->ctx_ctrl;
+		if (ctx_ctrl && (ctx_ctrl->type & MFC_CTRL_TYPE_GET)) {
+			if (ctx_ctrl->get.has_new)
+				mfc_debug(8,
+					  "Overwrite context control value id: 0x%08x, val: %d\n",
+					  ctx_ctrl->id, ctx_ctrl->get.val);
 
-			if (ctx_ctrl->id == buf_ctrl->id) {
-				if (ctx_ctrl->get.has_new)
-					mfc_debug(8,
-					"Overwrite context control "
-					"value id: 0x%08x, val: %d\n",
-						ctx_ctrl->id, ctx_ctrl->get.val);
+			ctx_ctrl->get.has_new = 1;
+			ctx_ctrl->get.val = buf_ctrl->val;
 
-				ctx_ctrl->get.has_new = 1;
-				ctx_ctrl->get.val = buf_ctrl->val;
-
-				buf_ctrl->has_new = 0;
-				break;
-			}
+			buf_ctrl->has_new = 0;
 		}
 	}
 

@@ -524,6 +524,7 @@ static int mfc_dec_init_buf_ctrls(struct mfc_ctx *ctx,
 			return -ENOMEM;
 		}
 
+		buf_ctrl->ctx_ctrl = ctx_ctrl;
 		buf_ctrl->id = ctx_ctrl->id;
 		buf_ctrl->type = ctx_ctrl->type;
 		buf_ctrl->addr = ctx_ctrl->addr;
@@ -629,18 +630,12 @@ static int mfc_dec_to_ctx_ctrls(struct mfc_ctx *ctx, struct list_head *head)
 		if (!(buf_ctrl->type & MFC_CTRL_TYPE_GET) || !buf_ctrl->has_new)
 			continue;
 
-		list_for_each_entry(ctx_ctrl, &ctx->ctrls, list) {
-			iters++;
-			if (!(ctx_ctrl->type & MFC_CTRL_TYPE_GET))
-				continue;
+		ctx_ctrl = buf_ctrl->ctx_ctrl;
+		if (ctx_ctrl && (ctx_ctrl->type & MFC_CTRL_TYPE_GET)) {
+			ctx_ctrl->get.has_new = 1;
+			ctx_ctrl->get.val = buf_ctrl->val;
 
-			if (ctx_ctrl->id == buf_ctrl->id) {
-				ctx_ctrl->get.has_new = 1;
-				ctx_ctrl->get.val = buf_ctrl->val;
-
-				buf_ctrl->has_new = 0;
-				break;
-			}
+			buf_ctrl->has_new = 0;
 		}
 	}
 
