@@ -44,7 +44,7 @@ int mfc_mem_get_user_shared_handle(struct mfc_ctx *ctx,
 		goto dma_buf_size_fail;
 	}
 
-	ret = dma_buf_vmap(handle->dma_buf, &map);
+	ret = dma_buf_vmap_unlocked(handle->dma_buf, &map);
 	if (ret) {
 		mfc_ctx_err("Failed to get kernel virtual address\n");
 		goto map_kernel_fail;
@@ -72,7 +72,7 @@ void mfc_mem_cleanup_user_shared_handle(struct mfc_ctx *ctx,
 	struct iosys_map map = IOSYS_MAP_INIT_VADDR(handle->vaddr);
 
 	if (handle->vaddr)
-		dma_buf_vunmap(handle->dma_buf, &map);
+		dma_buf_vunmap_unlocked(handle->dma_buf, &map);
 	if (handle->dma_buf)
 		dma_buf_put(handle->dma_buf);
 
@@ -150,7 +150,7 @@ static int mfc_mem_dma_heap_alloc(struct mfc_dev *dev,
 		struct iosys_map map;
 		int ret;
 
-		ret = dma_buf_vmap(special_buf->dma_buf, &map);
+		ret = dma_buf_vmap_unlocked(special_buf->dma_buf, &map);
 		if (ret) {
 			mfc_dev_err("Failed to get kernel virtual adddress\n");
 			goto err_vaddr;
@@ -189,7 +189,7 @@ void mfc_mem_dma_heap_free(struct mfc_special_buf *special_buf)
 	struct iosys_map map = IOSYS_MAP_INIT_VADDR(special_buf->vaddr);
 
 	if (special_buf->vaddr)
-		dma_buf_vunmap(special_buf->dma_buf, &map);
+		dma_buf_vunmap_unlocked(special_buf->dma_buf, &map);
 	if (special_buf->sgt) {
 		dma_resv_lock(special_buf->dma_buf->resv, NULL);
 		dma_buf_unmap_attachment(special_buf->attachment,
@@ -286,40 +286,51 @@ int mfc_bufcon_get_daddr(struct mfc_ctx *ctx, struct mfc_buf *mfc_buf,
 
 	mfc_debug(3, "[BUFCON] bufcon mask info %#x\n", mask);
 
-	for (i = 0; i < mfc_buf->num_bufs_in_batch; i++) {
-		if ((mask & (1 << i)) == 0) {
+	for (i = 0; i < mfc_buf->num_bufs_in_batch && i < 32; i++) {
+		if ((mask & (1U << i)) == 0) {
 			mfc_debug(4, "[BUFCON] unmasked buf[%d]\n", i);
 			continue;
 		}
 
+		if (j >= MAX_NUM_IMAGES_IN_VB) {
+			mfc_ctx_err("[BUFCON] too many buffers in batch (%d)\n", j);
+			goto err_get_daddr;
+		}
+
 		mfc_buf->dmabufs[j][plane] = dmabuf_container_get_buffer(bufcon_dmabuf, i);
-		if (IS_ERR(mfc_buf->dmabufs[i][plane])) {
+		if (IS_ERR(mfc_buf->dmabufs[j][plane])) {
 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
 				"[BUFCON] Failed to get dma_buf (err %ld)",
-				PTR_ERR(mfc_buf->dmabufs[i][plane]));
+				PTR_ERR(mfc_buf->dmabufs[j][plane]));
 			mfc_ctx_err("%s", dev->dev_crash_info);
 			call_dop(dev, dump_and_stop_debug_mode, dev);
+			mfc_buf->dmabufs[j][plane] = NULL;
 			goto err_get_daddr;
 		}
 
-		mfc_buf->attachments[j][plane] = dma_buf_attach(mfc_buf->dmabufs[i][plane], dev->device);
-		if (IS_ERR(mfc_buf->attachments[i][plane])) {
+		mfc_buf->attachments[j][plane] =
+			dma_buf_attach(mfc_buf->dmabufs[j][plane], dev->device);
+		if (IS_ERR(mfc_buf->attachments[j][plane])) {
 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
 				"[BUFCON] Failed to get dma_buf_attach (err %ld)",
-				PTR_ERR(mfc_buf->attachments[i][plane]));
+				PTR_ERR(mfc_buf->attachments[j][plane]));
 			mfc_ctx_err("%s", dev->dev_crash_info);
 			call_dop(dev, dump_and_stop_debug_mode, dev);
+			mfc_buf->attachments[j][plane] = NULL;
+			mfc_buf->num_valid_bufs = j + 1;
 			goto err_get_daddr;
 		}
 
-		mfc_buf->addr[j][plane] = ion_iovmm_map(mfc_buf->attachments[i][plane], 0,
+		mfc_buf->addr[j][plane] = ion_iovmm_map(mfc_buf->attachments[j][plane], 0,
 				raw->plane_size[plane], DMA_BIDIRECTIONAL, 0);
-		if (IS_ERR_VALUE(mfc_buf->addr[i][plane])) {
+		if (IS_ERR_VALUE(mfc_buf->addr[j][plane])) {
 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
 				"[BUFCON] Failed to allocate iova (err %pa)",
-				&mfc_buf->addr[i][plane]);
+				&mfc_buf->addr[j][plane]);
 			mfc_ctx_err("%s", dev->dev_crash_info);
 			call_dop(dev, dump_and_stop_debug_mode, dev);
+			mfc_buf->addr[j][plane] = 0;
+			mfc_buf->num_valid_bufs = j + 1;
 			goto err_get_daddr;
 		}
 
@@ -334,6 +345,7 @@ int mfc_bufcon_get_daddr(struct mfc_ctx *ctx, struct mfc_buf *mfc_buf,
 	return 0;
 
 err_get_daddr:
+	mfc_buf->num_valid_bufs = max(mfc_buf->num_valid_bufs, j);
 	mfc_bufcon_put_daddr(ctx, mfc_buf, plane);
 	return -1;
 }
@@ -495,10 +507,11 @@ void mfc_put_iovmm(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_planes, i
 	}
 }
 
-void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table *dpb)
+int mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table *dpb)
 {
 	struct mfc_dev *dev = ctx->dev;
 	int i, mem_get_count = 0;
+	int ret = -ENOMEM;
 	struct mfc_buf *mfc_buf = vb_to_mfc_buf(vb);
 	int index = mfc_buf->dpb_index;
 
@@ -517,16 +530,16 @@ void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table 
 
 		dpb[index].dmabufs[i] = dma_buf_get(vb->planes[i].m.fd);
 		if (IS_ERR(dpb[index].dmabufs[i])) {
-			mfc_ctx_err("[IOVMM] Failed to dma_buf_get (err %ld)\n",
-					PTR_ERR(dpb[index].dmabufs[i]));
+			ret = PTR_ERR(dpb[index].dmabufs[i]);
+			mfc_ctx_err("[IOVMM] Failed to dma_buf_get (err %d)\n", ret);
 			dpb[index].dmabufs[i] = NULL;
 			goto err_iovmm;
 		}
 
 		dpb[index].attach[i] = dma_buf_attach(dpb[index].dmabufs[i], dev->device);
 		if (IS_ERR(dpb[index].attach[i])) {
-			mfc_ctx_err("[IOVMM] Failed to get dma_buf_attach (err %ld)\n",
-					PTR_ERR(dpb[index].attach[i]));
+			ret = PTR_ERR(dpb[index].attach[i]);
+			mfc_ctx_err("[IOVMM] Failed to get dma_buf_attach (err %d)\n", ret);
 			dpb[index].attach[i] = NULL;
 			goto err_iovmm;
 		}
@@ -536,8 +549,8 @@ void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table 
 				DMA_BIDIRECTIONAL);
 		dma_resv_unlock(dpb[index].dmabufs[i]->resv);
 		if (IS_ERR(dpb[index].sgt[i])) {
-			mfc_ctx_err("[IOVMM] Failed to get sgt (err %ld)\n",
-					PTR_ERR(dpb[index].sgt[i]));
+			ret = PTR_ERR(dpb[index].sgt[i]);
+			mfc_ctx_err("[IOVMM] Failed to get sgt (err %d)\n", ret);
 			dpb[index].sgt[i] = NULL;
 			goto err_iovmm;
 		}
@@ -547,6 +560,7 @@ void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table 
 			mfc_ctx_err("[IOVMM] Failed to get iova (err 0x%p)\n",
 					&dpb[index].addr[i]);
 			dpb[index].addr[i] = 0;
+			ret = -EINVAL;
 			goto err_iovmm;
 		}
 
@@ -564,11 +578,12 @@ void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table 
 	MFC_TRACE_CTX("DPB[%d] fd: %d addr: %#llx get(%d)\n",
 			index, dpb[index].fd[0], dpb[index].addr[0], dpb[index].mapcnt);
 
-	return;
+	return 0;
 
 err_iovmm:
 	dpb[index].mapcnt++;
 	mfc_put_iovmm(ctx, dpb, mem_get_count, index);
+	return ret;
 }
 
 void mfc_init_dpb_table(struct mfc_ctx *ctx)
@@ -729,6 +744,7 @@ void mfc_check_iova(struct mfc_dev *dev)
 	struct mfc_platdata *pdata = dev->pdata;
 	struct mfc_ctx *ctx;
 	unsigned long total_iova = 0;
+	unsigned long flags;
 
 	if (!pdata->iova_threshold)
 		return;
@@ -738,9 +754,11 @@ void mfc_check_iova(struct mfc_dev *dev)
 	 * OMX: extra buffer 5, platform buffer 3
 	 * Codec2: platform buffer 8
 	 */
+	spin_lock_irqsave(&dev->ctx_list_lock, flags);
 	list_for_each_entry(ctx, &dev->ctx_list, list)
 		total_iova += (ctx->raw_buf.total_plane_size *
 				(ctx->dpb_count + MFC_EXTRA_DPB + 3)) / 1024;
+	spin_unlock_irqrestore(&dev->ctx_list_lock, flags);
 
 	if (total_iova > (pdata->iova_threshold * 1024))
 		dev->skip_lazy_unmap = 1;

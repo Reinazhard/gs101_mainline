@@ -63,14 +63,17 @@ static inline void mfc_mem_buf_prepare(struct vb2_buffer *vb, int stream)
 					DMA_TO_DEVICE : DMA_FROM_DEVICE;
 
 	for (i = 0; i < vb->num_planes; i++) {
+		unsigned int payload = vb2_get_plane_payload(vb, i);
+
 		dbuf = vb->planes[i].dbuf;
 
 		/* check for partial cache flush support */
 		ret = -ENOTSUPP;
-		if (stream && dbuf->ops->end_cpu_access_partial)
+		if (stream && dbuf->ops->end_cpu_access_partial &&
+		    payload > vb->planes[i].data_offset)
 			ret = dma_buf_end_cpu_access_partial(dbuf, dir,
 				vb->planes[i].data_offset,
-				(vb2_get_plane_payload(vb, i) - vb->planes[i].data_offset));
+				payload - vb->planes[i].data_offset);
 
 		if (ret < 0)
 			dma_buf_end_cpu_access(dbuf, dir);
@@ -86,14 +89,17 @@ static inline void mfc_mem_buf_finish(struct vb2_buffer *vb, int stream)
 		return;
 
 	for (i = 0; i < vb->num_planes; i++) {
+		unsigned int payload = vb2_get_plane_payload(vb, i);
+
 		dbuf = vb->planes[i].dbuf;
 
 		/* check for partial cache flush support */
 		ret = -ENOTSUPP;
-		if (stream && dbuf->ops->begin_cpu_access_partial)
+		if (stream && dbuf->ops->begin_cpu_access_partial &&
+		    payload > vb->planes[i].data_offset)
 			ret = dma_buf_begin_cpu_access_partial(dbuf, DMA_FROM_DEVICE,
 				vb->planes[i].data_offset,
-				(vb2_get_plane_payload(vb, i) - vb->planes[i].data_offset));
+				payload - vb->planes[i].data_offset);
 
 		if (ret < 0)
 			dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
@@ -187,7 +193,7 @@ static inline int mfc_bufcon_get_daddr(struct mfc_ctx *ctx, struct mfc_buf *mfc_
 void mfc_put_iovmm(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_planes, int index);
 void mfc_put_iovmm_deferred(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_planes, int index);
 void mfc_dpb_unmap_worker(struct work_struct *work);
-void mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table *dpb);
+int mfc_get_iovmm(struct mfc_ctx *ctx, struct vb2_buffer *vb, struct dpb_table *dpb);
 void mfc_init_dpb_table(struct mfc_ctx *ctx);
 void mfc_cleanup_iovmm(struct mfc_ctx *ctx);
 void mfc_cleanup_iovmm_except_used(struct mfc_ctx *ctx);

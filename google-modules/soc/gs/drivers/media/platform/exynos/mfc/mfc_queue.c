@@ -858,7 +858,7 @@ void mfc_store_dpb(struct mfc_ctx *ctx, struct vb2_buffer *vb)
 	}
 
 	if (!dec->dpb[index].mapcnt) {
-		mfc_get_iovmm(ctx, vb, dec->dpb);
+		ret = mfc_get_iovmm(ctx, vb, dec->dpb);
 	} else {
 		if (dec->dpb[index].paddr == mfc_buf->paddr) {
 			mfc_debug(2, "[DPB] DPB[%d] is same %pap(used: %#lx)\n",
@@ -869,6 +869,7 @@ void mfc_store_dpb(struct mfc_ctx *ctx, struct vb2_buffer *vb)
 					"[DPB] wrong assign dpb index\n");
 			mfc_ctx_err("%s", dev->dev_crash_info);
 			call_dop(dev, dump_and_stop_debug_mode, dev);
+			ret = -EINVAL;
 		}
 	}
 
