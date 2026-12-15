@@ -235,7 +235,7 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 					   NULL);
 
 		ret = trusty_std_call_inner(dev, smcnr, a0, a1, a2);
-		if (ret == SM_ERR_PANIC) {
+		if ((s32)ret == SM_ERR_PANIC) {
 			char *panic_msg;
 
 			s->trusty_panicked = true;
@@ -261,7 +261,7 @@ static unsigned long trusty_std_call_helper(struct device *dev,
 
 		atomic_notifier_call_chain(&s->notifier, TRUSTY_CALL_RETURNED,
 					   NULL);
-		if (ret == SM_ERR_INTERRUPTED) {
+		if ((s32)ret == SM_ERR_INTERRUPTED) {
 			/*
 			 * Make sure this cpu will eventually re-enter trusty
 			 * even if the std_call resumes on another cpu.
@@ -831,6 +831,9 @@ static void trusty_free_msg_buf(struct trusty_state *s, struct device *dev)
 {
 	struct smc_ret8 smc_ret;
 
+	if (s->api_version < TRUSTY_API_VERSION_MEM_OBJ)
+		return;
+
 	smc_ret = trusty_smc8(SMC_FC_FFA_RXTX_UNMAP, 0, 0, 0, 0, 0, 0, 0);
 	if (smc_ret.r0 != SMC_FC_FFA_SUCCESS) {
 		dev_err(s->dev, "%s: SMC_FC_FFA_RXTX_UNMAP failed 0x%lx 0x%lx 0x%lx\n",
@@ -991,11 +994,11 @@ static void trusty_adjust_nice_nopreempt(struct trusty_state *s, bool do_nop)
 	}
 
 	/* trace entry only if changing */
-	if (req_nice != cur_nice)
+	if (req_nice != cur_nice) {
 		trace_trusty_change_cpu_nice(cur_nice, req_nice, cause_id);
-
-	/* tell Linux the desired priority */
-	set_user_nice(current, req_nice);
+		/* tell Linux the desired priority */
+		set_user_nice(current, req_nice);
+	}
 
 	local_irq_restore(flags);
 }
@@ -1244,18 +1247,18 @@ static int trusty_probe(struct platform_device *pdev)
 		kthread_park(tw->nop_thread);
 	}
 
-	ret = cpuhp_state_add_instance(trusty_cpuhp_slot, &s->cpuhp_node);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "cpuhp_state_add_instance failed %d\n",
-			ret);
-		goto err_add_cpuhp_instance;
-	}
-
 	ret = trusty_alloc_sched_share(&pdev->dev, &s->trusty_sched_share_state);
 	if (ret) {
 		dev_err(s->dev, "%s: unabled to allocate sched memory (%d)\n",
 				__func__, ret);
 		goto err_alloc_sched_share;
+	}
+
+	ret = cpuhp_state_add_instance(trusty_cpuhp_slot, &s->cpuhp_node);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "cpuhp_state_add_instance failed %d\n",
+			ret);
+		goto err_add_cpuhp_instance;
 	}
 
 	ret = of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
@@ -1272,25 +1275,26 @@ static int trusty_probe(struct platform_device *pdev)
 	return 0;
 
 err_add_children:
-	trusty_free_sched_share(s->trusty_sched_share_state);
-err_alloc_sched_share:
+	device_for_each_child(&pdev->dev, NULL, trusty_remove_child);
 	cpuhp_state_remove_instance(trusty_cpuhp_slot, &s->cpuhp_node);
 err_add_cpuhp_instance:
+err_alloc_sched_share:
 err_thread_create:
 	for_each_possible_cpu(cpu) {
 		struct trusty_work *tw = per_cpu_ptr(s->nop_works, cpu);
 
-		if (!IS_ERR(tw->nop_thread))
+		if (!IS_ERR_OR_NULL(tw->nop_thread))
 			kthread_stop(tw->nop_thread);
 	}
 	free_percpu(s->nop_works);
+	if (s->trusty_sched_share_state)
+		trusty_free_sched_share(s->trusty_sched_share_state);
 err_alloc_works:
 	trusty_free_msg_buf(s, &pdev->dev);
 err_init_msg_buf:
 err_api_version:
 	s->dev->dma_parms = NULL;
 	kfree(s->version_str);
-	device_for_each_child(&pdev->dev, NULL, trusty_remove_child);
 	mutex_destroy(&s->share_memory_msg_lock);
 	mutex_destroy(&s->smc_lock);
 	kfree(s);
@@ -1331,7 +1335,7 @@ static const struct of_device_id trusty_of_match[] = {
 	{},
 };
 
-MODULE_DEVICE_TABLE(trusty, trusty_of_match);
+MODULE_DEVICE_TABLE(of, trusty_of_match);
 
 static struct platform_driver trusty_driver = {
 	.probe = trusty_probe,
