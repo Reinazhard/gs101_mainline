@@ -528,6 +528,7 @@ struct kbase_jd_atom {
 
 	u16 nr_extres;
 	struct kbase_va_region **extres;
+	struct kbase_va_region *extres_inline[8];
 
 	u32 device_nr;
 	u64 jc;

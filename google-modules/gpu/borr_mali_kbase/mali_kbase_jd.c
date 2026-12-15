@@ -169,7 +169,8 @@ static void kbase_jd_post_external_resources(struct kbase_jd_atom *katom)
 		while (res_no-- > 0) {
 			kbase_unmap_external_resource(katom->kctx, katom->extres[res_no]);
 		}
-		kfree(katom->extres);
+		if (katom->extres != katom->extres_inline)
+			kfree(katom->extres);
 		katom->extres = NULL;
 	}
 	kbase_gpu_vm_unlock(katom->kctx);
@@ -186,6 +187,7 @@ static int kbase_jd_pre_external_resources(struct kbase_jd_atom *katom,
 {
 	int err = -EINVAL;
 	u32 res_no;
+	struct base_external_resource input_extres_stack[8];
 	struct base_external_resource *input_extres;
 	size_t copy_size;
 
@@ -196,14 +198,23 @@ static int kbase_jd_pre_external_resources(struct kbase_jd_atom *katom,
 	if (!katom->nr_extres)
 		return -EINVAL;
 
-	katom->extres = kmalloc_array(katom->nr_extres, sizeof(*katom->extres), GFP_KERNEL);
-	if (!katom->extres)
-		return -ENOMEM;
+	if (katom->nr_extres <= ARRAY_SIZE(katom->extres_inline)) {
+		katom->extres = katom->extres_inline;
+		input_extres = input_extres_stack;
+	} else {
+		katom->extres = kmalloc_array(katom->nr_extres,
+					      sizeof(*katom->extres),
+					      GFP_KERNEL);
+		if (!katom->extres)
+			return -ENOMEM;
 
-	input_extres = kmalloc_array(katom->nr_extres, sizeof(*input_extres), GFP_KERNEL);
-	if (!input_extres) {
-		err = -ENOMEM;
-		goto failed_input_alloc;
+		input_extres = kmalloc_array(katom->nr_extres,
+					     sizeof(*input_extres),
+					     GFP_KERNEL);
+		if (!input_extres) {
+			err = -ENOMEM;
+			goto failed_input_alloc;
+		}
 	}
 
 	if (check_mul_overflow(sizeof(*input_extres), (size_t)katom->nr_extres, &copy_size)) {
@@ -254,7 +265,8 @@ static int kbase_jd_pre_external_resources(struct kbase_jd_atom *katom,
 	up_read(kbase_mem_get_process_mmap_lock());
 
 	/* Free the buffer holding data from userspace */
-	kfree(input_extres);
+	if (input_extres != input_extres_stack)
+		kfree(input_extres);
 
 	/* all done OK */
 	return 0;
@@ -275,9 +287,11 @@ failed_loop:
 	up_read(kbase_mem_get_process_mmap_lock());
 
 failed_input_copy:
-	kfree(input_extres);
+	if (input_extres != input_extres_stack)
+		kfree(input_extres);
 failed_input_alloc:
-	kfree(katom->extres);
+	if (katom->extres != katom->extres_inline)
+		kfree(katom->extres);
 	katom->extres = NULL;
 	return err;
 }
