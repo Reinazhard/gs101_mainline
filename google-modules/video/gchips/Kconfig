@@ -6,8 +6,7 @@ comment "BigWave video codec"
 
 config BIGWAVE
 	tristate "BigWave video codec"
-	depends on EXYNOS_BTS
+	depends on EXYNOS_BTS && PM
 	default n
-	select PM
 	help
 	Driver for BigWave video codec
