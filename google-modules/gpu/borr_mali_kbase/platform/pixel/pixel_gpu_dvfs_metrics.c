@@ -43,7 +43,7 @@ static unsigned long get_gpu_clk_rate(struct kbase_device *kbdev, void *gpu_clk_
 	struct gpu_dvfs_clk *clk = gpu_clk_handle;
 
 	if (clk->index < GPU_DVFS_CLK_COUNT)
-		return pc->dvfs.table[pc->dvfs.level_target].clk[clk->index] * 1000;
+		return pc->dvfs.table[READ_ONCE(pc->dvfs.level_target)].clk[clk->index] * 1000;
 
 	WARN_ONCE(1, "Clock rate requested for invalid clock index: %u\n", clk->index);
 	return 0;
@@ -80,27 +80,18 @@ struct kbase_clk_rate_trace_op_conf pixel_clk_rate_trace_ops = {
  * @new_level:   The level the GPU has just been moved to.
  * @power_state: The current GPU power state.
  */
-static void gpu_dvfs_metrics_trace_clock(struct kbase_device *kbdev, int old_level, int new_level,
-	bool power_state)
+static void gpu_dvfs_metrics_trace_clock(struct kbase_device *kbdev, int old_level, int new_level)
 {
 	struct pixel_context *pc = kbdev->platform_context;
 	struct kbase_gpu_clk_notifier_data nd;
 	int c;
-	int clks[GPU_DVFS_CLK_COUNT];
 
 	for (c = 0; c < GPU_DVFS_CLK_COUNT; c++) {
-		clks[c] = 0;
-
-		if (power_state) {
-			clks[c] = pc->dvfs.table[new_level].clk[c];
-
-			nd.gpu_clk_handle = &(pc->dvfs.clks[c]);
-			nd.old_rate = pc->dvfs.table[old_level].clk[c] * 1000;
-			nd.new_rate = pc->dvfs.table[new_level].clk[c] * 1000;
-			blocking_notifier_call_chain(&pc->dvfs.clks[c].notifier,
-				POST_RATE_CHANGE, &nd);
-		}
-
+		nd.gpu_clk_handle = &(pc->dvfs.clks[c]);
+		nd.old_rate = pc->dvfs.table[old_level].clk[c] * 1000;
+		nd.new_rate = pc->dvfs.table[new_level].clk[c] * 1000;
+		blocking_notifier_call_chain(&pc->dvfs.clks[c].notifier,
+			POST_RATE_CHANGE, &nd);
 	}
 }
 
@@ -145,11 +136,13 @@ void gpu_dvfs_metrics_update(struct kbase_device *kbdev, int old_level, int new_
 	const u64 prev = pc->dvfs.metrics.last_time;
 	u64 curr = ktime_get_ns();
 	unsigned long flags;
+	bool was_powered;
 
 	lockdep_assert_held(&pc->dvfs.lock);
 
 	/* Grab the lock before modifying the entry upon a dvfs event. */
 	spin_lock_irqsave(&pc->dvfs.metrics.lock, flags);
+	was_powered = pc->dvfs.metrics.last_power_state;
 
 	if (pc->dvfs.metrics.last_power_state) {
 		if (power_state) {
@@ -190,10 +183,11 @@ void gpu_dvfs_metrics_update(struct kbase_device *kbdev, int old_level, int new_
 
 	pc->dvfs.metrics.last_power_state = power_state;
 	pc->dvfs.metrics.last_time = curr;
-	pc->dvfs.metrics.last_level = new_level;
+	pc->dvfs.metrics.last_level = power_state ? new_level : old_level;
 	spin_unlock_irqrestore(&pc->dvfs.metrics.lock, flags);
 
-	gpu_dvfs_metrics_trace_clock(kbdev, old_level, new_level, power_state);
+	if (power_state && (!was_powered || old_level != new_level))
+		gpu_dvfs_metrics_trace_clock(kbdev, old_level, new_level);
 }
 
 /**
@@ -211,7 +205,7 @@ static struct gpu_dvfs_metrics_uid_stats *gpu_dvfs_create_uid_stats(struct pixel
 
 	lockdep_assert_held(&pc->kbdev->kctx_list_lock);
 
-	ret = kzalloc(sizeof(struct gpu_dvfs_metrics_uid_stats), GFP_KERNEL);
+	ret = kzalloc_obj(*ret, GFP_KERNEL);
 	if (ret == NULL)
 		return ERR_PTR(-ENOMEM);
 
@@ -268,7 +262,7 @@ int gpu_dvfs_kctx_init(struct kbase_context *kctx)
 	struct pixel_platform_data *pd = kctx->platform_data;
 	/* Get UID from task_struct */
 	kuid_t uid = current_cred()->uid;
-	u8 uid_hash;
+	u32 uid_hash;
 	unsigned long flags;
 	struct gpu_dvfs_metrics_uid_stats *entry;
 	struct gpu_dvfs_metrics_uid_stats *stats = NULL;
@@ -332,8 +326,7 @@ void gpu_dvfs_kctx_term(struct kbase_context *kctx)
 	struct pixel_platform_data *pd = kctx->platform_data;
 	struct gpu_dvfs_metrics_uid_stats *stats = pd->stats;
 
-	atomic_dec(&stats->active_kctx_count);
-	WARN_ON(atomic_read(&stats->active_kctx_count) < 0);
+	WARN_ON(atomic_dec_return(&stats->active_kctx_count) < 0);
 }
 
 int gpu_dvfs_metrics_init(struct kbase_device *kbdev)
