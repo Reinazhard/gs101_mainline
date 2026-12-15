@@ -17,6 +17,8 @@
 #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
 
 /* Linux includes */
+#include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/of.h>
 
 /* SOC includes */
@@ -52,16 +54,19 @@
  *
  * Return: The virtual address mapped to the physical address, or zero.
  */
-static u64 pixel_gpu_itmon_search_pgd(struct kbase_mmu_mode const *mmu_mode,
-	int level, phys_addr_t pa_pgd, phys_addr_t pa_search, u64 va_prefix)
+static bool pixel_gpu_itmon_search_pgd(struct kbase_mmu_mode const *mmu_mode,
+	int level, phys_addr_t pa_pgd, phys_addr_t pa_search, u64 va_prefix,
+	u64 *va_out)
 {
-	u64 va_found = 0;
+	bool found = false;
+	const u64 *entry;
 	int i;
 
+	if (!pfn_valid(PFN_DOWN(pa_pgd)))
+		return false;
+
 	/* Map the page */
-	const u64 *entry = kmap(pfn_to_page(PFN_DOWN(pa_pgd)));
-	if (!entry)
-		return 0;
+	entry = kmap_local_page(pfn_to_page(PFN_DOWN(pa_pgd)));
 
 	/* Shift the VA prefix left to make room for this new level */
 	va_prefix <<= KBASE_MMU_PAGE_ENTRIES_LOG2;
@@ -78,9 +83,9 @@ static u64 pixel_gpu_itmon_search_pgd(struct kbase_mmu_mode const *mmu_mode,
 
 			/* Recurse into it */
 			if (pa_next) {
-				va_found = pixel_gpu_itmon_search_pgd(mmu_mode, level + 1,
-					pa_next, pa_search, va_prefix);
-				if (va_found)
+				found = pixel_gpu_itmon_search_pgd(mmu_mode, level + 1,
+					pa_next, pa_search, va_prefix, va_out);
+				if (found)
 					break;
 			}
 
@@ -104,8 +109,9 @@ static u64 pixel_gpu_itmon_search_pgd(struct kbase_mmu_mode const *mmu_mode,
 				    (pa_search < (pa_start + block_size))) {
 
 					/* Combine translated and non-translated address bits */
-					va_found = (va_prefix * block_size) +
-					           (pa_search % block_size);
+					*va_out = (va_prefix * block_size) +
+						  (pa_search % block_size);
+					found = true;
 					break;
 				}
 			}
@@ -115,31 +121,32 @@ static u64 pixel_gpu_itmon_search_pgd(struct kbase_mmu_mode const *mmu_mode,
 		va_prefix++;
 	}
 
-	kunmap(pfn_to_page(PFN_DOWN(pa_pgd)));
+	kunmap_local(entry);
 
-	return va_found;
+	return found;
 }
 
 /**
  * pixel_gpu_itmon_search_page_table() - Search a page table for a PA.
  *
- * @kbdev: The &struct kbase_device.
- * @table: The &struct kbase_mmu_table to search.
- * @pa:    The physical address to search for.
+ * @kbdev:  The &struct kbase_device.
+ * @table:  The &struct kbase_mmu_table to search.
+ * @pa:     The physical address to search for.
+ * @va_out: Output virtual address if found.
  *
- * Return: The virtual address mapped to the physical address, or zero.
+ * Return: True if the physical address was found in the page table.
  */
-static u64 pixel_gpu_itmon_search_page_table(struct kbase_device *kbdev,
-	struct kbase_mmu_table* table, phys_addr_t pa)
+static bool pixel_gpu_itmon_search_page_table(struct kbase_device *kbdev,
+	struct kbase_mmu_table *table, phys_addr_t pa, u64 *va_out)
 {
-	u64 va;
+	bool found;
 
 	rt_mutex_lock(&table->mmu_lock);
-	va = pixel_gpu_itmon_search_pgd(kbdev->mmu_mode, MIDGARD_MMU_TOPLEVEL,
-		table->pgd, pa, 0);
+	found = pixel_gpu_itmon_search_pgd(kbdev->mmu_mode, MIDGARD_MMU_TOPLEVEL,
+		table->pgd, pa, 0, va_out);
 	rt_mutex_unlock(&table->mmu_lock);
 
-	return va;
+	return found;
 }
 
 /**
@@ -153,18 +160,16 @@ static u64 pixel_gpu_itmon_search_page_table(struct kbase_device *kbdev,
 static bool pixel_gpu_itmon_search_context(struct pixel_context *pc,
 	struct kbase_context *kctx)
 {
-	u64 va = pixel_gpu_itmon_search_page_table(pc->kbdev, &kctx->mmu,
-		pc->itmon.pa);
+	u64 va = 0;
 
 	/* If a mapping was found */
-	if (va) {
+	if (pixel_gpu_itmon_search_page_table(pc->kbdev, &kctx->mmu,
+		pc->itmon.pa, &va)) {
 		/* Get the task from the context */
-		struct pid *pid_struct;
 		struct task_struct *task;
 
 		rcu_read_lock();
-		pid_struct = find_get_pid(kctx->pid);
-		task = pid_task(pid_struct, PIDTYPE_PID);
+		task = pid_task(find_vpid(kctx->pid), PIDTYPE_PID);
 
 		/* And report it */
 		dev_err(pc->kbdev->dev,
@@ -173,7 +178,6 @@ static bool pixel_gpu_itmon_search_context(struct pixel_context *pc,
 			pc->itmon.pa, task ? task->comm : "[null task]", kctx->pid, va,
 			kctx->as_nr);
 
-		put_pid(pid_struct);
 		rcu_read_unlock();
 
 		return true;
@@ -277,7 +281,7 @@ static int pixel_gpu_itmon_notifier(struct notifier_block *nb,
 	struct itmon_notifier *itmon_info = nb_data;
 
 	/* Filter out non-GPU ports */
-	if ((!itmon_info->port) ||
+	if (!itmon_info || !itmon_info->port ||
 	    (strncmp(itmon_info->port, "GPU", 3) &&
 	     strncmp(itmon_info->port, "G3D", 3)))
 		return NOTIFY_OK;
