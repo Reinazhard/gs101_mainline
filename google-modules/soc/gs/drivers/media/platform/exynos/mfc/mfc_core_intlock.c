@@ -63,7 +63,7 @@ void mfc_release_core_intlock(struct mfc_core_ctx *core_ctx)
 
 	mutex_lock(&ctx->intlock.core_mutex);
 
-	if (!ctx->intlock.lock) {
+	if (!ctx->intlock.lock || !(ctx->intlock.bits & (1UL << core->id))) {
 		mfc_debug(4, "[2CORE] have been didn't get intlock\n");
 		mutex_unlock(&ctx->intlock.core_mutex);
 		return;
@@ -73,10 +73,11 @@ void mfc_release_core_intlock(struct mfc_core_ctx *core_ctx)
 	mfc_debug(3, "[2CORE] release core int lock\n");
 
 	for (i = 0; i < dev->num_core; i++) {
-		if (ctx->intlock.pending & (1 << i)) {
+		if (ctx->intlock.pending & (1UL << i)) {
 			pending_core = dev->core[i];
 			clear_bit(i, &ctx->intlock.pending);
 			mfc_debug(2, "[2CORE] interrupt pending clear\n");
+			break;
 		}
 	}
 
