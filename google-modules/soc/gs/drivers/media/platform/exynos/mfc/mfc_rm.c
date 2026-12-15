@@ -21,6 +21,7 @@
 #include "mfc_sync.h"
 #include "mfc_queue.h"
 #include "mfc_mem.h"
+#include "mfc_core_ops.h"
 
 static void __mfc_rm_request_butler(struct mfc_dev *dev, struct mfc_ctx *ctx)
 {
@@ -188,6 +189,7 @@ static int __mfc_rm_move_core_running(struct mfc_ctx *ctx, int to_core_num, int 
 	struct mfc_core *to_core = dev->core[to_core_num];
 	struct mfc_core *from_core = dev->core[from_core_num];
 	struct mfc_core_ctx *core_ctx;
+	bool to_core_init = false;
 	int is_to_core = 0;
 	int ret = 0;
 
@@ -233,9 +235,7 @@ static int __mfc_rm_move_core_running(struct mfc_ctx *ctx, int to_core_num, int 
 		mfc_ctx_err("Failed to instance move init\n");
 		goto err_migrate;
 	}
-
-	kfree(to_core->core_ctx[ctx->num]);
-	ctx->op_core_num[MFC_CORE_MAIN] = MFC_CORE_INVALID;
+	to_core_init = true;
 
 	/* 3. Set F/W and ctx address on MFC1 */
 	if (ctx->is_drm)
@@ -255,6 +255,7 @@ static int __mfc_rm_move_core_running(struct mfc_ctx *ctx, int to_core_num, int 
 	mfc_debug(3, "[RMLB] move and close instance on from_core-%d\n", from_core->id);
 	MFC_TRACE_RM("[c:%d] move and close inst_no %d\n", ctx->num, core_ctx->inst_no);
 
+	kfree(to_core->core_ctx[ctx->num]);
 	ctx->op_core_num[MFC_CORE_MAIN] = to_core->id;
 	to_core->core_ctx[ctx->num] = core_ctx;
 	core_ctx->core = to_core;
@@ -281,6 +282,9 @@ static int __mfc_rm_move_core_running(struct mfc_ctx *ctx, int to_core_num, int 
 	return 0;
 
 err_migrate:
+	if (to_core_init)
+		mfc_core_instance_move_to_err(to_core, ctx);
+	ctx->op_core_num[MFC_CORE_MAIN] = from_core_num;
 	mfc_change_state(core_ctx, MFCINST_RUNNING);
 	mfc_core_release_hwlock_dev(from_core);
 	if (is_to_core)
@@ -873,9 +877,11 @@ void mfc_rm_load_balancing(struct mfc_ctx *ctx, int load_add)
 			core_num = __mfc_rm_get_core_num_by_load(dev, tmp_ctx);
 			if (IS_MULTI_MODE(tmp_ctx)) {
 				core = mfc_get_main_core(dev, tmp_ctx);
-				core->total_mb += tmp_ctx->weighted_mb;
+				if (core)
+					core->total_mb += tmp_ctx->weighted_mb;
 				core = mfc_get_sub_core(dev, tmp_ctx);
-				core->total_mb += tmp_ctx->weighted_mb;
+				if (core)
+					core->total_mb += tmp_ctx->weighted_mb;
 				mfc_debug(3, "[RMLB] ctx[%d] fix load both core\n",
 						tmp_ctx->num);
 				MFC_TRACE_RM("[c:%d] fix load both core\n", tmp_ctx->num);
@@ -889,7 +895,8 @@ void mfc_rm_load_balancing(struct mfc_ctx *ctx, int load_add)
 					dev->move_ctx[dev->move_ctx_cnt++] = tmp_ctx;
 				}
 				core = mfc_get_sub_core(dev, tmp_ctx);
-				core->total_mb += tmp_ctx->weighted_mb;
+				if (core)
+					core->total_mb += tmp_ctx->weighted_mb;
 				mfc_debug(3, "[RMLB] ctx[%d] fix load subcore\n",
 						tmp_ctx->num);
 				MFC_TRACE_RM("[c:%d] fix load subcore\n",
