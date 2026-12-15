@@ -361,6 +361,7 @@ struct pixel_context {
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
 		struct bcl_device *bcl_dev;
 		struct notifier_block qos_nb;
+		bool qos_nb_registered;
 #endif
 		struct pixel_rail_state_log *rail_state_log;
 		unsigned int firmware_idle_hysteresis_time_ms;

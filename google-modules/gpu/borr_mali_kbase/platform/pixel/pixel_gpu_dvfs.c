@@ -206,6 +206,13 @@ void gpu_dvfs_update_level_lock(struct kbase_device *kbdev,
 
 	lockdep_assert_held(&pc->dvfs.lock);
 
+	if (gpu_dvfs_level_lock_is_set(new_level_min))
+		new_level_min = clamp(new_level_min, pc->dvfs.level_max,
+				      pc->dvfs.level_min);
+	if (gpu_dvfs_level_lock_is_set(new_level_max))
+		new_level_max = clamp(new_level_max, pc->dvfs.level_max,
+				      pc->dvfs.level_min);
+
 	/* If both locks are set, ensure they are in the right order */
 	if (unlikely(gpu_dvfs_level_lock_is_set(new_level_min) &&
 		gpu_dvfs_level_lock_is_set(new_level_max)))
@@ -216,13 +223,13 @@ void gpu_dvfs_update_level_lock(struct kbase_device *kbdev,
 	 * order, invalidate the lock that is not being set.
 	 */
 	if (gpu_dvfs_level_lock_is_set(new_level_min)) {
-		curr->level_min = min(new_level_min, pc->dvfs.level_min);
+		curr->level_min = new_level_min;
 		if (curr->level_max > new_level_min)
 			curr->level_max = -1;
 	}
 
 	if (gpu_dvfs_level_lock_is_set(new_level_max)) {
-		curr->level_max = max(new_level_max, pc->dvfs.level_max);
+		curr->level_max = new_level_max;
 		if (curr->level_min < new_level_max)
 			curr->level_min = -1;
 	}
@@ -407,7 +414,7 @@ void gpu_dvfs_disable_updates(struct kbase_device *kbdev) {
 	mutex_lock(&pc->dvfs.lock);
 	/* TODO (289541794): guard all calls to gpu_dvfs_[en,dis]able_updates with PM state machine */
 	if (pc->dvfs.updates_enabled) {
-		pc->dvfs.updates_enabled = false;
+		WRITE_ONCE(pc->dvfs.updates_enabled, false);
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
 		if (set_acpm_tj_power_status(TZ_GPU, false))
 			dev_err(kbdev->dev, "Failed to set Tj power off status\n");
@@ -431,7 +438,7 @@ void gpu_dvfs_enable_updates(struct kbase_device *kbdev) {
 
 	mutex_lock(&pc->dvfs.lock);
 	if (!pc->dvfs.updates_enabled) {
-		pc->dvfs.updates_enabled = true;
+		WRITE_ONCE(pc->dvfs.updates_enabled, true);
 #if IS_ENABLED(CONFIG_SOC_ZUMA)
 		ATRACE_BEGIN("set_acpm_tj_power_status");
 		if (set_acpm_tj_power_status(TZ_GPU, true))
@@ -476,11 +483,14 @@ static void gpu_dvfs_control_worker(struct work_struct *data)
 int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation)
 {
 	struct pixel_context *pc = kbdev->platform_context;
-	int proc = raw_smp_processor_id();
-
-	trace_clock_set_rate("gpu_util", utilisation, proc);
+	int proc;
 
 	atomic_set(&pc->dvfs.util, utilisation);
+	if (!READ_ONCE(pc->dvfs.updates_enabled))
+		return 1;
+
+	proc = raw_smp_processor_id();
+	trace_clock_set_rate("gpu_util", utilisation, proc);
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 
 	return 1;
@@ -505,13 +515,16 @@ int kbase_platform_dvfs_event_mcu(struct kbase_device *kbdev, u32 utilisation,
 				  u32 mcu_utilisation)
 {
 	struct pixel_context *pc = kbdev->platform_context;
-	int proc = raw_smp_processor_id();
-
-	trace_clock_set_rate("gpu_util", utilisation, proc);
-	trace_clock_set_rate("mcu_util", mcu_utilisation, proc);
+	int proc;
 
 	atomic_set(&pc->dvfs.util, utilisation);
 	atomic_set(&pc->dvfs.mcu_util, mcu_utilisation);
+	if (!READ_ONCE(pc->dvfs.updates_enabled))
+		return 1;
+
+	proc = raw_smp_processor_id();
+	trace_clock_set_rate("gpu_util", utilisation, proc);
+	trace_clock_set_rate("mcu_util", mcu_utilisation, proc);
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 
 	return 1;
@@ -537,16 +550,20 @@ int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation,
 	u32 util_gl_share, u32 util_cl_share[2])
 {
 	struct pixel_context *pc = kbdev->platform_context;
-	int proc = raw_smp_processor_id();
+	int proc;
 
+	atomic_set(&pc->dvfs.util, utilisation);
+	atomic_set(&pc->dvfs.util_gl, util_gl_share);
+	atomic_set(&pc->dvfs.util_cl, util_cl_share[0] + util_cl_share[1]);
+	if (!READ_ONCE(pc->dvfs.updates_enabled))
+		return 1;
+
+	proc = raw_smp_processor_id();
 	/* TODO (b/187175695): Report this data via a custom ftrace event instead */
 	trace_clock_set_rate("gpu_util", utilisation, proc);
 	trace_clock_set_rate("gpu_util_gl", util_gl_share, proc);
 	trace_clock_set_rate("gpu_util_cl", util_cl_share[0] + util_cl_share[1], proc);
 
-	atomic_set(&pc->dvfs.util, utilisation);
-	atomic_set(&pc->dvfs.util_gl, util_gl_share);
-	atomic_set(&pc->dvfs.util_cl, util_cl_share[0] + util_cl_share[1]);
 	queue_work(pc->dvfs.control_wq, &pc->dvfs.control_work);
 
 	return 1;
@@ -633,6 +650,11 @@ static int validate_and_parse_dvfs_table(struct kbase_device *kbdev, int dvfs_ta
 	/* Get frequency -> voltage mapping */
 	for (c = 0; c < GPU_DVFS_CLK_COUNT; c++) {
 		level_count[c] = cal_dfs_get_lv_num(pc->dvfs.clks[c].cal_id);
+		if (level_count[c] <= 0 || level_count[c] > ARRAY_SIZE(vf_map[c])) {
+			dev_err(kbdev->dev, "invalid gpu%d ASV level count: %d\n",
+				c, level_count[c]);
+			goto err;
+		}
 		if (!cal_dfs_get_rate_asv_table(pc->dvfs.clks[c].cal_id, vf_map[c])) {
 			dev_err(kbdev->dev, "failed to get gpu%d ASV table\n", c);
 			goto err;
@@ -646,6 +668,11 @@ static int validate_and_parse_dvfs_table(struct kbase_device *kbdev, int dvfs_ta
 
 	dvfs_table_row_num = of_data_int_array[0];
 	dvfs_table_col_num = of_data_int_array[1];
+	if (dvfs_table_row_num <= 0 || dvfs_table_col_num < 10) {
+		dev_err(kbdev->dev, "DVFS table %d has invalid geometry %dx%d",
+			dvfs_table_num, dvfs_table_row_num, dvfs_table_col_num);
+		goto err;
+	}
 	dvfs_table_size = dvfs_table_row_num * dvfs_table_col_num;
 
 	if (dvfs_table_row_num > DVFS_TABLE_ROW_MAX) {
@@ -765,6 +792,11 @@ static int validate_and_parse_dvfs_table(struct kbase_device *kbdev, int dvfs_ta
 #endif /* CONFIG_CAL_IF */
 
 		idx += dvfs_table_col_num;
+	}
+
+	if (dvfs_table_row_num <= 0) {
+		dev_err(kbdev->dev, "DVFS table %d empty after filtering", dvfs_table_num);
+		goto err;
 	}
 
 	pc->dvfs.level_max = 0;
@@ -964,7 +996,7 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 	mutex_lock(&pc->dvfs.lock);
 	pc->dvfs.table_size = gpu_dvfs_update_asv_table(kbdev);
 	mutex_unlock(&pc->dvfs.lock);
-	if (pc->dvfs.table_size < 0) {
+	if (pc->dvfs.table_size <= 0) {
 		ret = -EINVAL;
 		goto done;
 	}
@@ -979,6 +1011,9 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 
 	/* Set up initial level state */
 	pc->dvfs.level = pc->dvfs.level_min;
+#if MALI_USE_CSF
+	pc->dvfs.level_before_headroom = pc->dvfs.level_min;
+#endif
 	pc->dvfs.level_target = pc->dvfs.level_min;
 	if (gpu_dvfs_set_initial_level(kbdev)) {
 		ret = -EINVAL;
@@ -1003,12 +1038,13 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 		pc->dvfs.tunable.mcu_down_util_scale_den = 1;
 	} else {
 		pc->dvfs.tunable.mcu_down_util_scale_num = of_data_int_array[0];
-		pc->dvfs.tunable.mcu_down_util_scale_den = of_data_int_array[1];
+		pc->dvfs.tunable.mcu_down_util_scale_den = of_data_int_array[1] ? : 1;
 	}
 #endif /* MALI_USE_CSF*/
 
 	/* Setup dvfs step up value */
-	if (of_property_read_u32(np, "gpu_dvfs_step_up_val", &pc->dvfs.step_up_val)) {
+	if (of_property_read_u32(np, "gpu_dvfs_step_up_val", &pc->dvfs.step_up_val) ||
+	    pc->dvfs.step_up_val <= 0) {
 		ret = -EINVAL;
 		goto done;
 	}
@@ -1062,9 +1098,17 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 	/* Initialize workqueues */
 	pc->dvfs.control_wq = alloc_ordered_workqueue("gpu-dvfs-control",
 						      WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!pc->dvfs.control_wq) {
+		ret = -ENOMEM;
+		goto fail_control_wq;
+	}
 	INIT_WORK(&pc->dvfs.control_work, gpu_dvfs_control_worker);
 
 	pc->dvfs.clockdown_wq = create_singlethread_workqueue("gpu-dvfs-clockdown");
+	if (!pc->dvfs.clockdown_wq) {
+		ret = -ENOMEM;
+		goto fail_clockdown_wq;
+	}
 	INIT_DELAYED_WORK(&pc->dvfs.clockdown_work, gpu_dvfs_clockdown_worker);
 
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
@@ -1072,17 +1116,23 @@ int gpu_dvfs_init(struct kbase_device *kbdev)
 	if (pc->pm.bcl_dev) {
 		pc->pm.qos_nb.notifier_call = google_bcl_callback;
 		exynos_pm_qos_add_notifier(PM_QOS_GPU_FREQ_MAX, &pc->pm.qos_nb);
+		pc->pm.qos_nb_registered = true;
 	}
 #endif
 	/* Initialization was successful */
 	goto done;
 
+fail_clockdown_wq:
+	destroy_workqueue(pc->dvfs.control_wq);
+	pc->dvfs.control_wq = NULL;
+fail_control_wq:
 #ifdef CONFIG_MALI_PIXEL_GPU_THERMAL
+	gpu_tmu_term(kbdev);
 fail_tmu_init:
+#endif /* CONFIG_MALI_PIXEL_GPU_THERMAL */
 #ifdef CONFIG_MALI_PIXEL_GPU_QOS
 	gpu_dvfs_qos_term(kbdev);
 #endif /* CONFIG_MALI_PIXEL_GPU_QOS */
-#endif /* CONFIG_MALI_PIXEL_GPU_THERMAL*/
 
 #ifdef CONFIG_MALI_PIXEL_GPU_QOS
 fail_qos_init:
@@ -1111,8 +1161,9 @@ void gpu_dvfs_term(struct kbase_device *kbdev)
 	cancel_work_sync(&pc->dvfs.control_work);
 	destroy_workqueue(pc->dvfs.control_wq);
 #if IS_ENABLED(CONFIG_GOOGLE_BCL)
-	if (pc->pm.bcl_dev) {
+	if (pc->pm.qos_nb_registered) {
 		exynos_pm_qos_remove_notifier(PM_QOS_GPU_FREQ_MAX, &pc->pm.qos_nb);
+		pc->pm.qos_nb_registered = false;
 	}
 #endif
 #ifdef CONFIG_MALI_PIXEL_GPU_THERMAL
