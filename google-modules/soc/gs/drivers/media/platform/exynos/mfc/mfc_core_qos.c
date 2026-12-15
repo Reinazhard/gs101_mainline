@@ -37,9 +37,15 @@ void mfc_core_perf_boost_enable(struct mfc_core *core)
 {
 	struct mfc_core_platdata *pdata = core->core_pdata;
 	struct mfc_qos_boost *qos_boost_table = pdata->qos_boost_table;
+	u32 mask = perf_boost_mode;
 	int i;
 
-	if (perf_boost_mode & MFC_PERF_BOOST_DVFS) {
+	if (core->perf_boost_mask || !mask)
+		return;
+
+	core->perf_boost_mask = mask;
+
+	if (mask & MFC_PERF_BOOST_DVFS) {
 		if (pdata->mfc_freq_control)
 			exynos_pm_qos_add_request(&core->qos_req_mfc,
 					PM_QOS_MFC_THROUGHPUT +
@@ -55,7 +61,7 @@ void mfc_core_perf_boost_enable(struct mfc_core *core)
 	}
 
 #ifdef CONFIG_MFC_USE_BTS
-	if (perf_boost_mode & MFC_PERF_BOOST_MO) {
+	if (mask & MFC_PERF_BOOST_MO) {
 		if (pdata->mo_control) {
 #ifdef CONFIG_MFC_NO_RENEWAL_BTS
 			bts_update_scen(BS_MFC_UHD_10BIT, 1);
@@ -69,7 +75,7 @@ void mfc_core_perf_boost_enable(struct mfc_core *core)
 	}
 #endif
 
-	if (perf_boost_mode & MFC_PERF_BOOST_CPU) {
+	if (mask & MFC_PERF_BOOST_CPU) {
 		for (i = 0; i < qos_boost_table->num_cluster; i++) {
 			exynos_pm_qos_add_request(&core->qos_req_cluster[i], PM_QOS_CLUSTER0_FREQ_MIN + (i * 2),
 					qos_boost_table->freq_cluster[i]);
@@ -82,9 +88,15 @@ void mfc_core_perf_boost_enable(struct mfc_core *core)
 void mfc_core_perf_boost_disable(struct mfc_core *core)
 {
 	struct mfc_core_platdata *pdata = core->core_pdata;
+	u32 mask = core->perf_boost_mask;
 	int i;
 
-	if (perf_boost_mode & MFC_PERF_BOOST_DVFS) {
+	if (!mask)
+		return;
+
+	core->perf_boost_mask = 0;
+
+	if (mask & MFC_PERF_BOOST_DVFS) {
 		if (pdata->mfc_freq_control)
 			exynos_pm_qos_remove_request(&core->qos_req_mfc);
 		exynos_pm_qos_remove_request(&core->qos_req_int);
@@ -93,7 +105,7 @@ void mfc_core_perf_boost_disable(struct mfc_core *core)
 	}
 
 #ifdef CONFIG_MFC_USE_BTS
-	if (perf_boost_mode & MFC_PERF_BOOST_MO) {
+	if (mask & MFC_PERF_BOOST_MO) {
 		if (pdata->mo_control) {
 #ifdef CONFIG_MFC_NO_RENEWAL_BTS
 			bts_update_scen(BS_MFC_UHD_10BIT, 0);
@@ -108,7 +120,7 @@ void mfc_core_perf_boost_disable(struct mfc_core *core)
 	}
 #endif
 
-	if (perf_boost_mode & MFC_PERF_BOOST_CPU) {
+	if (mask & MFC_PERF_BOOST_CPU) {
 		for (i = 0; i < pdata->qos_boost_table->num_cluster; i++) {
 			exynos_pm_qos_remove_request(&core->qos_req_cluster[i]);
 			mfc_core_debug(3, "[QoS][BOOST] CPU cluster[%d] off\n", i);
