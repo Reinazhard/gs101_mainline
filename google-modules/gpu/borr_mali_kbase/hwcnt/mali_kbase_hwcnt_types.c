@@ -109,15 +109,19 @@ int kbase_hwcnt_metadata_create(const struct kbase_hwcnt_description *desc,
 
 	kbase_hwcnt_cp_avail_mask(&metadata->avail_mask, &desc->avail_mask);
 
-	if (WARN_ON(size != offset))
+	if (WARN_ON(size != offset)) {
+		kfree(metadata);
 		return -EINVAL;
+	}
 
 	/* Due to the block alignment, there should be exactly one enable map
 	 * bit per 4 bytes in the dump buffer.
 	 */
 	if (WARN_ON(metadata->dump_buf_bytes !=
-		    (metadata->enable_map_bytes * BITS_PER_BYTE * KBASE_HWCNT_VALUE_BYTES)))
+		    (metadata->enable_map_bytes * BITS_PER_BYTE * KBASE_HWCNT_VALUE_BYTES))) {
+		kfree(metadata);
 		return -EINVAL;
+	}
 
 	*out_metadata = metadata;
 	return 0;
