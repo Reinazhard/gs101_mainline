@@ -12,40 +12,25 @@
 
 #include "bigo_prioq.h"
 
-static bool find_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst)
-{
-	int i;
-	struct bigo_job *curr;
-	struct bigo_inst *curr_inst;
-
-	for (i = 0; i < BO_MAX_PRIO; i++) {
-		list_for_each_entry(curr, &core->prioq.queue[i], list) {
-			curr_inst = container_of(curr, struct bigo_inst, job);
-			if (inst == curr_inst) {
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
 int enqueue_prioq(struct bigo_core *core, struct bigo_inst *inst)
 {
-	struct bigo_job *job = &inst->job;
+	struct bigo_job *job;
+	int prio;
 
-	if(!core || !inst)
+	if (!core || !inst)
 		return -EINVAL;
 
+	job = &inst->job;
 	spin_lock(&core->prioq.lock);
 
-	if (find_job_from_prioq(core, inst)) {
+	if (!list_empty(&job->list)) {
 		spin_unlock(&core->prioq.lock);
 		return -EINVAL;
 	}
 
-	list_add_tail(&job->list, &core->prioq.queue[inst->priority]);
-	set_bit(inst->priority, &core->prioq.bitmap);
+	prio = clamp_val(READ_ONCE(inst->priority), 0, BO_MAX_PRIO - 1);
+	list_add_tail(&job->list, &core->prioq.queue[prio]);
+	set_bit(prio, &core->prioq.bitmap);
 	spin_unlock(&core->prioq.lock);
 
 	wake_up(&core->worker);
@@ -58,11 +43,12 @@ bool dequeue_prioq(struct bigo_core *core, struct bigo_job **job,
 	int high_prio;
 	struct bigo_job *j = NULL;
 	struct list_head *queue;
+
 	if (!core || !job || !should_stop)
 		return false;
 
 	*should_stop = false;
-	if(kthread_should_stop()) {
+	if (kthread_should_stop()) {
 		*should_stop = true;
 		return true;
 	}
@@ -75,7 +61,7 @@ bool dequeue_prioq(struct bigo_core *core, struct bigo_job **job,
 	queue = &core->prioq.queue[high_prio];
 	j = list_first_entry_or_null(queue, struct bigo_job, list);
 	if (j) {
-		list_del(&j->list);
+		list_del_init(&j->list);
 		if (list_empty(queue))
 			clear_bit(high_prio, &core->prioq.bitmap);
 	}
@@ -93,16 +79,23 @@ bool clear_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst)
 	struct bigo_inst *curr_inst;
 	bool found = false;
 
+	if (!core || !inst)
+		return false;
+
 	spin_lock(&core->prioq.lock);
 	for (i = 0; i < BO_MAX_PRIO; i++) {
 		list_for_each_entry_safe(curr, next, &core->prioq.queue[i], list) {
 			curr_inst = container_of(curr, struct bigo_inst, job);
 			if (inst == curr_inst) {
-				list_del(&curr->list);
+				list_del_init(&curr->list);
+				if (list_empty(&core->prioq.queue[i]))
+					clear_bit(i, &core->prioq.bitmap);
 				found = true;
 				break;
 			}
 		}
+		if (found)
+			break;
 	}
 	spin_unlock(&core->prioq.lock);
 	return found;
