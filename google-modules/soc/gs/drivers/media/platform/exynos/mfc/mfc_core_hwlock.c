@@ -279,6 +279,7 @@ int mfc_core_get_hwlock_ctx(struct mfc_core_ctx *core_ctx)
 			mfc_core_debug(2, "Changed core to MFC-%d during get hwlock\n", core->id);
 			__mfc_print_hwlock(core);
 		} else {
+			spin_lock_irqsave(&core->hwlock.lock, flags);
 			mfc_core_debug(2, "Failed to migrate, keep use core MFC-%d\n", core->id);
 		}
 	}
@@ -443,8 +444,10 @@ void mfc_core_move_hwlock_ctx(struct mfc_core *to_core, struct mfc_core *from_co
 	struct mfc_ctx *ctx = core_ctx->ctx;
 	struct mfc_dev *dev = ctx->dev;
 	struct mfc_listable_wq *listable_wq;
+	unsigned long flags;
 	bool is_move = false;
 
+	spin_lock_irqsave(&from_core->hwlock.lock, flags);
 	if (from_core->hwlock.bits & (1UL << core_ctx->num))
 		is_move = true;
 
@@ -452,9 +455,12 @@ void mfc_core_move_hwlock_ctx(struct mfc_core *to_core, struct mfc_core *from_co
 		if (!listable_wq->core_ctx)
 			continue;
 
-		if (listable_wq->core_ctx->num == core_ctx->num)
+		if (listable_wq->core_ctx->num == core_ctx->num) {
 			is_move = true;
+			break;
+		}
 	}
+	spin_unlock_irqrestore(&from_core->hwlock.lock, flags);
 
 	if (is_move) {
 		mfc_debug(2, "There is a waiting module to moving core%d\n",
@@ -466,10 +472,12 @@ void mfc_core_move_hwlock_ctx(struct mfc_core *to_core, struct mfc_core *from_co
 		__mfc_remove_listable_wq_ctx(core_ctx);
 
 		/* add waiting list to to_core->hwlock */
+		spin_lock_irqsave(&to_core->hwlock.lock, flags);
 		core_ctx->core = to_core;
 		list_add_tail(&core_ctx->hwlock_wq.list, &to_core->hwlock.waiting_list);
 		to_core->hwlock.wl_count++;
 		to_core->hwlock.owned_by_irq = 1;
+		spin_unlock_irqrestore(&to_core->hwlock.lock, flags);
 		mfc_ctx_info("hwlock waiting module moved MFC%d -> MFC%d\n",
 				from_core->id, to_core->id);
 		MFC_TRACE_RM("[c:%d] hwlock module move %d -> %d\n",
