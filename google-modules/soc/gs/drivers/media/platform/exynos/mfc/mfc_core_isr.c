@@ -590,7 +590,7 @@ static void __mfc_handle_released_buf(struct mfc_core *core, struct mfc_ctx *ctx
 			prev_flag, dec->dynamic_used, released_flag, dec->queued_dpb);
 
 	flag = dec->dynamic_used | released_flag;
-	for (i = __ffs(flag); i < MFC_MAX_DPBS;) {
+	for_each_set_bit(i, &flag, MFC_MAX_DPBS) {
 		if (dec->dynamic_used & (1UL << i)) {
 			dec->dpb[i].ref = 1;
 			if (dec->dpb[i].mapcnt == 0) {
@@ -629,10 +629,6 @@ static void __mfc_handle_released_buf(struct mfc_core *core, struct mfc_ctx *ctx
 						i, dec->dpb[i].fd[0]);
 			}
 		}
-		flag &= ~(1UL << i);
-		if (flag == 0)
-			break;
-		i = __ffs(flag);
 	}
 
 	/* The displayed and not referenced buffer must be freed from dpb_table */
@@ -1178,6 +1174,9 @@ static void __mfc_handle_stream_copy_timestamp(struct mfc_ctx *ctx, struct mfc_b
 	u64 interval;
 	u64 start_timestamp;
 	u64 new_timestamp;
+
+	if (!p->rc_framerate)
+		return;
 
 	start_timestamp = src_mb->vb.vb2_buf.timestamp;
 	interval = NSEC_PER_SEC / p->rc_framerate;
