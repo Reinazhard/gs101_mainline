@@ -61,6 +61,8 @@ struct trusty_vring {
 	atomic_t		needs_kick;
 	struct fw_rsc_vdev_vring *vr_descr;
 	struct virtqueue	*vq;
+	const struct vring_used	*used;
+	__virtio16		last_used_idx;
 	struct trusty_vdev	*tvdev;
 	struct trusty_nop	kick_nop;
 };
@@ -91,10 +93,19 @@ static void check_all_vqs(struct work_struct *work)
 	trusty_perf_cnt_inc(TRUSTY_CNT_CHECK_VQS_RUNS);
 	mutex_lock(&tctx->mlock);
 	list_for_each_entry(tvdev, &tctx->vdev_list, node) {
-		for (i = 0; i < tvdev->vring_num; i++)
-			if (tvdev->vrings[i].vq &&
-			    vring_interrupt(0, tvdev->vrings[i].vq) == IRQ_HANDLED)
-				handled = true;
+		for (i = 0; i < tvdev->vring_num; i++) {
+			struct trusty_vring *tvr = &tvdev->vrings[i];
+
+			if (tvr->vq) {
+				__virtio16 used_idx = tvr->used ?
+					READ_ONCE(tvr->used->idx) : 0;
+
+				if (vring_interrupt(0, tvr->vq) == IRQ_HANDLED)
+					handled = true;
+				if (tvr->used)
+					WRITE_ONCE(tvr->last_used_idx, used_idx);
+			}
+		}
 	}
 	mutex_unlock(&tctx->mlock);
 	if (!handled)
@@ -106,11 +117,35 @@ static int trusty_call_notify(struct notifier_block *nb,
 			      unsigned long action, void *data)
 {
 	struct trusty_ctx *tctx;
+	struct trusty_vdev *tvdev;
+	unsigned int i;
+	bool has_used = false;
 
 	if (action != TRUSTY_CALL_RETURNED)
 		return NOTIFY_DONE;
 
 	tctx = container_of(nb, struct trusty_ctx, call_notifier);
+	/*
+	 * vdev_list is static while call_notifier is registered: devices are
+	 * added before register and removed only after unregister.
+	 */
+	list_for_each_entry(tvdev, &tctx->vdev_list, node) {
+		for (i = 0; i < tvdev->vring_num; i++) {
+			struct trusty_vring *tvr = &tvdev->vrings[i];
+			const struct vring_used *used = READ_ONCE(tvr->used);
+
+			if (!used ||
+			    READ_ONCE(used->idx) != READ_ONCE(tvr->last_used_idx)) {
+				has_used = true;
+				break;
+			}
+		}
+		if (has_used)
+			break;
+	}
+	if (!has_used)
+		return NOTIFY_OK;
+
 	trusty_perf_cnt_inc(TRUSTY_CNT_CALL_NOTIFY_QUEUED);
 	queue_work(tctx->check_wq, &tctx->check_vqs);
 
@@ -325,6 +360,7 @@ static void _del_vqs(struct virtio_device *vdev)
 				free_pages_exact(tvr->vaddr, tvr->size);
 			}
 			tvr->vaddr = NULL;
+			WRITE_ONCE(tvr->used, NULL);
 		}
 	}
 }
@@ -395,6 +431,13 @@ static struct virtqueue *_find_vq(struct virtio_device *vdev,
 		goto err_new_virtqueue;
 	}
 
+	{
+		struct vring vr;
+
+		vring_init(&vr, tvr->elem_num, tvr->vaddr, tvr->align);
+		tvr->last_used_idx = 0;
+		WRITE_ONCE(tvr->used, vr.used);
+	}
 	tvr->vq->priv = tvr;
 
 	return tvr->vq;
