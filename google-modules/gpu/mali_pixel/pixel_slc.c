@@ -162,6 +162,18 @@ static void queue_state_worker(struct slc_data *data, unsigned long delay)
 	mod_delayed_work(system_highpri_wq, &data->disable_work, delay);
 }
 
+static void sync_partition_state(struct slc_data *data, struct slc_partition *pt)
+{
+	bool req = partition_required(pt);
+
+	lockdep_assert_held(&pt->lock);
+
+	if (req != pt->active_req) {
+		pt->active_req = req;
+		queue_state_worker(data, req ? 0 : PARTITION_DISABLE_HYSTERESIS);
+	}
+}
+
 /**
  * partition_state_worker - Sync SLC partition hardware state in process context
  *
@@ -206,8 +218,7 @@ void slc_inc_refcount(struct slc_data *data)
 		spin_lock_irqsave(&pt->lock, flags);
 
 		/* Schedule enablement if required; never issue ACPM IPC under spinlock */
-		if (partition_required(pt))
-			queue_state_worker(data, 0);
+		sync_partition_state(data, pt);
 
 		spin_unlock_irqrestore(&pt->lock, flags);
 	}
@@ -229,8 +240,7 @@ void slc_dec_refcount(struct slc_data *data)
 	if (pixel_atomic_dec_and_lock_irqsave(&pt->refcount, &pt->lock, &flags)) {
 
 		/* Lazily disable the partition if it's no longer required */
-		if (!partition_required(pt))
-			queue_state_worker(data, PARTITION_DISABLE_HYSTERESIS);
+		sync_partition_state(data, pt);
 
 		spin_unlock_irqrestore(&pt->lock, flags);
 	}
@@ -249,7 +259,7 @@ void slc_update_signal(struct slc_data *data, u64 signal)
 	else
 		pt->signal = signal;
 
-	queue_state_worker(data, partition_required(pt) ? 0 : PARTITION_DISABLE_HYSTERESIS);
+	sync_partition_state(data, pt);
 
 	spin_unlock_irqrestore(&pt->lock, flags);
 }
@@ -262,7 +272,7 @@ void slc_pin(struct slc_data *data, bool pin)
 	spin_lock_irqsave(&pt->lock, flags);
 
 	pt->pinned = pin;
-	queue_state_worker(data, partition_required(pt) ? 0 : PARTITION_DISABLE_HYSTERESIS);
+	sync_partition_state(data, pt);
 
 	spin_unlock_irqrestore(&pt->lock, flags);
 
@@ -294,6 +304,8 @@ static int init_partition(struct slc_data *data, struct slc_partition *pt, u32 i
 	pbha = pt_pbha(data->dev->of_node, index);
 	if (pbha == PT_PBHA_INVALID) {
 		dev_err(data->dev, "failed to get PBHA for pt: %d\n", index);
+		pt_client_disable_no_free(data->pt_handle, index);
+		pt_client_free(data->pt_handle, index);
 		goto err_exit;
 	}
 
@@ -311,6 +323,7 @@ static int init_partition(struct slc_data *data, struct slc_partition *pt, u32 i
 		.refcount = ATOMIC_INIT(0),
 		.signal = 0,
 		.pinned = false,
+		.active_req = false,
 	};
 	spin_lock_init(&pt->lock);
 	mutex_init(&pt->hw_lock);
@@ -376,6 +389,7 @@ int slc_init_data(struct slc_data *data, struct device* dev)
 		/* Validate the signal buffer size */
 		if (size != sizeof(u64)) {
 			dev_err(data->dev, "SLC GPU signal size incorrect: %d", size);
+			ret = -EINVAL;
 			goto pt_init_err_exit;
 		}
 	}
