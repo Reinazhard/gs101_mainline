@@ -1005,6 +1005,7 @@ EXPORT_SYMBOL(tipc_chan_destroy);
 struct tipc_dn_chan {
 	int state;
 	struct mutex lock; /* protects rx_msg_queue list and channel state */
+	struct mutex read_lock; /* serializes readers across copy_to_iter */
 	struct tipc_chan *chan;
 	wait_queue_head_t readq;
 	struct completion reply_comp;
@@ -1186,6 +1187,7 @@ static int tipc_open(struct inode *inode, struct file *filp)
 	}
 
 	mutex_init(&dn->lock);
+	mutex_init(&dn->read_lock);
 	init_waitqueue_head(&dn->readq);
 	init_completion(&dn->reply_comp);
 	INIT_LIST_HEAD(&dn->rx_msg_queue);
@@ -1601,6 +1603,9 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	struct file *filp = iocb->ki_filp;
 	struct tipc_dn_chan *dn = filp->private_data;
 
+	if (mutex_lock_interruptible(&dn->read_lock))
+		return -ERESTARTSYS;
+
 	mutex_lock(&dn->lock);
 
 	trace_trusty_ipc_read(dn->chan);
@@ -1615,16 +1620,20 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 				ret = -ESHUTDOWN;
 			else
 				ret = -EBADFD;
-			goto out;
+			goto out_unlock_dn;
 		}
 
 		mutex_unlock(&dn->lock);
 
-		if (filp->f_flags & O_NONBLOCK)
+		if (filp->f_flags & O_NONBLOCK) {
+			mutex_unlock(&dn->read_lock);
 			return -EAGAIN;
+		}
 
-		if (wait_event_interruptible(dn->readq, _got_rx(dn)))
+		if (wait_event_interruptible(dn->readq, _got_rx(dn))) {
+			mutex_unlock(&dn->read_lock);
 			return -ERESTARTSYS;
+		}
 
 		mutex_lock(&dn->lock);
 	}
@@ -1637,23 +1646,33 @@ static ssize_t tipc_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	len = mb_avail_data(mb);
 	if (len > iov_iter_count(iter)) {
 		ret = -EMSGSIZE;
-		goto out;
+		goto out_unlock_dn;
 	}
 
-	trusty_perf_cnt_inc(TRUSTY_CNT_DN_LOCK_COPY);
+	list_del(&mb->node);
+	mutex_unlock(&dn->lock);
+
 	if (copy_to_iter((u8 *)mb->buf_va + mb->rpos, len, iter) != len) {
+		mutex_lock(&dn->lock);
+		if (dn->state == TIPC_STALE)
+			put_mb = true;
+		else
+			list_add(&mb->node, &dn->rx_msg_queue);
+		mutex_unlock(&dn->lock);
 		ret = -EFAULT;
 		goto out;
 	}
 
 	mb->rpos += len;
 	ret = len;
-	list_del(&mb->node);
 	put_mb = true;
+	goto out;
 
+out_unlock_dn:
+	mutex_unlock(&dn->lock);
 out:
 	trace_trusty_ipc_read_end(dn->chan, ret, buf_id, shm_cnt);
-	mutex_unlock(&dn->lock);
+	mutex_unlock(&dn->read_lock);
 	if (put_mb)
 		tipc_chan_put_rxbuf(dn->chan, mb);
 	if (perf_ts)
