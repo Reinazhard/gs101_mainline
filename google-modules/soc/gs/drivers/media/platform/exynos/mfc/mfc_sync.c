@@ -299,10 +299,9 @@ void mfc_wake_up_core_ctx(struct mfc_core_ctx *core_ctx, unsigned int reason,
 int mfc_core_get_new_ctx(struct mfc_core *core)
 {
 	struct mfc_dev *dev = core->dev;
-	unsigned long wflags;
+	unsigned long wflags, otf_bits;
 	int new_ctx_index = 0;
-	int cnt = 0;
-	int i;
+	int start;
 
 	spin_lock_irqsave(&core->work_bits.lock, wflags);
 
@@ -313,28 +312,32 @@ int mfc_core_get_new_ctx(struct mfc_core *core)
 		new_ctx_index = core->preempt_core_ctx;
 		mfc_core_debug(2, "preempt_core_ctx is : %d\n", new_ctx_index);
 	} else {
-		for (i = 0; i < MFC_NUM_CONTEXTS; i++) {
-			if (test_bit(i, &dev->otf_inst_bits)) {
-				if (test_bit(i, &core->work_bits.bits)) {
-					spin_unlock_irqrestore(&core->work_bits.lock, wflags);
-					return i;
-				}
-				break;
+		otf_bits = READ_ONCE(dev->otf_inst_bits);
+		if (unlikely(otf_bits)) {
+			int otf_idx = find_first_bit(&otf_bits, MFC_NUM_CONTEXTS);
+
+			if (otf_idx < MFC_NUM_CONTEXTS &&
+			    test_bit(otf_idx, &core->work_bits.bits)) {
+				spin_unlock_irqrestore(&core->work_bits.lock, wflags);
+				return otf_idx;
 			}
 		}
 
-		new_ctx_index = (core->curr_core_ctx + 1) % MFC_NUM_CONTEXTS;
-		while (!test_bit(new_ctx_index, &core->work_bits.bits)) {
-			new_ctx_index = (new_ctx_index + 1) % MFC_NUM_CONTEXTS;
-			cnt++;
-			if (cnt > MFC_NUM_CONTEXTS) {
-				/* No contexts to run */
-				mfc_perf_cnt_add(MFC_CNT_GET_NEW_CTX_ITERS, cnt);
-				spin_unlock_irqrestore(&core->work_bits.lock, wflags);
-				return -EAGAIN;
-			}
+		if (!core->work_bits.bits) {
+			spin_unlock_irqrestore(&core->work_bits.lock, wflags);
+			return -EAGAIN;
 		}
-		mfc_perf_cnt_add(MFC_CNT_GET_NEW_CTX_ITERS, cnt);
+
+		start = (core->curr_core_ctx + 1) % MFC_NUM_CONTEXTS;
+		new_ctx_index = find_next_bit(&core->work_bits.bits,
+					      MFC_NUM_CONTEXTS, start);
+		if (new_ctx_index >= MFC_NUM_CONTEXTS)
+			new_ctx_index = find_first_bit(&core->work_bits.bits,
+						       MFC_NUM_CONTEXTS);
+		if (new_ctx_index >= MFC_NUM_CONTEXTS) {
+			spin_unlock_irqrestore(&core->work_bits.lock, wflags);
+			return -EAGAIN;
+		}
 	}
 
 	spin_unlock_irqrestore(&core->work_bits.lock, wflags);
@@ -343,22 +346,31 @@ int mfc_core_get_new_ctx(struct mfc_core *core)
 
 int mfc_core_get_next_ctx(struct mfc_core *core)
 {
-	unsigned long wflags;
+	unsigned long wflags, bits;
 	int curr_ctx_index = core->curr_core_ctx;
-	int next_ctx_index = (curr_ctx_index + 1) % MFC_NUM_CONTEXTS;
+	int start = (curr_ctx_index + 1) % MFC_NUM_CONTEXTS;
+	int next_ctx_index;
 
 	spin_lock_irqsave(&core->work_bits.lock, wflags);
 
 	mfc_core_debug(2, "Current context: %d (bits %08lx)\n",
 			core->curr_core_ctx, core->work_bits.bits);
 
-	while (!test_bit(next_ctx_index, &core->work_bits.bits)) {
-		next_ctx_index = (next_ctx_index + 1) % MFC_NUM_CONTEXTS;
-		if (next_ctx_index == curr_ctx_index) {
-			/* No other context to run */
-			spin_unlock_irqrestore(&core->work_bits.lock, wflags);
-			return -EAGAIN;
-		}
+	bits = core->work_bits.bits;
+	if ((unsigned int)curr_ctx_index < MFC_NUM_CONTEXTS)
+		__clear_bit(curr_ctx_index, &bits);
+
+	if (!bits) {
+		spin_unlock_irqrestore(&core->work_bits.lock, wflags);
+		return -EAGAIN;
+	}
+
+	next_ctx_index = find_next_bit(&bits, MFC_NUM_CONTEXTS, start);
+	if (next_ctx_index >= MFC_NUM_CONTEXTS)
+		next_ctx_index = find_first_bit(&bits, MFC_NUM_CONTEXTS);
+	if (next_ctx_index >= MFC_NUM_CONTEXTS) {
+		spin_unlock_irqrestore(&core->work_bits.lock, wflags);
+		return -EAGAIN;
 	}
 
 	spin_unlock_irqrestore(&core->work_bits.lock, wflags);
