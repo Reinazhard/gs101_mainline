@@ -88,6 +88,9 @@ void mfc_core_init_memlog(struct platform_device *pdev)
 	/* dump 0xF000~0xFFF8 */
 	int offset = 0xF000;
 
+	if (!desc || !core->mfc_mem)
+		return;
+
 	snprintf(memlog->sfr_obj_name, sizeof(memlog->sfr_obj_name), "sfr-dmp%d", core->id);
 
 	sfr_obj = memlog_alloc_dump(desc,
