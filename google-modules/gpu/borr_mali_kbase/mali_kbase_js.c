@@ -2039,8 +2039,6 @@ static bool kbasep_js_schedule_ctx(struct kbase_device *kbdev, struct kbase_cont
 			as_nr = kbase_ctx_sched_retain_ctx(kctx);
 			spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 			mutex_unlock(&kbdev->mmu_hw_mutex);
-
-			WARN_ON(as_nr == KBASEP_AS_NR_INVALID);
 		}
 	}
 	if ((as_nr < 0) || (as_nr >= BASE_MAX_NR_AS))
