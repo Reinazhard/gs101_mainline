@@ -670,6 +670,50 @@ void lwis_client_error_event_queue_clear(struct lwis_client *lwis_client)
 			  &lwis_client->error_event_queue_size);
 }
 
+int lwis_client_event_dequeue_one(struct lwis_client *lwis_client, size_t max_payload_size,
+				  struct lwis_event_entry **event_out, size_t *needed_size)
+{
+	struct lwis_event_entry *event;
+	struct list_head *queue;
+	size_t *queue_size;
+	unsigned long flags;
+
+	if (!lwis_client || !event_out)
+		return -EINVAL;
+
+	spin_lock_irqsave(&lwis_client->event_lock, flags);
+	if (!list_empty(&lwis_client->error_event_queue)) {
+		queue = &lwis_client->error_event_queue;
+		queue_size = &lwis_client->error_event_queue_size;
+	} else if (!list_empty(&lwis_client->event_queue)) {
+		queue = &lwis_client->event_queue;
+		queue_size = &lwis_client->event_queue_size;
+	} else {
+		spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+		return -ENOENT;
+	}
+
+	event = list_first_entry(queue, struct lwis_event_entry, node);
+	if (event->event_info.payload_size > max_payload_size) {
+		if (needed_size)
+			*needed_size = event->event_info.payload_size;
+		spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+		return -EAGAIN;
+	}
+
+	list_del(&event->node);
+	WRITE_ONCE(*queue_size, *queue_size - 1);
+	spin_unlock_irqrestore(&lwis_client->event_lock, flags);
+
+	*event_out = event;
+	return 0;
+}
+
+void lwis_event_entry_free(struct lwis_event_entry *event)
+{
+	event_entry_free(event);
+}
+
 /*
  * client_event_push_back: Inserts new event into the client event queue
  * to be later consumed by userspace. Takes ownership of *event (does not copy,

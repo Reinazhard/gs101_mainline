@@ -175,6 +175,10 @@ int lwis_client_error_event_peek_front(struct lwis_client *lwis_client,
  */
 void lwis_client_error_event_queue_clear(struct lwis_client *lwis_client);
 
+int lwis_client_event_dequeue_one(struct lwis_client *lwis_client, size_t max_payload_size,
+				  struct lwis_event_entry **event_out, size_t *needed_size);
+void lwis_event_entry_free(struct lwis_event_entry *event);
+
 /*
  * lwis_client_event_states_clear: Frees all items in lwisclient->event_states
  * and clears the hash table. Used for client shutdown only.
