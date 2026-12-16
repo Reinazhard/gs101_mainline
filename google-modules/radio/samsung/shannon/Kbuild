@@ -5,6 +5,7 @@ subdir-ccflags-y += -I$(srctree)/$(src)
 
 obj-$(CONFIG_SHANNON_S5300) += shannon_s5300.o
 shannon_s5300-y := shannon_shm.o shannon_spi.o shannon_pcie.o shannon_pm.o \
-		   shannon_ipc.o shannon_cdev.o shannon_pktproc.o
+		   shannon_ipc.o shannon_cdev.o shannon_pktproc.o \
+		   shannon_net.o
 
 obj-$(CONFIG_SHANNON_THERMAL) += shannon_thermal.o
