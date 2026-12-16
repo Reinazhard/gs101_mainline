@@ -4,6 +4,6 @@ ccflags-y += -Wformat -Wformat-zero-length
 subdir-ccflags-y += -I$(srctree)/$(src)
 
 obj-$(CONFIG_SHANNON_S5300) += shannon_s5300.o
-shannon_s5300-y := shannon_shm.o
+shannon_s5300-y := shannon_shm.o shannon_spi.o
 
 obj-$(CONFIG_SHANNON_THERMAL) += shannon_thermal.o
