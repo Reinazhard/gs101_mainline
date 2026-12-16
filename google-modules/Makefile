@@ -33,6 +33,7 @@ obj-y += nfc/
 obj-y += power/mitigation/
 obj-y += power/reset/
 obj-y += radio/samsung/s5300/
+obj-y += radio/samsung/shannon/
 obj-y += soc/gs/
 obj-y += touch/common/
 obj-y += touch/fts/ftm5_legacy/

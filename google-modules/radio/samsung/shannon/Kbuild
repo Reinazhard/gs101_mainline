@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+
+ccflags-y += -Wformat -Wformat-zero-length
+subdir-ccflags-y += -I$(srctree)/$(src)
+
+obj-$(CONFIG_SHANNON_S5300) += shannon_s5300.o
+shannon_s5300-y :=
+
+obj-$(CONFIG_SHANNON_THERMAL) += shannon_thermal.o

@@ -83,6 +83,7 @@ source "$(KCONFIG_EXT_MODULES_PREFIX)private/google-modules/trusty/drivers/trust
 # raviole / bluejay
 
 source "$(KCONFIG_EXT_MODULES_PREFIX)private/google-modules/radio/samsung/s5300/Kconfig"
+source "$(KCONFIG_EXT_MODULES_PREFIX)private/google-modules/radio/samsung/shannon/Kconfig"
 
 source "$(KCONFIG_EXT_MODULES_PREFIX)private/google-modules/touch/common/Kconfig"
 

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config SHANNON_S5300
+	tristate "Samsung Shannon S5123/S5300 PCIe modem driver for GS101"
+	depends on GOOGLE_MODEMCTL && PCI && SPI && !EXYNOS_MODEM_IF
+	help
+	  Clean-slate kernel driver for the Samsung Shannon S5123/S5300
+	  discrete modem on Google GS101 (Pixel 6/6 Pro/6a) platforms.
+	  Supports SPI9 bootloader download, PCIe Ch0 static HW IOCC
+	  PktProc DL/UL rings, SIT legacy IPC, and stock userspace ABI.
+
+config SHANNON_THERMAL
+	tristate "Samsung Shannon CP thermal zone driver for GS101"
+	depends on THERMAL && !CP_THERMAL
+	help
+	  Platform driver exposing the 9 Shannon baseband and RF thermal
+	  zones registered under the cp-tm1 device-tree node. Userspace
+	  RIL pushes millidegree Celsius updates through the cp_temp
+	  sysfs attribute to trigger kernel thermal zone notifications.
