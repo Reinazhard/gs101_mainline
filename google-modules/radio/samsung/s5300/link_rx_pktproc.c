@@ -392,6 +392,13 @@ static int pktproc_fill_data_addr(struct pktproc_queue *q)
 	return 0;
 }
 
+static inline bool pktproc_static_iocc_ring(struct pktproc_queue *q)
+{
+	return IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOCC) &&
+	       !IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU) &&
+	       !q->ppa->use_netrx_mng && q->ppa->use_hw_iocc;
+}
+
 static int pktproc_fill_data_addr_without_bm(struct pktproc_queue *q)
 {
 	struct pktproc_desc_sktbuf *desc = q->desc_sktbuf;
@@ -401,6 +408,7 @@ static int pktproc_fill_data_addr_without_bm(struct pktproc_queue *q)
 	unsigned long flags;
 	u32 space;
 	u32 fore_inc = 1;
+	bool static_ring = !q->ppa->buff_rgn_cached || pktproc_static_iocc_ring(q);
 
 #if IS_ENABLED(CONFIG_EXYNOS_CPIF_NETRX_MGR)
 	if (q->ppa->use_netrx_mng) {
@@ -429,7 +437,7 @@ static int pktproc_fill_data_addr_without_bm(struct pktproc_queue *q)
 	spin_lock_irqsave(&q->lock, flags);
 	cpif_perf_cnt_inc(CPIF_CNT_RX_REFILL_LOCK);
 
-	if (q->ppa->buff_rgn_cached) {
+	if (!static_ring) {
 		space = circ_get_space(q->num_desc, fore, q->done_ptr);
 #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU)
 		if (space > q->ppa->space_margin)
@@ -496,7 +504,7 @@ dma_map:
 
 		if (fore == (q->num_desc - 1)) {
 			desc[fore].control |= (1 << 3);	/* RINGEND */
-			if (!q->ppa->buff_rgn_cached)
+			if (static_ring)
 				continue;
 		}
 
@@ -528,9 +536,7 @@ static int pktproc_update_fore_ptr(struct pktproc_queue *q, u32 count)
 
 	perf_ts = cpif_perf_ts();
 
-	if (IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOCC) &&
-	    !IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU) &&
-	    !q->ppa->use_netrx_mng && q->ppa->use_hw_iocc) {
+	if (pktproc_static_iocc_ring(q)) {
 		/*
 		 * With HW IOCC and static RX buffers, descriptors are filled
 		 * once at pktproc_init(); single-consumer NAPI only needs to
