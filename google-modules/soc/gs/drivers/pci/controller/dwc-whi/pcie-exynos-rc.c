@@ -52,9 +52,6 @@
 #endif
 
 #include <linux/shm_ipc.h>     /* to get Exynos Modem - MSI target addr. */
-#if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE)
-#define MODIFY_MSI_ADDR
-#endif	/* CONFIG_LINK_DEVICE_PCIE */
 
 #include <misc/logbuffer.h>
 #include "pcie-designware.h"
@@ -4219,16 +4216,12 @@ static int exynos_pcie_rc_msi_init(struct dw_pcie_rp *pp)
 			__func__, (val & MSI_64CAP_MASK) ? 64 : 32, val);
 
 		if (exynos_pcie->ep_device_type == EP_SAMSUNG_MODEM) {
-#if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE)
 			/* Should have been populated by exynos_pcie_set_msi_ctrl_addr()*/
 			if (!pp->msi_data) {
 				dev_err(dev, "%s: msi address is null\n", __func__);
 				return -EINVAL;
 			}
 			dev_dbg(dev, "msi_data : %pad\n", &pp->msi_data);
-#else
-			dev_dbg(dev, "EP is Modem but ModemIF is disabled\n");
-#endif
 		} else {
 			if ((pp->msi_data >> 32) != 0)
 				dev_info(dev, "MSI memory is allocated over 32bit boundary\n");
@@ -4268,21 +4261,15 @@ static int exynos_pcie_rc_msi_init(struct dw_pcie_rp *pp)
 			}
 		}
 	}
-#if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE)
-	dev_dbg(dev, "MSI INIT: check MSI_INTR0_ENABLE(0x%x): 0x%x\n", PCIE_MSI_INTR0_ENABLE, val);
-	if (exynos_pcie->ep_device_type != EP_QC_WIFI) {
-		if (val != 0xf1) {
-			exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4, 0xf1);
-			exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4, &val);
-		}
+	if (exynos_pcie->ep_device_type == EP_SAMSUNG_MODEM) {
+		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4,
+					   0xffffffff);
+		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, 0);
+		udelay(1);
+		exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_ENABLE, 4, &val);
+		exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_MASK, 4,
+					   &mask_val);
 	}
-
-	dev_dbg(dev, "MSI INIT: check MSI_INTR0_MASK(0x%x): 0x%x\n", PCIE_MSI_INTR0_MASK, mask_val);
-	mask_val &= ~(val);
-	exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, mask_val);
-	udelay(1);
-	exynos_pcie_rc_rd_own_conf(pp, PCIE_MSI_INTR0_MASK, 4, &mask_val);
-#endif
 	if (exynos_pcie->ep_device_type == EP_BCM_WIFI) {
 		unsigned long msi_flags;
 		u32 mask;
