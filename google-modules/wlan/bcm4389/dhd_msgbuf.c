@@ -8924,6 +8924,24 @@ BCMFASTPATH(dhd_prot_txdata)(dhd_pub_t *dhd, void *PKTBUF, uint8 ifidx)
 	PKTAUDIT(dhd->osh, PKTBUF);
 #endif
 
+	/*
+	 * Increment active_tx_count and arm wl_txflwake before ringing the
+	 * doorbell so dhd_prot_txstatus_process() cannot decrement to zero and
+	 * unlock before the wakelock is armed.
+	 */
+	{
+		static unsigned long txfl_wl_jiffies;
+		int tx_cnt = OSL_ATOMIC_INC_RETURN(dhd->osh, &prot->active_tx_count);
+
+		if (tx_cnt == 1 ||
+		    time_after(jiffies,
+			       READ_ONCE(txfl_wl_jiffies) +
+			       msecs_to_jiffies(MAX_TX_TIMEOUT / 2))) {
+			WRITE_ONCE(txfl_wl_jiffies, jiffies);
+			DHD_TXFL_WAKE_LOCK_TIMEOUT(dhd, MAX_TX_TIMEOUT);
+		}
+	}
+
 	/* Update the write pointer in TCM & ring bell */
 #if defined(TXP_FLUSH_NITEMS)
 	{
@@ -8954,24 +8972,6 @@ BCMFASTPATH(dhd_prot_txdata)(dhd_pub_t *dhd, void *PKTBUF, uint8 ifidx)
 #endif /* TX_STATUS_LATENCY_STATS */
 
 	DHD_RING_UNLOCK(ring->ring_lock, flags);
-
-	/*
-	 * Take a wake lock on 0->1 active TX transition (and refresh at most
-	 * once per half-timeout during sustained bursts) instead of arming the
-	 * 100 ms timer on every packet.
-	 */
-	{
-		static unsigned long txfl_wl_jiffies;
-		int tx_cnt = OSL_ATOMIC_INC_RETURN(dhd->osh, &prot->active_tx_count);
-
-		if (tx_cnt == 1 ||
-		    time_after(jiffies,
-			       READ_ONCE(txfl_wl_jiffies) +
-			       msecs_to_jiffies(MAX_TX_TIMEOUT / 2))) {
-			WRITE_ONCE(txfl_wl_jiffies, jiffies);
-			DHD_TXFL_WAKE_LOCK_TIMEOUT(dhd, MAX_TX_TIMEOUT);
-		}
-	}
 
 #ifdef PCIE_INB_DW
 	dhd_prot_dec_hostactive_ack_pending_dsreq(dhd->bus);
