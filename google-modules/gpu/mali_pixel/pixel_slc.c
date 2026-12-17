@@ -43,7 +43,8 @@
 #ifdef PIXEL_GPU_SLC_ACPM_SIGNAL
 #define PARTITION_ENABLE_THRESHOLD   (7)
 #else
-#define PARTITION_ENABLE_THRESHOLD   (1)
+/* Require >= 16 MiB live GPU demand (4 * 4 MiB) before enabling GS101 SLC. */
+#define PARTITION_ENABLE_THRESHOLD   (4)
 #endif
 
 
