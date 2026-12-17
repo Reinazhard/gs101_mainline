@@ -321,8 +321,6 @@ static int shannon_pcie_probe(struct pci_dev *pdev,
 	}
 
 	mdm->db_bar0_val = (u32)bar0_start;
-	mdm->db_base = bar0_start;
-	mdm->db_offset = (u32)(mdm->pci_db_addr - bar0_start);
 
 	mdm->doorbell_addr = devm_ioremap(&pdev->dev, mdm->pci_db_addr, SZ_4);
 	if (!mdm->doorbell_addr) {

@@ -432,14 +432,11 @@ struct shannon_modem {
 	bool wakeup_irq_enabled;
 	bool active_irq_enabled;
 	struct irq_chip *wakeup_irq_chip;
-	int last_wakeup_val;
 
 	/* PCIe endpoint & MSI state */
 	struct pci_driver pci_drv;
 	struct pci_dev *pdev;
 	void __iomem *doorbell_addr;
-	u64 db_base;
-	u32 db_offset;
 	u32 db_bar0_val;
 	struct pci_saved_state *pci_saved;
 	struct exynos_pcie_register_event pcie_event;

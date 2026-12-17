@@ -587,8 +587,6 @@ static irqreturn_t shannon_cp2ap_wakeup_irq(int irq, void *data)
 	if (READ_ONCE(mdm->device_reboot))
 		return IRQ_HANDLED;
 
-	mdm->last_wakeup_val = val;
-
 	spin_lock_irqsave(&mdm->pm_lock, flags);
 	if (mdm->pm_suspended) {
 		if (val == 1)
@@ -660,7 +658,6 @@ static int shannon_arm_gpio_irqs(struct shannon_modem *mdm)
 		mdm->wakeup_irq_enabled = true;
 		enable_irq_wake(mdm->wakeup_irq);
 	} else {
-		mdm->last_wakeup_val = 1;
 		if (mdm->wakeup_irq_chip && mdm->wakeup_irq_chip->irq_set_type)
 			mdm->wakeup_irq_chip->irq_set_type(
 				irq_get_irq_data(mdm->wakeup_irq),
@@ -990,7 +987,6 @@ int shannon_pm_init(struct shannon_modem *mdm)
 	mdm->state = STATE_OFFLINE;
 	mdm->crash_reason.type = CRASH_REASON_NONE;
 	mdm->ds_detect = 2;
-	mdm->last_wakeup_val = 1;
 
 	for (i = 0; i < SHANNON_GPIO_MAX; i++) {
 		int gpio = of_get_named_gpio(np, shannon_gpio_cfg[i].prop, 0);
