@@ -411,7 +411,7 @@ static void shannon_ipc_reassemble(struct shannon_cdev *sc,
 {
 	u8 ctrl = (u8)(cfg >> 8);
 	u8 pkt_id = ctrl & SHANNON_SIT_PKT_ID_MASK;
-	struct sk_buff_head *fq = &sc->frag_q[pkt_id];
+	struct sk_buff_head *fqs, *fq;
 	struct sk_buff *assembled, *frag;
 	u32 total_len = 0;
 
@@ -420,6 +420,23 @@ static void shannon_ipc_reassemble(struct shannon_cdev *sc,
 		shannon_cdev_deliver_skb(sc, skb);
 		return;
 	}
+
+	fqs = READ_ONCE(sc->frag_q);
+	if (unlikely(!fqs)) {
+		unsigned int i;
+
+		fqs = devm_kcalloc(sc->mdm->dev, SHANNON_SIT_MAX_FRAG_IDS,
+				   sizeof(*fqs), GFP_ATOMIC);
+		if (!fqs) {
+			dev_kfree_skb_any(skb);
+			return;
+		}
+		for (i = 0; i < SHANNON_SIT_MAX_FRAG_IDS; i++)
+			skb_queue_head_init(&fqs[i]);
+		/* Order queue initialization before publishing frag_q. */
+		smp_store_release(&sc->frag_q, fqs);
+	}
+	fq = &fqs[pkt_id];
 
 	if (skb_queue_len(fq) >= SHANNON_SIT_MAX_FRAG_QLEN) {
 		skb_queue_purge(fq);

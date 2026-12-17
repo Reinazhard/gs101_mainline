@@ -35,18 +35,29 @@ void shannon_cdevs_wake_all(struct shannon_modem *mdm)
 	}
 }
 
+static void shannon_cdev_purge_queues(struct shannon_cdev *sc)
+{
+	/* Pairs with smp_store_release() in shannon_ipc_reassemble(). */
+	struct sk_buff_head *fqs = smp_load_acquire(&sc->frag_q);
+	unsigned int j;
+
+	skb_queue_purge(&sc->rx_q);
+	if (fqs) {
+		for (j = 0; j < SHANNON_SIT_MAX_FRAG_IDS; j++)
+			skb_queue_purge(&fqs[j]);
+	}
+}
+
 void shannon_cdevs_purge_all(struct shannon_modem *mdm)
 {
-	unsigned int i, j;
+	unsigned int i;
 
 	for (i = 0; i < mdm->num_cdevs; i++) {
 		struct shannon_cdev *sc = mdm->cdevs[i];
 
 		if (!sc)
 			continue;
-		skb_queue_purge(&sc->rx_q);
-		for (j = 0; j < SHANNON_SIT_MAX_FRAG_IDS; j++)
-			skb_queue_purge(&sc->frag_q[j]);
+		shannon_cdev_purge_queues(sc);
 		mutex_lock(&sc->read_lock);
 		sc->dump.active = false;
 		sc->dump.pos = 0;
@@ -67,13 +78,10 @@ static int shannon_cdev_open(struct inode *inode, struct file *filp)
 static int shannon_cdev_release(struct inode *inode, struct file *filp)
 {
 	struct shannon_cdev *sc = filp->private_data;
-	unsigned int i;
 
 	if (atomic_dec_and_test(&sc->opened) ||
 	    (sc->io_type == IODEV_BOOTDUMP && !strncmp(current->comm, "cbd", 3))) {
-		skb_queue_purge(&sc->rx_q);
-		for (i = 0; i < SHANNON_SIT_MAX_FRAG_IDS; i++)
-			skb_queue_purge(&sc->frag_q[i]);
+		shannon_cdev_purge_queues(sc);
 		mutex_lock(&sc->read_lock);
 		sc->dump.active = false;
 		sc->dump.pos = 0;
@@ -517,7 +525,6 @@ static int shannon_add_one_cdev(struct shannon_modem *mdm, const char *name,
 	const struct file_operations *fops = NULL;
 	struct shannon_cdev *sc;
 	unsigned int idx = mdm->num_cdevs;
-	unsigned int j;
 	int ret;
 
 	if (idx >= SHANNON_MAX_CDEVS)
@@ -535,8 +542,6 @@ static int shannon_add_one_cdev(struct shannon_modem *mdm, const char *name,
 	sc->attrs = attrs;
 	init_waitqueue_head(&sc->wq);
 	skb_queue_head_init(&sc->rx_q);
-	for (j = 0; j < SHANNON_SIT_MAX_FRAG_IDS; j++)
-		skb_queue_head_init(&sc->frag_q[j]);
 	mutex_init(&sc->read_lock);
 
 	if (io_type == IODEV_BOOTDUMP)
@@ -648,7 +653,7 @@ err_cleanup:
 
 void shannon_cdevs_cleanup(struct shannon_modem *mdm)
 {
-	unsigned int i, j;
+	unsigned int i;
 
 	if (mdm->toe_registered) {
 		misc_deregister(&mdm->toe_misc);
@@ -663,9 +668,7 @@ void shannon_cdevs_cleanup(struct shannon_modem *mdm)
 		if (sc->dev)
 			device_destroy(mdm->chrdev_class, sc->cdev.dev);
 		cdev_del(&sc->cdev);
-		skb_queue_purge(&sc->rx_q);
-		for (j = 0; j < SHANNON_SIT_MAX_FRAG_IDS; j++)
-			skb_queue_purge(&sc->frag_q[j]);
+		shannon_cdev_purge_queues(sc);
 		mdm->cdevs[i] = NULL;
 	}
 	mdm->num_cdevs = 0;

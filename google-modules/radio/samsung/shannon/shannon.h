@@ -313,7 +313,7 @@ struct shannon_cdev {
 	atomic_t opened;
 	wait_queue_head_t wq;
 	struct sk_buff_head rx_q;
-	struct sk_buff_head frag_q[SHANNON_SIT_MAX_FRAG_IDS];
+	struct sk_buff_head *frag_q;
 	struct mutex read_lock;
 	struct shannon_dump_cursor dump;
 	u16 frame_seq;
