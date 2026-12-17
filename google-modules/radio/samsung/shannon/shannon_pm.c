@@ -310,15 +310,16 @@ static int shannon_pcie_poweroff_locked(struct shannon_modem *mdm, bool force)
 
 		/*
 		 * Only wait if CP has not yet drained the last TX ring entry;
-		 * skip the legacy 30 ms blind sleep when rings are already empty.
+		 * poll at 1 ms granularity so PCIe powers off immediately once
+		 * rings empty instead of burning a coarse 5 ms sleep.
 		 */
-		for (i = 0; i < 6; i++) {
+		for (i = 0; i < 15; i++) {
 			if (!shannon_ipc_tx_pending(mdm) &&
 			    !shannon_pktproc_ul_pending(mdm))
 				break;
 			if (shannon_gpio_get(mdm, SHANNON_GPIO_CP2AP_WAKEUP) == 1)
 				return 0;
-			usleep_range(4500, 5500);
+			usleep_range(900, 1200);
 		}
 		if (shannon_ipc_tx_pending(mdm) || shannon_pktproc_ul_pending(mdm) ||
 		    shannon_gpio_get(mdm, SHANNON_GPIO_CP2AP_WAKEUP) == 1)
