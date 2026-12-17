@@ -909,6 +909,18 @@ int shannon_resume_noirq(struct device *dev)
 	if (ret)
 		return ret;
 
+	if (mdm->pdev) {
+		/*
+		 * exynos-pcie-rc clears ep_pci_dev->dev.power.must_resume so
+		 * pci_pm_resume_noirq() skips the endpoint. Clear state_saved
+		 * before dpm_resume() so pci_pm_resume() does not call
+		 * pci_restore_standard_config() on a powered-off link.
+		 */
+		mdm->pdev->state_saved = false;
+		if (READ_ONCE(mdm->link_up))
+			mdm->pdev->current_state = PCI_D0;
+	}
+
 	shannon_set_kerneltime(mdm);
 	shannon_gpio_set(mdm, SHANNON_GPIO_AP_ACTIVE, 1, 0);
 	return 0;

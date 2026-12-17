@@ -6,6 +6,7 @@
 #include <linux/io.h>
 #include <linux/irq.h>
 #include <linux/pci.h>
+#include <linux/pm.h>
 #include <linux/slab.h>
 
 #include "shannon.h"
@@ -359,6 +360,41 @@ static void shannon_pcie_remove(struct pci_dev *pdev)
 		pci_disable_device(pdev);
 }
 
+static int shannon_pcie_pm_suspend(struct device *dev)
+{
+	return 0;
+}
+
+static int shannon_pcie_pm_suspend_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	/*
+	 * Link power and PCI config state are managed by the CP sleep/wake
+	 * state machine. Mark state_saved so pci_pm_suspend_noirq() does not
+	 * issue config reads over a powered-off link or force D3 during
+	 * voice-call PCIe-on sleep.
+	 */
+	pdev->state_saved = true;
+	return 0;
+}
+
+static int shannon_pcie_pm_resume_noirq(struct device *dev)
+{
+	return 0;
+}
+
+static int shannon_pcie_pm_resume(struct device *dev)
+{
+	return 0;
+}
+
+static const struct dev_pm_ops shannon_pcie_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(shannon_pcie_pm_suspend, shannon_pcie_pm_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(shannon_pcie_pm_suspend_noirq,
+				  shannon_pcie_pm_resume_noirq)
+};
+
 static const struct pci_device_id shannon_pci_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_SAMSUNG, PCI_ANY_ID) },
 	{ }
@@ -374,6 +410,7 @@ int shannon_pcie_register_ep(struct shannon_modem *mdm)
 	mdm->pci_drv.id_table = shannon_pci_ids;
 	mdm->pci_drv.probe = shannon_pcie_probe;
 	mdm->pci_drv.remove = shannon_pcie_remove;
+	mdm->pci_drv.driver.pm = pm_sleep_ptr(&shannon_pcie_pm_ops);
 
 	return pci_register_driver(&mdm->pci_drv);
 }
