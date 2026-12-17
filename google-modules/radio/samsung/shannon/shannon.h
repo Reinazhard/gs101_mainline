@@ -53,6 +53,7 @@ extern int exynos_pcie_poweroff(int ch_num);
 extern void exynos_pcie_set_perst_gpio(int ch_num, bool on);
 extern void exynos_pcie_set_ready_cto_recovery(int ch_num);
 extern int exynos_pcie_set_msi_ctrl_addr(int num, u64 msi_ctrl_addr);
+extern int exynos_pcie_rc_change_link_speed(int ch_num, int target_speed);
 
 /* AoC voice-call PCIe DMA window (4K aligned) */
 #define SHANNON_AOC_WIN_START		0x195FD000UL
@@ -278,6 +279,7 @@ struct shannon_ul_queue {
 	u32 cp_buff_pbase;
 	u32 num_desc;
 	u32 done_ptr;
+	u64 tx_bytes;
 	bool busy;
 	spinlock_t lock;
 };
@@ -460,6 +462,7 @@ struct shannon_modem {
 	struct work_struct crash_work;
 	struct work_struct voice_on_work;
 	struct work_struct voice_off_work;
+	struct work_struct pcie_speed_work;
 	struct timer_list crash_ack_timer;
 	struct hrtimer ul_timer;
 	struct completion init_cmpl;
@@ -468,6 +471,10 @@ struct shannon_modem {
 	struct wakeup_source *rx_ws;
 	u64 ul_last_flush_ns;
 	u32 ul_coalesce_us;
+	atomic64_t bw_bytes;
+	unsigned long bw_sample_jiffies;
+	u8 bw_low_ticks;
+	bool pcie_high_perf;
 	int ds_detect;
 
 	/* Pending CP->AP command mailbox */
@@ -598,6 +605,7 @@ void shannon_handle_cp_crash(struct shannon_modem *mdm, enum modem_state new_sta
 			     u32 reason, const char *msg);
 void shannon_set_state(struct shannon_modem *mdm, enum modem_state new_state);
 void shannon_set_kerneltime(struct shannon_modem *mdm);
+void shannon_bw_account(struct shannon_modem *mdm, u64 bytes);
 int shannon_suspend_noirq(struct device *dev);
 int shannon_resume_noirq(struct device *dev);
 

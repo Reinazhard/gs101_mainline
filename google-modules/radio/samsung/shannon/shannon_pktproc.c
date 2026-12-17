@@ -59,7 +59,8 @@ static bool shannon_is_icmp_echo(const struct sk_buff *skb)
 	return false;
 }
 
-static u32 shannon_ul_publish_locked(struct shannon_ul_ring *ul,
+static u32 shannon_ul_publish_locked(struct shannon_modem *mdm,
+				     struct shannon_ul_ring *ul,
 				     struct shannon_ul_queue *ulq)
 {
 	u32 fore = READ_ONCE(ulq->q_info->fore_ptr);
@@ -89,6 +90,10 @@ static u32 shannon_ul_publish_locked(struct shannon_ul_ring *ul,
 	dma_wmb();
 	/* Order UL descriptor and payload writes before publishing fore_ptr. */
 	smp_store_release(&ulq->q_info->fore_ptr, new_fore);
+	if (ulq->tx_bytes) {
+		atomic64_add((s64)ulq->tx_bytes, &mdm->bw_bytes);
+		ulq->tx_bytes = 0;
+	}
 	return count;
 }
 
@@ -110,7 +115,7 @@ static enum hrtimer_restart shannon_ul_timer_fn(struct hrtimer *timer)
 		u32 rear, space;
 
 		spin_lock_irqsave(&ulq->lock, flags);
-		published += shannon_ul_publish_locked(ul, ulq);
+		published += shannon_ul_publish_locked(mdm, ul, ulq);
 		if (ulq->busy) {
 			rear = READ_ONCE(ulq->q_info->rear_ptr);
 			space = shannon_circ_space(ulq->num_desc, ulq->done_ptr,
@@ -301,6 +306,7 @@ int shannon_pktproc_ul_init(struct shannon_modem *mdm)
 		ulq->q_info->fore_ptr = 0;
 		ulq->q_info->rear_ptr = 0;
 		ulq->done_ptr = 0;
+		ulq->tx_bytes = 0;
 		ulq->busy = false;
 		spin_unlock_irqrestore(&ulq->lock, flags);
 	}
@@ -338,6 +344,7 @@ int shannon_pktproc_dl_poll(struct shannon_modem *mdm, int budget)
 {
 	struct shannon_dl_ring *dl = &mdm->dl;
 	u32 num_desc, fore, rear, done, usage, max_addr;
+	u64 rx_bytes = 0;
 	int rcvd = 0;
 
 	if (!READ_ONCE(dl->active) || budget <= 0)
@@ -442,6 +449,7 @@ int shannon_pktproc_dl_poll(struct shannon_modem *mdm, int budget)
 		}
 
 		dev_sw_netstats_rx_add(ndev, len);
+		rx_bytes += len;
 		if (use_gro)
 			napi_gro_receive(&mdm->napi, skb);
 		else
@@ -457,6 +465,8 @@ int shannon_pktproc_dl_poll(struct shannon_modem *mdm, int budget)
 
 		/* Order payload copies before returning static RX slots to CP. */
 		smp_store_release(&dl->q_info->fore_ptr, new_fore);
+		if (rx_bytes)
+			shannon_bw_account(mdm, rx_bytes);
 	}
 
 	return rcvd;
@@ -522,6 +532,7 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 		     (now_ns - READ_ONCE(mdm->ul_last_flush_ns)) >=
 		     (u64)coalesce_us * NSEC_PER_USEC);
 	ulq->done_ptr = shannon_circ_adv(ulq->num_desc, done, 1);
+	ulq->tx_bytes += pkt_len;
 	pending = shannon_circ_usage(ulq->num_desc, ulq->done_ptr,
 				     READ_ONCE(ulq->q_info->fore_ptr));
 
@@ -530,7 +541,7 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 		    shannon_is_icmp_echo(skb);
 
 	if (flush_now) {
-		shannon_ul_publish_locked(ul, ulq);
+		shannon_ul_publish_locked(mdm, ul, ulq);
 		if (coalesce_us)
 			WRITE_ONCE(mdm->ul_last_flush_ns, now_ns);
 	} else if (!hrtimer_is_queued(&mdm->ul_timer)) {

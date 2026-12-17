@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
+#include <linux/math64.h>
 #include <linux/of_gpio.h>
 #include <linux/panic_notifier.h>
 #include <linux/reboot.h>
@@ -22,6 +23,9 @@
 #define SHANNON_BOOT_CMPL_TIMEOUT	(15 * HZ)
 #define SHANNON_CRASH_ACK_TIMEOUT	(5 * HZ)
 #define SHANNON_CP_WAKE_RETRIES		200
+#define SHANNON_PCIE_UPSHIFT_BPS	(5ULL * SZ_1M)
+#define SHANNON_PCIE_DOWNSHIFT_BPS	(2ULL * SZ_1M)
+#define SHANNON_PCIE_DOWNSHIFT_TICKS	3U
 
 static const struct {
 	const char *prop;
@@ -214,12 +218,60 @@ static bool shannon_wait_cp_wakeup(struct shannon_modem *mdm, unsigned int tries
 	return false;
 }
 
+void shannon_bw_account(struct shannon_modem *mdm, u64 bytes)
+{
+	unsigned long next, now, elapsed_ms;
+	u64 total, rate_bps;
+
+	if (bytes)
+		atomic64_add((s64)bytes, &mdm->bw_bytes);
+
+	now = jiffies;
+	next = READ_ONCE(mdm->bw_sample_jiffies);
+	if (time_before(now, next))
+		return;
+
+	if (cmpxchg(&mdm->bw_sample_jiffies, next, now + HZ) != next)
+		return;
+
+	total = (u64)atomic64_xchg(&mdm->bw_bytes, 0);
+	elapsed_ms = jiffies_to_msecs(now - (next - HZ));
+	if (!elapsed_ms)
+		elapsed_ms = 1;
+	rate_bps = div64_u64(total * MSEC_PER_SEC, elapsed_ms);
+
+	if (rate_bps >= SHANNON_PCIE_UPSHIFT_BPS) {
+		mdm->bw_low_ticks = 0;
+		if (!READ_ONCE(mdm->pcie_high_perf)) {
+			WRITE_ONCE(mdm->pcie_high_perf, true);
+			if (READ_ONCE(mdm->link_up) &&
+			    READ_ONCE(mdm->state) == STATE_ONLINE)
+				queue_work(mdm->wq, &mdm->pcie_speed_work);
+		}
+	} else if (rate_bps < SHANNON_PCIE_DOWNSHIFT_BPS) {
+		if (READ_ONCE(mdm->pcie_high_perf)) {
+			unsigned long ticks = max_t(unsigned long, 1,
+						    elapsed_ms / MSEC_PER_SEC);
+
+			if (mdm->bw_low_ticks + ticks >=
+			    SHANNON_PCIE_DOWNSHIFT_TICKS) {
+				mdm->bw_low_ticks = 0;
+				WRITE_ONCE(mdm->pcie_high_perf, false);
+			} else {
+				mdm->bw_low_ticks += (u8)ticks;
+			}
+		}
+	} else {
+		mdm->bw_low_ticks = 0;
+	}
+}
+
 static int shannon_pcie_poweron_locked(struct shannon_modem *mdm, bool boot_on)
 {
 	int ch = mdm->pcie_ch_num;
 	unsigned long flags;
 	bool send_pending = false;
-	int ret;
+	int spd, width, ret;
 
 	if (READ_ONCE(mdm->device_reboot))
 		return -ESHUTDOWN;
@@ -244,7 +296,22 @@ static int shannon_pcie_poweron_locked(struct shannon_modem *mdm, bool boot_on)
 		exynos_pcie_set_ready_cto_recovery(ch);
 
 	exynos_pcie_set_msi_ctrl_addr(ch, mdm->shm[SHMEM_MSI].pbase);
-	ret = exynos_pcie_poweron(ch, boot_on ? 1 : 3, boot_on ? 1 : 2);
+	if (!boot_on && mdm->pcie_registered &&
+	    READ_ONCE(mdm->state) == STATE_ONLINE) {
+		shannon_bw_account(mdm, 0);
+		spd = READ_ONCE(mdm->pcie_high_perf) ? 3 : 1;
+		width = 2;
+	} else {
+		spd = boot_on ? 1 : 3;
+		width = boot_on ? 1 : 2;
+	}
+	ret = exynos_pcie_poweron(ch, spd, width);
+	if (ret && spd == 1 && !boot_on) {
+		dev_warn(mdm->dev, "PCIe Gen1 x2 failed (%d), falling back to Gen3 x2\n",
+			 ret);
+		WRITE_ONCE(mdm->pcie_high_perf, true);
+		ret = exynos_pcie_poweron(ch, 3, 2);
+	}
 	if (ret) {
 		dev_err(mdm->dev, "exynos_pcie_poweron failed: %d\n", ret);
 		spin_lock_irqsave(&mdm->doorbell_lock, flags);
@@ -510,6 +577,18 @@ static void shannon_voice_off_work_fn(struct work_struct *work)
 	mutex_unlock(&mdm->state_mutex);
 }
 
+static void shannon_pcie_speed_work_fn(struct work_struct *work)
+{
+	struct shannon_modem *mdm = container_of(work, struct shannon_modem,
+						 pcie_speed_work);
+
+	mutex_lock(&mdm->state_mutex);
+	if (mdm->link_up && READ_ONCE(mdm->state) == STATE_ONLINE &&
+	    READ_ONCE(mdm->pcie_high_perf))
+		exynos_pcie_rc_change_link_speed(mdm->pcie_ch_num, 3);
+	mutex_unlock(&mdm->state_mutex);
+}
+
 static void shannon_crash_ack_timer_fn(struct timer_list *t)
 {
 	struct shannon_modem *mdm = timer_container_of(mdm, t, crash_ack_timer);
@@ -696,6 +775,10 @@ int shannon_power_on(struct shannon_modem *mdm)
 	atomic_set(&mdm->dump_toggle_issued, 0);
 	atomic_set(&mdm->forced_crash, 0);
 	mdm->init_end_sent = false;
+	WRITE_ONCE(mdm->pcie_high_perf, false);
+	mdm->bw_low_ticks = 0;
+	atomic64_set(&mdm->bw_bytes, 0);
+	WRITE_ONCE(mdm->bw_sample_jiffies, jiffies + HZ);
 
 	shannon_gpio_set(mdm, SHANNON_GPIO_AP_ACTIVE, 1, 0);
 	shannon_gpio_set(mdm, SHANNON_GPIO_DUMP_NOTI, 0, 0);
@@ -987,6 +1070,8 @@ int shannon_pm_init(struct shannon_modem *mdm)
 	mdm->state = STATE_OFFLINE;
 	mdm->crash_reason.type = CRASH_REASON_NONE;
 	mdm->ds_detect = 2;
+	atomic64_set(&mdm->bw_bytes, 0);
+	mdm->bw_sample_jiffies = jiffies + HZ;
 
 	for (i = 0; i < SHANNON_GPIO_MAX; i++) {
 		int gpio = of_get_named_gpio(np, shannon_gpio_cfg[i].prop, 0);
@@ -1023,6 +1108,7 @@ int shannon_pm_init(struct shannon_modem *mdm)
 	INIT_WORK(&mdm->crash_work, shannon_crash_work_fn);
 	INIT_WORK(&mdm->voice_on_work, shannon_voice_on_work_fn);
 	INIT_WORK(&mdm->voice_off_work, shannon_voice_off_work_fn);
+	INIT_WORK(&mdm->pcie_speed_work, shannon_pcie_speed_work_fn);
 
 	mdm->pcie_ws = wakeup_source_register(mdm->dev, "shannon_pcie_ws");
 	mdm->wrst_ws = wakeup_source_register(mdm->dev, "shannon_wrst_ws");
