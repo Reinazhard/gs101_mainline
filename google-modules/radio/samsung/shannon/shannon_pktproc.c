@@ -487,6 +487,7 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 	u64 now_ns = coalesce_us ? ktime_get_ns() : 0;
 	u32 q_idx, rear, done, pending;
 	bool was_empty, flush_now;
+	u8 *dst;
 
 	if (unlikely(!READ_ONCE(ul->active) || total_len > ul->max_pkt_size)) {
 		ndev->stats.tx_dropped++;
@@ -519,7 +520,11 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 		return NETDEV_TX_BUSY;
 	}
 
-	skb_copy_bits(skb, 0, ulq->buff + (u64)done * ul->max_pkt_size, pkt_len);
+	dst = ulq->buff + (u64)done * ul->max_pkt_size;
+	if (likely(!skb_is_nonlinear(skb)))
+		memcpy(dst, skb->data, pkt_len);
+	else
+		skb_copy_bits(skb, 0, dst, pkt_len);
 
 	desc.data_size = total_len;
 	desc.total_pkt_size = total_len;
