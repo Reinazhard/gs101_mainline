@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0
 
-config SHANNON_S5300
-	tristate "Samsung Shannon S5123/S5300 PCIe modem driver for GS101"
+config SHANNON_MODEM
+	tristate "Samsung Shannon 5123 PCIe modem driver for GS101"
 	depends on GOOGLE_MODEMCTL && PCI && SPI && !EXYNOS_MODEM_IF
 	help
-	  Clean-slate kernel driver for the Samsung Shannon S5123/S5300
+	  Clean-slate kernel driver for the Samsung Shannon 5123
 	  discrete modem on Google GS101 (Pixel 6/6 Pro/6a) platforms.
 	  Supports SPI9 bootloader download, PCIe Ch0 static HW IOCC
 	  PktProc DL/UL rings, SIT legacy IPC, and stock userspace ABI.

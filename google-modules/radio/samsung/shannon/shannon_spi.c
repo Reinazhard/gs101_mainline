@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * SPI9 first-stage bootloader image loader for Shannon S5123/S5300.
+ * SPI9 first-stage bootloader image loader for Shannon 5123.
  */
 
 #include <linux/mutex.h>

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Userspace ABI definitions for the Samsung Shannon S5123/S5300 modem driver.
+ * Userspace ABI definitions for the Samsung Shannon 5123 modem driver.
  * Preserves binary compatibility with stock Pixel GS101 cbd, sitril, and
  * shared_modem_platform daemons.
  */

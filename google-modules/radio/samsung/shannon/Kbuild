@@ -3,7 +3,7 @@
 ccflags-y += -Wformat -Wformat-zero-length
 subdir-ccflags-y += -I$(srctree)/$(src)
 
-obj-$(CONFIG_SHANNON_S5300) += cpif.o
+obj-$(CONFIG_SHANNON_MODEM) += cpif.o
 cpif-y := shannon_shm.o shannon_spi.o shannon_pcie.o shannon_pm.o \
 	  shannon_ipc.o shannon_cdev.o shannon_pktproc.o \
 	  shannon_net.o shannon_main.o

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Platform driver entry point, device-tree parser, and HAL-compatible
- * sysfs interface for Samsung Shannon S5123/S5300 on Google GS101.
+ * sysfs interface for Samsung Shannon 5123 on Google GS101.
  */
 
 #include <linux/dma-mapping.h>
@@ -581,5 +581,5 @@ static void __exit shannon_driver_exit(void)
 module_init(shannon_driver_init);
 module_exit(shannon_driver_exit);
 
-MODULE_DESCRIPTION("Samsung Shannon S5123/S5300 modem interface driver");
+MODULE_DESCRIPTION("Samsung Shannon 5123 modem interface driver");
 MODULE_LICENSE("GPL");

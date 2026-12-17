@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Unified CP lifecycle, GPIO, PCIe link power, voice-call, and system PM
- * state machine for Samsung Shannon S5123/S5300 on GS101.
+ * state machine for Samsung Shannon 5123 on GS101.
  */
 
 #include <linux/delay.h>

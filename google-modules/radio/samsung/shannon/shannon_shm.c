@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Shared-memory region parser and S2MPU window manager for Shannon S5123/S5300.
+ * Shared-memory region parser and S2MPU window manager for Shannon 5123.
  */
 
 #include <linux/cleanup.h>

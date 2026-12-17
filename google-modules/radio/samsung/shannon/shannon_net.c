@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Raw-IP rmnet network devices, 2-queue TCP pure-ACK prioritization,
- * TX flow control, and unified NAPI poll for Shannon S5123/S5300.
+ * TX flow control, and unified NAPI poll for Shannon 5123.
  */
 
 #include <linux/if_arp.h>

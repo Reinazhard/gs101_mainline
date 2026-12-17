@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Character devices (/dev/umts_*, /dev/oem_ipc*, /dev/multipdp, /dev/umts_toe0)
- * and streaming zero-skb log dump support for Shannon S5123/S5300.
+ * and streaming zero-skb log dump support for Shannon 5123.
  */
 
 #include <linux/fs.h>

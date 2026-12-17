@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Core definitions for the clean-slate Samsung Shannon S5123/S5300 modem
+ * Core definitions for the clean-slate Samsung Shannon 5123 modem
  * driver on Google GS101 platforms.
  */
 
