@@ -208,7 +208,6 @@ int shannon_pcie_request_msis(struct shannon_modem *mdm)
 		goto err_msi0;
 	}
 
-	enable_irq_wake(mdm->msi_irq_base);
 	mdm->msi_requested = true;
 	mdm->msi_enabled = true;
 	return 0;
@@ -240,10 +239,8 @@ void shannon_pcie_set_msi_irq(struct shannon_modem *mdm, bool enable)
 	if (enable && !mdm->msi_enabled) {
 		enable_irq(mdm->msi_irq_base);
 		enable_irq(mdm->msi_irq_base + 1);
-		enable_irq_wake(mdm->msi_irq_base);
 		mdm->msi_enabled = true;
 	} else if (!enable && mdm->msi_enabled) {
-		disable_irq_wake(mdm->msi_irq_base);
 		disable_irq(mdm->msi_irq_base);
 		disable_irq(mdm->msi_irq_base + 1);
 		mdm->msi_enabled = false;
