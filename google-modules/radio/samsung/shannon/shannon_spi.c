@@ -59,8 +59,8 @@ int shannon_spi_load_image(struct shannon_modem *mdm, unsigned long user_arg)
 		return -EINVAL;
 	}
 
-	/* SPI9 runs in PIO/FIFO mode; vzalloc avoids high-order allocation. */
-	buf = vzalloc(img.size);
+	/* SPI9 runs in PIO/FIFO mode; vmalloc avoids high-order allocation. */
+	buf = vmalloc(img.size);
 	if (!buf)
 		return -ENOMEM;
 

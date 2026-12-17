@@ -338,7 +338,7 @@ ssize_t shannon_ipc_write_user(struct shannon_cdev *sc, const char __user *buf,
 	max_payload = is_bootdump ? SHANNON_BOOT_MAX_CHUNK : SHANNON_SIT_MAX_PAYLOAD;
 
 	if (is_bootdump && count > SHANNON_SIT_MAX_PAYLOAD) {
-		kbuf = kvzalloc(min_t(size_t, count, max_payload), GFP_KERNEL);
+		kbuf = kvmalloc(min_t(size_t, count, max_payload), GFP_KERNEL);
 		if (!kbuf)
 			return -ENOMEM;
 	}
