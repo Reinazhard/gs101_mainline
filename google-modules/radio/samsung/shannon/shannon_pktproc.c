@@ -129,8 +129,10 @@ static enum hrtimer_restart shannon_ul_timer_fn(struct hrtimer *timer)
 		spin_unlock_irqrestore(&ulq->lock, flags);
 	}
 
-	if (published)
+	if (published) {
+		WRITE_ONCE(mdm->ul_last_flush_ns, ktime_get_ns());
 		shannon_send_ap2cp_irq(mdm, SHM_DATA_MASK(SHM_MASK_SEND_DATA));
+	}
 
 	if (still_busy) {
 		hrtimer_forward_now(timer, ns_to_ktime(250000));
@@ -472,6 +474,7 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 	u32 pkt_len = skb->len;
 	u32 total_len = pkt_len + ul->pad_bytes;
 	u32 coalesce_us = READ_ONCE(mdm->ul_coalesce_us);
+	u64 now_ns = coalesce_us ? ktime_get_ns() : 0;
 	u32 q_idx, rear, done, pending;
 	bool was_empty, flush_now;
 
@@ -515,7 +518,9 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 	ulq->desc[done] = desc;
 
 	was_empty = (done == READ_ONCE(ulq->q_info->fore_ptr)) &&
-		    !hrtimer_active(&mdm->ul_timer);
+		    (!coalesce_us ||
+		     (now_ns - READ_ONCE(mdm->ul_last_flush_ns)) >=
+		     (u64)coalesce_us * NSEC_PER_USEC);
 	ulq->done_ptr = shannon_circ_adv(ulq->num_desc, done, 1);
 	pending = shannon_circ_usage(ulq->num_desc, ulq->done_ptr,
 				     READ_ONCE(ulq->q_info->fore_ptr));
@@ -526,13 +531,11 @@ netdev_tx_t shannon_pktproc_ul_xmit(struct shannon_modem *mdm,
 
 	if (flush_now) {
 		shannon_ul_publish_locked(ul, ulq);
-		if (coalesce_us && !hrtimer_is_queued(&mdm->ul_timer))
-			hrtimer_start(&mdm->ul_timer,
-				      ns_to_ktime((u64)coalesce_us * 1000),
-				      HRTIMER_MODE_REL);
+		if (coalesce_us)
+			WRITE_ONCE(mdm->ul_last_flush_ns, now_ns);
 	} else if (!hrtimer_is_queued(&mdm->ul_timer)) {
 		hrtimer_start(&mdm->ul_timer,
-			      ns_to_ktime((u64)coalesce_us * 1000),
+			      ns_to_ktime((u64)coalesce_us * NSEC_PER_USEC),
 			      HRTIMER_MODE_REL);
 	}
 	spin_unlock_irqrestore(&ulq->lock, flags);

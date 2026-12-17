@@ -469,6 +469,7 @@ struct shannon_modem {
 	struct wakeup_source *pcie_ws;
 	struct wakeup_source *wrst_ws;
 	struct wakeup_source *rx_ws;
+	u64 ul_last_flush_ns;
 	u32 ul_coalesce_us;
 	int ds_detect;
 
