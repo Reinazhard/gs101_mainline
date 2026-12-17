@@ -15,7 +15,7 @@
 #include "shannon.h"
 
 #define SHANNON_INIT_END_GRACE_MS	150U
-#define SHANNON_BOOT_MAX_CHUNK		32752U
+#define SHANNON_BOOT_MAX_CHUNK		65516U
 #define SHANNON_TX_SPACE_RETRIES	40
 
 static void shannon_circ_read(const u8 *buf, u32 size, u32 tail, void *dst,
