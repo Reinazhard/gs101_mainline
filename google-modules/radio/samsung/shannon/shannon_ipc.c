@@ -512,7 +512,10 @@ static int shannon_ipc_drain_ring(struct shannon_modem *mdm,
 			if (atomic_cmpxchg(&mdm->mark_skb_wakeup, 1, 0) == 1)
 				pm_wakeup_ws_event(mdm->rx_ws, 100, true);
 
-			shannon_ipc_reassemble(sc, skb, cfg);
+			if (shannon_ch_uses_fmt_ring(hdr.ch_id))
+				shannon_ipc_reassemble(sc, skb, cfg);
+			else
+				shannon_cdev_deliver_skb(sc, skb);
 		}
 
 		tail = shannon_circ_adv(ring->rx_size, tail, wire_len);
