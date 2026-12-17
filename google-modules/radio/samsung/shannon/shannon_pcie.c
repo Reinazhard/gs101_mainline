@@ -252,7 +252,8 @@ void shannon_pcie_set_msi_irq(struct shannon_modem *mdm, bool enable)
 
 static void shannon_pcie_event_cb(struct exynos_pcie_notify *noti)
 {
-	struct shannon_modem *mdm = noti->user;
+	struct pci_dev *pdev = noti->user;
+	struct shannon_modem *mdm = pdev ? pci_get_drvdata(pdev) : NULL;
 	int event = noti->event;
 
 	if (!mdm)
@@ -340,7 +341,7 @@ static int shannon_pcie_probe(struct pci_dev *pdev,
 	mdm->pcie_event.events = EXYNOS_PCIE_EVENT_LINKDOWN |
 				 EXYNOS_PCIE_EVENT_CPL_TIMEOUT |
 				 EXYNOS_PCIE_EVENT_LINKDOWN_RECOVERY_FAIL;
-	mdm->pcie_event.user = mdm;
+	mdm->pcie_event.user = pdev;
 	mdm->pcie_event.mode = EXYNOS_PCIE_TRIGGER_CALLBACK;
 	mdm->pcie_event.callback = shannon_pcie_event_cb;
 	exynos_pcie_register_event(&mdm->pcie_event);
