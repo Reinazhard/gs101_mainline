@@ -74,13 +74,11 @@ extern struct kbase_platform_funcs_conf platform_funcs;
 #define DEFAULT_PM_DVFS_PERIOD (10)
 
 /*
- * Span 60 Hz (16.7 ms) and 90 Hz (11.1 ms) inter-frame gaps with a 24 ms
- * shader poweroff hysteresis (6 * 4 ms) so adaptive PM does not collapse to
- * 0 us and trigger full L2 clean+inv + pd_embedded_g3d power-gating between
- * frames, while still powering off promptly on true idle.
+ * Keep shader cores warm across short intra-frame render-pass bubbles
+ * (5 * 400 us = 2.0 ms) without spanning 60 Hz (16.7 ms) or 90 Hz (11.1 ms)
+ * inter-frame idle gaps where shaders should power-gate.
  */
-#define DEFAULT_PM_GPU_POWEROFF_TICK_NS (4000000)
-#define DEFAULT_PM_POWEROFF_TICK_SHADER (6)
+#define DEFAULT_PM_POWEROFF_TICK_SHADER (5)
 
 /*
  * Tolerate 5 consecutive idle shader tick expirations before adaptive PM
