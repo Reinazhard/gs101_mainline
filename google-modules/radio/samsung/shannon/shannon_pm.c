@@ -424,6 +424,12 @@ static int shannon_register_pcie_locked(struct shannon_modem *mdm)
 		}
 		shannon_pcie_first_save_state(mdm);
 		mdm->pcie_registered = true;
+		ret = shannon_pcie_ring_doorbell(mdm,
+				SHANNON_DB_VEC(mdm->int_ap2cp_link_ack), true);
+		if (ret) {
+			dev_err(mdm->dev, "initial link_ack doorbell failed: %d\n", ret);
+			return ret;
+		}
 	}
 
 	return 0;
