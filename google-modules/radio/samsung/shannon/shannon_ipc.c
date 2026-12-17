@@ -168,12 +168,12 @@ void shannon_ipc_write_crash_type(struct shannon_modem *mdm, u32 type)
 
 u16 shannon_ipc_read_cp2ap_msg(struct shannon_modem *mdm)
 {
-	return (u16)readl(mdm->ipc_base + mdm->off_cp2ap_msg);
+	return (u16)readl_relaxed(mdm->ipc_base + mdm->off_cp2ap_msg);
 }
 
 u32 shannon_ipc_read_cp2ap_status(struct shannon_modem *mdm)
 {
-	return readl(mdm->ipc_base + mdm->off_cp2ap_status);
+	return readl_relaxed(mdm->ipc_base + mdm->off_cp2ap_status);
 }
 
 void shannon_ipc_cmd_work(struct work_struct *work)
