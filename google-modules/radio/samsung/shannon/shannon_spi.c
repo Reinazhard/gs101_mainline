@@ -132,6 +132,12 @@ static void shannon_spi_remove(struct spi_device *spi)
 	mutex_destroy(&sdev->lock);
 }
 
+static const struct spi_device_id shannon_spi_ids[] = {
+	{ "exynos-cp-spi", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, shannon_spi_ids);
+
 static const struct of_device_id shannon_spi_of_match[] = {
 	{ .compatible = "samsung,exynos-cp-spi" },
 	{ }
@@ -141,6 +147,7 @@ MODULE_DEVICE_TABLE(of, shannon_spi_of_match);
 static struct spi_driver shannon_spi_driver = {
 	.probe = shannon_spi_probe,
 	.remove = shannon_spi_remove,
+	.id_table = shannon_spi_ids,
 	.driver = {
 		.name = "cpboot_spi",
 		.of_match_table = shannon_spi_of_match,
