@@ -136,6 +136,17 @@ static __poll_t shannon_cdev_poll(struct file *filp, poll_table *wait)
 	return 0;
 }
 
+static bool shannon_cdev_read_ready(struct shannon_cdev *sc)
+{
+	enum modem_state st;
+
+	if (!skb_queue_empty(&sc->rx_q) || READ_ONCE(sc->dump.active))
+		return true;
+
+	st = READ_ONCE(sc->mdm->state);
+	return st != STATE_ONLINE && st != STATE_BOOTING;
+}
+
 static ssize_t shannon_cdev_read(struct file *filp, char __user *buf,
 				 size_t count, loff_t *fpos)
 {
@@ -167,11 +178,13 @@ static ssize_t shannon_cdev_read(struct file *filp, char __user *buf,
 		mutex_unlock(&sc->read_lock);
 	}
 
-	if (skb_queue_empty(&sc->rx_q))
-		wait_event_interruptible_timeout(sc->wq,
-						 !skb_queue_empty(&sc->rx_q) ||
-						 READ_ONCE(sc->dump.active),
-						 msecs_to_jiffies(100));
+	if (skb_queue_empty(&sc->rx_q)) {
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		if (wait_event_interruptible(sc->wq, shannon_cdev_read_ready(sc)))
+			return -ERESTARTSYS;
+	}
 
 	skb = skb_dequeue(&sc->rx_q);
 	if (!skb)
