@@ -202,6 +202,10 @@ void shannon_ipc_cmd_work(struct work_struct *work)
 		break;
 
 	case SHM_CMD_PHONE_START:
+		if (READ_ONCE(mdm->init_end_sent)) {
+			shannon_send_ap2cp_irq(mdm, SHM_CMD_MASK(SHM_CMD_INIT_END));
+			break;
+		}
 		dev_info(mdm->dev, "RX CMD_PHONE_START\n");
 		ap_cap0 = readl(mdm->ipc_base + mdm->cap_offset);
 		cp_cap0 = readl(mdm->ipc_base + mdm->cap_offset + 0x04);
