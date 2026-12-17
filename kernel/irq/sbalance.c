@@ -219,6 +219,61 @@ static bool find_min_bd(const cpumask_t *mask, unsigned int max_intrs,
 	return max_intrs - min_intrs < IRQ_SCALED_THRESH;
 }
 
+/*
+ * When normal balancing finds no overload, migrate low-rate movable IRQs off
+ * max-capacity CPUs onto lower-capacity eligible CPUs as long as the target
+ * stays below half of IRQ_SCALED_THRESH. The 2x hysteresis prevents ping-pong
+ * while letting big cores return to deep idle after bursts subside.
+ */
+static void drain_big_cpu_irqs(void)
+{
+	struct bal_domain *src_bd, *dst_bd;
+	struct bal_irq *bi;
+	int src, dst;
+
+	for_each_cpu(src, cpu_active_mask) {
+		if (arch_scale_cpu_capacity(src) < SCHED_CAPACITY_SCALE)
+			continue;
+
+		src_bd = per_cpu_ptr(&balance_data, src);
+		if (list_empty(&src_bd->movable_irqs))
+			continue;
+
+		list_for_each_entry(bi, &src_bd->movable_irqs, move_node) {
+			unsigned int min_intrs = UINT_MAX;
+
+			dst_bd = NULL;
+			for_each_cpu(dst, cpu_active_mask) {
+				unsigned int intrs;
+
+				if (cpumask_test_cpu(dst, &cpu_exclude_mask) ||
+				    arch_scale_cpu_capacity(dst) >= SCHED_CAPACITY_SCALE)
+					continue;
+
+				intrs = scale_intrs(per_cpu_ptr(&balance_data, dst)->intrs,
+						    dst);
+				if (intrs < min_intrs) {
+					min_intrs = intrs;
+					dst_bd = per_cpu_ptr(&balance_data, dst);
+				}
+			}
+
+			if (!dst_bd)
+				return;
+
+			if (scale_intrs(dst_bd->intrs + bi->delta_nr, dst_bd->cpu) >=
+			    IRQ_SCALED_THRESH / 2)
+				continue;
+
+			if (move_irq_to_cpu(bi, dst_bd->cpu))
+				continue;
+
+			dst_bd->intrs += bi->delta_nr;
+			src_bd->intrs -= min(bi->delta_nr, src_bd->intrs);
+		}
+	}
+}
+
 static void balance_irqs(void)
 {
 	static cpumask_t cpus;
@@ -307,8 +362,10 @@ try_next_heaviest:
 	}
 
 	/* Find the CPU with the lowest relative interrupt count */
-	if (find_min_bd(&cpus, max_intrs, &min_bd))
+	if (find_min_bd(&cpus, max_intrs, &min_bd)) {
+		drain_big_cpu_irqs();
 		goto unlock;
+	}
 
 	/* Sort movable IRQs in descending order of number of new interrupts */
 	list_sort(NULL, &max_bd->movable_irqs, bal_irq_move_node_cmp);
