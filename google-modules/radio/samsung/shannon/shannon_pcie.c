@@ -296,44 +296,41 @@ static int shannon_pcie_probe(struct pci_dev *pdev,
 {
 	struct shannon_modem *mdm = container_of(pdev->driver,
 						 struct shannon_modem, pci_drv);
-	struct pci_dev *bus_self = pdev->bus->self;
-	struct resource *bridge_res;
-	u32 val;
-	int i, ret;
+	resource_size_t bar0_start, bar0_len;
+	int ret;
 
 	mdm->pdev = pdev;
 	pci_set_drvdata(pdev, mdm);
 
-	pci_write_config_dword(pdev, PCI_BASE_ADDRESS_0, mdm->pci_db_addr);
-	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &val);
-	val &= PCI_BASE_ADDRESS_MEM_MASK;
-	mdm->db_offset = mdm->pci_db_addr - val;
-	mdm->db_bar0_val = val;
-
-	for (i = 0; i < 6; i++) {
-		pci_release_resource(pdev, i);
-		pdev->resource[i].start = 0;
-		pdev->resource[i].end = 0;
-	}
-	for (i = 1; i < 6; i++) {
-		pdev->resource[i].flags = 0;
-		pci_write_config_dword(pdev, PCI_BASE_ADDRESS_0 + (i * 4), 0);
+	ret = pci_enable_device(pdev);
+	if (ret) {
+		dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
+		return ret;
 	}
 
-	pdev->resource[0].start = val;
-	pdev->resource[0].end = val + SZ_4K - 1;
-	if (pci_assign_resource(pdev, 0))
-		dev_warn(&pdev->dev, "failed to assign EP BAR0 resource\n");
+	bar0_start = pci_resource_start(pdev, 0);
+	bar0_len = pci_resource_len(pdev, 0);
+	if (!bar0_start || mdm->pci_db_addr < bar0_start ||
+	    (u64)mdm->pci_db_addr + SZ_4 > (u64)bar0_start + bar0_len) {
+		dev_err(&pdev->dev,
+			"doorbell 0x%x outside assigned BAR0 [%pa+%pa]\n",
+			mdm->pci_db_addr, &bar0_start, &bar0_len);
+		pci_disable_device(pdev);
+		return -EINVAL;
+	}
 
-	bridge_res = bus_self ? &bus_self->resource[PCI_BRIDGE_MEM_WINDOW] : NULL;
-	mdm->db_base = (bridge_res && bridge_res->start) ? bridge_res->start : val;
+	mdm->db_bar0_val = (u32)bar0_start;
+	mdm->db_base = bar0_start;
+	mdm->db_offset = (u32)(mdm->pci_db_addr - bar0_start);
 
-	mdm->doorbell_addr = devm_ioremap(&pdev->dev,
-					  mdm->db_base + mdm->db_offset, SZ_4);
+	mdm->doorbell_addr = devm_ioremap(&pdev->dev, mdm->pci_db_addr, SZ_4);
 	if (!mdm->doorbell_addr) {
 		dev_err(&pdev->dev, "failed to map BAR0 doorbell\n");
+		pci_disable_device(pdev);
 		return -ENOMEM;
 	}
+
+	pci_set_master(pdev);
 
 	mdm->pcie_event.events = EXYNOS_PCIE_EVENT_LINKDOWN |
 				 EXYNOS_PCIE_EVENT_CPL_TIMEOUT |
@@ -343,14 +340,6 @@ static int shannon_pcie_probe(struct pci_dev *pdev,
 	mdm->pcie_event.callback = shannon_pcie_event_cb;
 	exynos_pcie_register_event(&mdm->pcie_event);
 
-	ret = pci_enable_device(pdev);
-	if (ret) {
-		dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
-		exynos_pcie_deregister_event(&mdm->pcie_event);
-		return ret;
-	}
-
-	pci_set_master(pdev);
 	return 0;
 }
 
@@ -366,7 +355,8 @@ static void shannon_pcie_remove(struct pci_dev *pdev)
 	mdm->pci_saved = NULL;
 	mdm->doorbell_addr = NULL;
 	mdm->pdev = NULL;
-	pci_release_regions(pdev);
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
 }
 
 static const struct pci_device_id shannon_pci_ids[] = {
