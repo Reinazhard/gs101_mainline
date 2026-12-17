@@ -441,6 +441,7 @@ struct shannon_modem {
 	void __iomem *doorbell_addr;
 	u32 db_bar0_val;
 	struct pci_saved_state *pci_saved;
+	bool pci_rtos_saved;
 	struct exynos_pcie_register_event pcie_event;
 	int msi_irq_base;
 	bool msi_requested;

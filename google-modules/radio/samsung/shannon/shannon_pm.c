@@ -775,6 +775,7 @@ int shannon_power_on(struct shannon_modem *mdm)
 	atomic_set(&mdm->dump_toggle_issued, 0);
 	atomic_set(&mdm->forced_crash, 0);
 	mdm->init_end_sent = false;
+	mdm->pci_rtos_saved = false;
 	WRITE_ONCE(mdm->pcie_high_perf, false);
 	mdm->bw_low_ticks = 0;
 	atomic64_set(&mdm->bw_bytes, 0);

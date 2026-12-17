@@ -127,10 +127,21 @@ void shannon_pcie_save_state(struct shannon_modem *mdm)
 	pci_clear_master(pdev);
 	pci_save_state(pdev);
 
-	saved = pci_store_saved_state(pdev);
-	if (saved) {
-		kfree(mdm->pci_saved);
-		mdm->pci_saved = saved;
+	/*
+	 * Snapshot the live post-RTOS config once into mdm->pci_saved as the
+	 * backup across AP deep suspend; normal CP sleeps reuse pdev's
+	 * internal saved state without per-sleep kmalloc/kfree churn.
+	 */
+	if (unlikely(!mdm->pci_saved ||
+		     (!mdm->pci_rtos_saved &&
+		      READ_ONCE(mdm->state) == STATE_ONLINE))) {
+		saved = pci_store_saved_state(pdev);
+		if (saved) {
+			kfree(mdm->pci_saved);
+			mdm->pci_saved = saved;
+			if (READ_ONCE(mdm->state) == STATE_ONLINE)
+				mdm->pci_rtos_saved = true;
+		}
 	}
 
 	if (pci_is_enabled(pdev))
@@ -150,7 +161,9 @@ void shannon_pcie_restore_state(struct shannon_modem *mdm, bool boot_on)
 		return;
 
 	pci_set_power_state(pdev, PCI_D0);
-	if (mdm->pci_saved) {
+	if (likely(pdev->state_saved)) {
+		pci_restore_state(pdev);
+	} else if (mdm->pci_saved) {
 		pci_load_saved_state(pdev, mdm->pci_saved);
 		pci_restore_state(pdev);
 	}
@@ -352,6 +365,7 @@ static void shannon_pcie_remove(struct pci_dev *pdev)
 	exynos_pcie_deregister_event(&mdm->pcie_event);
 	kfree(mdm->pci_saved);
 	mdm->pci_saved = NULL;
+	mdm->pci_rtos_saved = false;
 	mdm->doorbell_addr = NULL;
 	mdm->pdev = NULL;
 	if (pci_is_enabled(pdev))
